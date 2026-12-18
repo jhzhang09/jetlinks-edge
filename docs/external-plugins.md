@@ -1,6 +1,6 @@
-# 外部插件协议与热插拔
+# 外部插件协议与热插拔（v1 与多路复用 v2）
 
-JetLinks Edge 支持两类插件：随主程序编译的内置插件，以及通过独立进程加载的外部插件。外部插件不依赖 Go 的 `plugin.so`，因此 Linux、macOS、Windows 均使用同一套生命周期模型，也不要求插件与主程序使用相同 Go 编译器版本。
+JetLinks Edge 支持两类插件：随主程序编译的内置插件，以及通过独立进程加载的外部插件。外部插件不依赖 Go 的 `plugin.so`，因此 Linux、macOS、Windows 均使用同一套生命周期模型，也不要求插件与主程序使用相同 Go 版本或相同开发语言（只要支持 Stdio NDJSON 即可）。
 
 ## 目录与清单
 
@@ -8,42 +8,42 @@ JetLinks Edge 支持两类插件：随主程序编译的内置插件，以及通
 
 ```json
 {
-  "apiVersion": "jetlinks-edge-plugin/v1",
+  "apiVersion": "jetlinks-edge-plugin/v2",
   "kind": "driver",
   "command": "./example-driver",
   "args": [],
   "descriptor": {
     "type": "example-driver",
     "name": "Example Driver",
-    "version": "1.0.0",
-    "capabilities": ["polling", "read", "write"],
+    "version": "2.0.0",
+    "capabilities": ["polling", "read", "write", "batch-write", "push"],
     "connectionSchema": [],
     "configSchema": [],
-    "tagSchema": []
+    "tagSchema": [],
+    "bindingSchema": []
   }
 }
 ```
 
-- `kind=driver`：南向插件。
-- `kind=north`：北向插件。
-- `command` 必须位于插件目录内且具有可执行权限，不能通过相对路径逃逸插件目录。
-- 外部插件不能覆盖内置插件或其他外部插件的 `descriptor.type`。
-- 主程序会校验清单和可执行文件的 SHA-256；替换任意一项后再次扫描会被识别为更新。
-- 插件进程只继承 `PATH`、语言、时区和 Windows 系统目录等基础环境，不继承数据库、JWT 或其他主进程环境变量。
+* `apiVersion`：支持 `"jetlinks-edge-plugin/v1"`（单实例进程模型）或 `"jetlinks-edge-plugin/v2"`（多路复用共享进程池模型）。加载清单时会自动填充 `descriptor.protocolVersion`。
+* `kind=driver`：南向插件；`kind=north`：北向插件。
+* `descriptor.bindingSchema`：可选。用于声明每个「采集组 ↔ 北向应用」绑定所需的私有配置字段（例如通用 MQTT 的 `uploadTopic`/`writeTopic`/`qos`，或 JetLinks 的 `productId`/`deviceId`）。
+* 安全校验：
+  * `command` 必须位于插件目录内且具有可执行权限，禁止路径穿越。
+  * 外部插件不能覆盖内置插件或其他外部插件的 `descriptor.type`。
+  * 主程序会校验清单和可执行文件的 SHA-256；替换任意一项后再次扫描会触发重建。
+  * 插件子进程仅继承基础环境（如 `PATH`、`LANG`、`TZ` 等）与 `JETLINKS_EDGE_PLUGIN_PROTOCOL`，不继承主进程数据库密码、JWT 密钥等敏感环境变量。
 
-## 进程协议
+---
 
-主程序通过标准输入逐行发送 JSON 请求，插件通过标准输出逐行返回 JSON 响应。标准错误作为插件日志接入主程序日志。
+## 协议 v1：单实例进程协议 (`jetlinks-edge-plugin/v1`)
 
-请求：
+每个 Connection 或 NorthApp 拥有独立插件进程。主程序通过 `stdin` 逐行发送 JSON 请求，插件通过 `stdout` 逐行返回 JSON 响应（可并发，响应带回原 `id` 即可），`stderr` 接入主程序结构化日志。
+
+请求 / 响应示例：
 
 ```json
 {"id":1,"method":"connect","payload":{"instanceId":"conn-1","config":{}}}
-```
-
-响应：
-
-```json
 {"id":1,"result":{"connected":true,"stats":{}}}
 ```
 
@@ -53,53 +53,85 @@ JetLinks Edge 支持两类插件：随主程序编译的内置插件，以及通
 {"id":1,"error":"connection refused"}
 ```
 
-南向插件方法：
+* **v1 南向方法**：`connect`、`disconnect`、`readTags`、`writeTag`、`invokeFunction`、`browse`。
+* **v1 北向方法**：`start`、`onMessage`、`stop`。
+* **v1 受控 Host Call**（插件写入 `stdout`，主程序通过 `stdin` 回复）：
+  * `executeCommand`：执行有归属校验的南向读写或功能调用。
+  * `groupStatus`：读取指定采集组运行状态。
 
-| 方法 | 请求 | 响应 |
-|---|---|---|
-| `connect` | `instanceId`, `config` | `DriverStatus` |
-| `disconnect` | 空 | 空 |
-| `readTags` | `tags` | `TagValue[]` |
-| `writeTag` | `tag`, `value` | 空 |
-| `invokeFunction` | `functionId`, `inputs` | 任意 JSON 值 |
-| `browse` | `nodeId` | `NodeItem[]` |
+---
 
-北向插件方法：
+## 协议 v2：多路复用共享进程协议 (`jetlinks-edge-plugin/v2`)
 
-| 方法 | 请求 | 响应 |
-|---|---|---|
-| `start` | `instanceId`, `config` | `NorthState` |
-| `onMessage` | `NorthMessage` | 空 |
-| `stop` | 空 | 空 |
+v2 针对大规模多连接/多设备接入设计：**同一插件类型共享一个长期运行（或按需拉起）的插件子进程池**，并在请求、响应和双向 Host Call 中携带 `instanceId` 进行上下文多路复用，同时原生支持点位校验、配置同步、批量写、事件订阅推送、绑定感知与崩溃后自动重同步。
 
-每个 Connection 或 NorthApp 拥有独立插件进程。请求可以并发发出，响应必须带回原 `id`，顺序不作要求。
+### 1. 消息信封与多路复用规则
 
-北向插件需要执行平台下行命令或读取采集组状态时，可以向标准输出写入受控 Host Call：
+* 主程序 → 插件请求：
 
 ```json
-{"id":9001,"hostCall":true,"method":"executeCommand","payload":{"id":"m1","groupId":"group-1","type":"read-property","payload":{"properties":["temperature"]}}}
+{"id":101,"instanceId":"drv-conn-1","method":"readTags","payload":{"tags":[...]}}
 ```
 
-主程序通过标准输入返回：
+* 插件 → 主程序响应：
 
 ```json
-{"id":9001,"hostCall":true,"result":{"id":"m1","code":0,"message":"success","payload":{"temperature":23.5}}}
+{"id":101,"instanceId":"drv-conn-1","result":[...]}
 ```
 
-允许的 Host Call 只有：
+* 插件 → 主程序双向 Host Call（必须设置 `"hostCall":true` 且带回所属 `instanceId`）：
 
-| 方法 | 作用 |
-|---|---|
-| `executeCommand` | 经 `NorthAppConfig.CommandExecutor` 回到 Runner，执行有归属校验的南向读写或功能调用 |
-| `groupStatus` | 经 `GroupStatusProvider` 读取指定采集组状态 |
+```json
+{"id":9001,"hostCall":true,"instanceId":"drv-conn-1","method":"pushValues","payload":{"groupId":"group-1","values":[...]}}
+```
 
-外部插件不能通过 Host Call 访问数据库、其他插件进程或任意主程序方法。
+主程序回复：
 
-## 热插拔流程
+```json
+{"id":9001,"hostCall":true,"instanceId":"drv-conn-1","result":{"accepted":1}}
+```
 
-1. 将清单和可执行文件原子写入插件目录。
-2. 目录监听器会在文件稳定后自动扫描；也可在“插件中心”点击“扫描并应用”，或调用 `POST /api/v1/plugins/reload` 主动触发。
-3. 新增插件立即进入注册表；更新插件会平滑重建引用它的运行时实例；移除插件会停止对应实例但保留数据库配置。
-4. 重新放回兼容插件并扫描后，原配置会重新加载。
+### 2. 实例生命周期方法（通用）
 
-热重载接口仅允许 `admin` 角色调用。
+| 方法 | 请求 Payload | 响应 Result | 说明 |
+|---|---|---|---|
+| `initInstance` | `instanceId`, `name`/`appId`, `config` | 任意（可为空） | 初始化或重初始化逻辑连接/北向实例；进程崩溃重启后主程序会自动重新下发 |
+| `closeInstance` | 空对象 `{}` | 空 | 销毁对应 `instanceId` 实例状态 |
+| `status` | 空 | `DriverStatus` / `NorthState` | 轮询汇报运行态连接状态、错误信息与统计计数 |
+
+### 3. 南向扩展方法 (`kind=driver`, v2)
+
+| 方法 | 请求 Payload | 响应 Result | 对应 Go 接口 |
+|---|---|---|---|
+| `validateTag` | `tag` | 空（失败返回 `error`） | `core.TagValidator` |
+| `syncGroup` | `group`, `tags` | 空 | `core.GroupSyncer`（每次热重载自动同步且在重启后自动重放） |
+| `removeGroup` | `groupId` | 空 | 采集组停止/删除时清理驱动侧订阅或缓存 |
+| `readTags` | `tags` | `TagValue[]` | `core.TagReader` |
+| `writeTag` | `tag`, `value` | 空 | `core.TagWriter` |
+| `writeTags` | `writes: [{tag, value}]` | `TagWriteResult[]` / 错误映射 | `core.BatchTagWriter` |
+| `browse` | `nodeId` | `NodeItem[]` | `core.NodeBrowser` |
+| `invokeFunction` | `functionId`, `inputs` | 任意 JSON | `core.FunctionInvoker` |
+
+v2 南向支持的 **Host Call**：
+* `pushValues`：主动向主程序推送订阅式采集值（Payload：`{"groupId":"...","values":[TagValue...]}`），直接进入 Runner 数据处理管线并分发至北向/SSE/规则引擎。
+
+### 4. 北向扩展方法 (`kind=north`, v2)
+
+| 方法 | 请求 Payload | 响应 Result | 对应 Go 接口 |
+|---|---|---|---|
+| `registerBinding` | `group`, `binding` | 空（成功即视为已注册） | `core.BindingAwareNorth`（重连/重启后自动重同步） |
+| `deregisterBinding` | `group`, `binding` | 空 | 解除采集组绑定同步 |
+| `send` | `message: NorthMessage` | 空 | `core.NorthMessageHandler`（`message.bindingConfig` 包含每绑定私有配置） |
+
+v2 北向支持的 **Host Call**：
+* `executeCommand`：执行经过归属校验的平台下行控制命令。
+* `groupStatus` / `getGroupStatus`：查询指定采集组当前连接状态与点位统计。
+
+---
+
+## 热插拔流程与错误可观测性
+
+1. 将 Manifest JSON 和可执行文件原子写入 `plugins/` 目录。
+2. 目录监听器自动感知变更并平滑重构注册表；也可在 Web **插件中心** 点击「扫描并应用」，或调用 `POST /api/v1/plugins/reload`（仅 `admin` 角色）。
+3. 若个别插件 Manifest 无效或二进制不可执行，不会阻塞其他正常插件加载；错误原因会记录在 `GET /api/v1/plugins` 的 `errors` 字段并在插件中心高亮提示。
+4. v2 进程异常退出后，共享进程池会在下次调用（或重启恢复周期）自动拉起进程、按顺序重放所有存活实例的 `initInstance` 及对应 `syncGroup` / `registerBinding`。

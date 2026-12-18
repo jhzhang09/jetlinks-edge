@@ -1,0 +1,325 @@
+<script setup lang="ts">
+import { computed, h, onMounted, onUnmounted, ref } from 'vue'
+import { NButton, NDataTable, NInput, NSelect, NSpace, NSwitch, useMessage, type DataTableColumns } from 'naive-ui'
+import {
+  listGroups,
+  listTags,
+  lastValues,
+  writeTag,
+  openValueStream,
+  type Group,
+  type Tag,
+  type SampleBatch,
+  type SampleBatchValue
+} from '@/api'
+import { useI18n } from '@/i18n'
+
+interface MonitorRow {
+  key: string
+  groupId: string
+  groupName: string
+  tagId: string
+  tagName: string
+  address: string
+  type: string
+  access: 'ro' | 'wo' | 'rw' | string
+  value: any
+  raw: any
+  quality: string
+  error?: string
+  time?: string
+}
+
+const { t } = useI18n()
+const msg = useMessage()
+
+const groups = ref<Group[]>([])
+const rowsMap = ref<Record<string, MonitorRow>>({})
+const groupFilter = ref<string>('')
+const searchQuery = ref('')
+const badQualityOnly = ref(false)
+const paused = ref(false)
+const sseState = ref<'live' | 'connecting' | 'off'>('connecting')
+
+const writeTarget = ref<string | null>(null)
+const writeInput = ref('')
+
+let sseSource: EventSource | null = null
+
+const groupOptions = computed(() => [
+  { label: t('monitor.all_groups'), value: '' },
+  ...groups.value.map(g => ({ label: `${g.name} (${g.driver || '--'})`, value: g.id }))
+])
+
+function applySampleValue(groupId: string, groupName: string, tv: SampleBatchValue) {
+  const key = `${groupId}:${tv.tagId}`
+  const existing = rowsMap.value[key]
+  rowsMap.value[key] = {
+    key,
+    groupId,
+    groupName: existing?.groupName || groupName || groupId,
+    tagId: tv.tagId,
+    tagName: existing?.tagName || tv.name,
+    address: existing?.address || '—',
+    type: existing?.type || '—',
+    access: existing?.access || 'ro',
+    value: tv.value,
+    raw: tv.raw,
+    quality: tv.quality,
+    error: tv.error,
+    time: tv.time
+  }
+}
+
+async function loadMetadataAndSnapshot() {
+  try {
+    const gr = await listGroups()
+    groups.value = gr.items || []
+    const nextMap: Record<string, MonitorRow> = {}
+
+    await Promise.all(
+      groups.value.map(async (g: Group) => {
+        const [tagsRes, vals] = await Promise.all([
+          listTags(g.id).catch(() => ({ items: [] as Tag[] })),
+          lastValues(g.id).catch(() => ({} as Record<string, SampleBatchValue>))
+        ])
+        for (const tg of tagsRes.items || []) {
+          const valObj = vals?.[tg.id]
+          const key = `${g.id}:${tg.id}`
+          const addr = g.driver === 'opc-ua' ? (tg.config?.nodeId || tg.address || '—') : (tg.address || String(tg.config?.address ?? '—'))
+          nextMap[key] = {
+            key,
+            groupId: g.id,
+            groupName: g.name,
+            tagId: tg.id,
+            tagName: tg.name,
+            address: addr,
+            type: tg.type,
+            access: tg.access,
+            value: valObj ? valObj.value : undefined,
+            raw: valObj ? valObj.raw : undefined,
+            quality: valObj ? valObj.quality : 'uncertain',
+            error: valObj?.error,
+            time: valObj?.time
+          }
+        }
+      })
+    )
+    rowsMap.value = nextMap
+  } catch (err: any) {
+    msg.error(err?.response?.data?.error || err?.message || t('common.load_failed'))
+  }
+}
+
+async function connectStream() {
+  sseState.value = 'connecting'
+  try {
+    if (sseSource) {
+      sseSource.close()
+      sseSource = null
+    }
+    const es = await openValueStream(groupFilter.value || undefined)
+    es.onopen = () => {
+      sseState.value = 'live'
+    }
+    es.addEventListener('snapshot', (ev: MessageEvent) => {
+      if (paused.value) return
+      try {
+        const payload = JSON.parse(ev.data) as Record<string, Record<string, SampleBatchValue>>
+        if (!payload || typeof payload !== 'object') return
+        for (const [gid, tagMap] of Object.entries(payload)) {
+          if (!tagMap || typeof tagMap !== 'object') continue
+          const gName = groups.value.find(g => g.id === gid)?.name || gid
+          for (const tv of Object.values(tagMap)) {
+            applySampleValue(gid, gName, tv)
+          }
+        }
+      } catch {}
+    })
+    es.addEventListener('sample', (ev: MessageEvent) => {
+      if (paused.value) return
+      try {
+        const batch = JSON.parse(ev.data) as SampleBatch
+        if (!batch || !Array.isArray(batch.values)) return
+        for (const tv of batch.values) {
+          applySampleValue(batch.groupId, batch.groupName, tv)
+        }
+      } catch {}
+    })
+    es.onerror = () => {
+      sseState.value = 'off'
+      es.close()
+      if (sseSource === es) sseSource = null
+    }
+    sseSource = es
+  } catch {
+    sseState.value = 'off'
+  }
+}
+
+async function refreshAll() {
+  await loadMetadataAndSnapshot()
+  await connectStream()
+}
+
+onMounted(() => {
+  void refreshAll()
+})
+
+onUnmounted(() => {
+  if (sseSource) {
+    sseSource.close()
+    sseSource = null
+  }
+})
+
+async function onWriteRow(row: MonitorRow) {
+  if (writeTarget.value !== row.tagId) {
+    writeTarget.value = row.tagId
+    writeInput.value = row.value !== undefined && row.value !== null ? String(row.value) : ''
+    return
+  }
+  let val: any = writeInput.value
+  if (val === 'true') val = true
+  else if (val === 'false') val = false
+  else if (val !== '' && !isNaN(Number(val))) val = Number(val)
+  try {
+    await writeTag(row.tagId, val)
+    msg.success(t('tags.write_ok'))
+    writeTarget.value = null
+  } catch (err: any) {
+    msg.error(err?.response?.data?.error || err?.message || t('common.save_failed'))
+  }
+}
+
+const filteredRows = computed(() => {
+  const q = searchQuery.value.trim().toLowerCase()
+  return Object.values(rowsMap.value)
+    .filter(r => {
+      if (groupFilter.value && r.groupId !== groupFilter.value) return false
+      if (badQualityOnly.value && r.quality === 'good') return false
+      if (!q) return true
+      return (
+        r.tagName.toLowerCase().includes(q) ||
+        r.address.toLowerCase().includes(q) ||
+        r.groupName.toLowerCase().includes(q)
+      )
+    })
+    .sort((a, b) => a.groupName.localeCompare(b.groupName) || a.tagName.localeCompare(b.tagName))
+})
+
+const goodCount = computed(() => filteredRows.value.filter(r => r.quality === 'good').length)
+const badCount = computed(() => filteredRows.value.filter(r => r.quality === 'bad').length)
+
+const columns: DataTableColumns<MonitorRow> = [
+  { title: t('monitor.col_group'), key: 'groupName', width: 150, ellipsis: { tooltip: true }, render: r => h('span', { class: 'ops-tag cyan' }, r.groupName) },
+  { title: t('monitor.col_tag'), key: 'tagName', width: 150, render: r => h('strong', { style: 'color: var(--text-strong);' }, r.tagName) },
+  { title: t('monitor.col_address'), key: 'address', width: 160, ellipsis: { tooltip: true }, render: r => h('code', { class: 'ops-mono', style: 'color: var(--amber); font-size: 12px;' }, r.address) },
+  { title: t('tags.col_type'), key: 'type', width: 85, render: r => h('code', {}, r.type) },
+  {
+    title: t('monitor.col_value'),
+    key: 'value',
+    minWidth: 150,
+    render: r => h('code', { class: 'ops-mono', style: 'color: var(--cyan); font-weight: 600;' }, r.value !== undefined ? JSON.stringify(r.value) : '—')
+  },
+  {
+    title: t('monitor.col_raw'),
+    key: 'raw',
+    width: 110,
+    render: r => h('code', { class: 'ops-mono', style: 'color: var(--muted); font-size: 12px;' }, r.raw !== undefined ? JSON.stringify(r.raw) : '—')
+  },
+  {
+    title: t('monitor.col_quality'),
+    key: 'quality',
+    width: 110,
+    render: r => {
+      const cls = r.quality === 'good' ? 'live' : r.quality === 'bad' ? 'err' : 'warn'
+      return h('span', { class: `ops-state ${cls}`, title: r.error || '' }, r.quality)
+    }
+  },
+  {
+    title: t('monitor.col_time'),
+    key: 'time',
+    width: 120,
+    render: r => h('code', { class: 'ops-mono', style: 'font-size: 11px; color: var(--muted);' }, r.time ? r.time.slice(11, 23) : '—')
+  },
+  {
+    title: t('dash.col_actions'),
+    key: 'action',
+    width: 190,
+    render: r => {
+      if (r.access !== 'rw' && r.access !== 'wo') return h('span', { style: 'color: var(--dim); font-size: 12px;' }, 'RO')
+      return h(NSpace, { size: 6, wrap: false }, () => [
+        writeTarget.value === r.tagId
+          ? h(NInput, {
+              size: 'small',
+              value: writeInput.value,
+              'onUpdate:value': (v: string) => { writeInput.value = v },
+              onKeyup: (e: KeyboardEvent) => { if (e.key === 'Enter') void onWriteRow(r) },
+              style: 'width: 100px;'
+            })
+          : null,
+        h(NButton, { class: 'ops-mini-button', size: 'small', type: 'warning', onClick: () => onWriteRow(r) }, () => t('monitor.write'))
+      ].filter(Boolean) as any)
+    }
+  }
+]
+</script>
+
+<template>
+  <div class="ops-page">
+    <div class="ops-heading">
+      <div>
+        <h1 class="ops-title">{{ t('monitor.title') }}</h1>
+        <p class="ops-subtitle">
+          {{ t('monitor.subtitle') }}
+          <span class="ops-sse-pill" :class="sseState" style="margin-left: 10px;" @click="connectStream">
+            {{ sseState === 'live' ? t('group.sse_live') : sseState === 'connecting' ? t('group.sse_connecting') : t('group.sse_off') }}
+          </span>
+        </p>
+      </div>
+      <div class="ops-actions">
+        <button class="ops-button" @click="paused = !paused">{{ t(paused ? 'monitor.resume' : 'monitor.pause') }}</button>
+        <button class="ops-button" @click="connectStream">{{ t('monitor.reconnect') }}</button>
+        <button class="ops-button primary" @click="refreshAll">{{ t('devices.refresh') }}</button>
+      </div>
+    </div>
+
+    <section class="ops-panel health-panel">
+      <div class="health-strip compact">
+        <div><span>{{ t('tags.total_count') }}</span><strong>{{ filteredRows.length }}</strong><small>{{ t('monitor.all_groups') }}: {{ groups.length }}</small></div>
+        <div><span>GOOD</span><strong style="color: var(--green);">{{ goodCount }}</strong><small>{{ t('tags.quality_good') }}</small></div>
+        <div><span>BAD</span><strong style="color: var(--red);">{{ badCount }}</strong><small>{{ t('tags.quality_bad') }}</small></div>
+        <div><span>{{ t('monitor.sse_status') }}</span><strong class="cyan">{{ sseState.toUpperCase() }}</strong><small>{{ paused ? 'PAUSED' : 'STREAMING' }}</small></div>
+      </div>
+    </section>
+
+    <div class="ops-panel" style="padding: 12px 16px; margin-bottom: 12px; display: flex; flex-wrap: wrap; gap: 12px; align-items: center;">
+      <n-select v-model:value="groupFilter" :options="groupOptions" size="small" style="width: 240px;" @update:value="connectStream" />
+      <n-input v-model:value="searchQuery" size="small" clearable :placeholder="t('monitor.search')" style="width: 260px;" />
+      <div style="display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted);">
+        <span>{{ t('monitor.quality_only') }}</span>
+        <n-switch v-model:value="badQualityOnly" size="small" />
+      </div>
+    </div>
+
+    <div class="ops-table-card">
+      <n-data-table :columns="columns" :data="filteredRows" :bordered="false" :pagination="false" size="small" :scroll-x="1120">
+        <template #empty>
+          <div class="ops-empty">{{ t('monitor.empty') }}</div>
+        </template>
+      </n-data-table>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.health-panel { margin-bottom: 12px; }
+.health-strip.compact { display: grid; grid-template-columns: repeat(4, 1fr); }
+.health-strip.compact > div { min-height: 92px; padding: 14px 16px; border-right: 1px solid var(--line); }
+.health-strip.compact > div:last-child { border-right: 0; }
+.health-strip span, .health-strip small { display: block; color: var(--muted); font-size: 13px; }
+.health-strip strong { display: block; margin: 8px 0 6px; color: #eef4f6; font: 650 26px/1 var(--mono); }
+.cyan { color: var(--cyan); }
+@media (max-width: 900px) { .health-strip.compact { grid-template-columns: repeat(2, 1fr); } }
+</style>

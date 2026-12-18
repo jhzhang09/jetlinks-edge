@@ -55,13 +55,27 @@ type Server struct {
 	server *http.Server
 }
 
+// ServerOptions 定义可选运行时依赖（保留 New 兼容签名）。
+type ServerOptions struct {
+	Auth   *auth.Service
+	Alarms *core.AlarmManager
+	Rules  *core.RuleEngine
+}
+
 // New 创建 Web 服务。
 func New(cfg *config.Config, st *store.Store, runner *core.Runner, plugins *externalplugin.Manager, authSvc ...*auth.Service) *Server {
+	var a *auth.Service
+	if len(authSvc) > 0 {
+		a = authSvc[0]
+	}
+	return NewWithOptions(cfg, st, runner, plugins, ServerOptions{Auth: a})
+}
+
+// NewWithOptions 使用完整扩展组件（告警管理器、本地规则引擎）创建 Web 服务。
+func NewWithOptions(cfg *config.Config, st *store.Store, runner *core.Runner, plugins *externalplugin.Manager, opts ServerOptions) *Server {
 	st.SetAuthConfig(cfg.Web.JWTSecret, cfg.Web.TokenTTL)
-	var authService *auth.Service
-	if len(authSvc) > 0 && authSvc[0] != nil {
-		authService = authSvc[0]
-	} else {
+	authService := opts.Auth
+	if authService == nil {
 		authService = auth.NewService(st, cfg.Web.JWTSecret, cfg.Web.TokenTTL, cfg.Web.Production)
 	}
 
@@ -105,6 +119,12 @@ func New(cfg *config.Config, st *store.Store, runner *core.Runner, plugins *exte
 	groupH := handler.NewGroupHandler(runner, st)
 	bindingH := handler.NewBindingHandler(runner, st)
 	tagH := handler.NewTagHandler(runner, st)
+	templateH := handler.NewTemplateHandler(runner, st)
+	configIOH := handler.NewConfigIOHandler(runner, st, opts.Rules)
+	alarmH := handler.NewAlarmHandler(opts.Alarms, st)
+	ruleH := handler.NewRuleHandler(opts.Rules, runner, st)
+	streamH := handler.NewStreamHandler(runner)
+	metricsH := handler.NewMetricsHandler(runner, st, opts.Alarms, opts.Rules)
 	statusH := handler.NewStatusHandler(runner, st)
 	connectionH := handler.NewConnectionHandler(runner, st)
 	var pluginH *handler.PluginHandler
@@ -117,6 +137,8 @@ func New(cfg *config.Config, st *store.Store, runner *core.Runner, plugins *exte
 	{
 		// 公共
 		api.POST("/auth/login", middleware.LoginRateLimit(10, time.Minute), authH.Login)
+		// SSE 实时流：通过一次性 ticket 参数鉴权，避免把 JWT 放进 URL。
+		api.GET("/stream/values", streamH.StreamValues)
 
 		// 需要鉴权
 		authGroup := api.Group("")
@@ -133,7 +155,7 @@ func New(cfg *config.Config, st *store.Store, runner *core.Runner, plugins *exte
 				authGroup.POST("/plugins/reload", middleware.RequireRole("admin"), pluginH.Reload)
 			}
 
-			// 物理连接通道：独立 CRUD 与连通性测试
+			// 物理连接通道：独立 CRUD、连通性测试、报文抓包与节点浏览
 			authGroup.GET("/connections", connectionH.List)
 			authGroup.GET("/connections/:id", connectionH.Get)
 			authGroup.POST("/connections", middleware.RequireRole("admin"), connectionH.Create)
@@ -141,6 +163,10 @@ func New(cfg *config.Config, st *store.Store, runner *core.Runner, plugins *exte
 			authGroup.PUT("/connections/:id", middleware.RequireRole("admin"), connectionH.Update)
 			authGroup.DELETE("/connections/:id", middleware.RequireRole("admin"), connectionH.Delete)
 			authGroup.GET("/connections/drivers", connectionH.Drivers)
+			authGroup.GET("/connections/:id/trace", connectionH.GetTrace)
+			authGroup.POST("/connections/:id/trace", middleware.RequireRole("admin"), connectionH.ToggleTrace)
+			authGroup.DELETE("/connections/:id/trace", middleware.RequireRole("admin"), connectionH.ClearTrace)
+			authGroup.GET("/connections/:id/browse", connectionH.Browse)
 
 			// 北向应用：独立 CRUD
 			authGroup.GET("/north-apps", northAppH.List)
@@ -157,6 +183,7 @@ func New(cfg *config.Config, st *store.Store, runner *core.Runner, plugins *exte
 			authGroup.DELETE("/groups/:id", middleware.RequireRole("admin"), groupH.Delete)
 			authGroup.POST("/groups/:id/reload", middleware.RequireRole("admin"), groupH.Reload)
 			authGroup.GET("/groups/:id/opcua/browse", groupH.BrowseOPCUA)
+			authGroup.POST("/groups/:id/save-template", middleware.RequireRole("admin"), templateH.SaveFromGroup)
 
 			authGroup.GET("/bindings", bindingH.List)
 			authGroup.POST("/bindings", middleware.RequireRole("admin"), bindingH.Create)
@@ -165,16 +192,49 @@ func New(cfg *config.Config, st *store.Store, runner *core.Runner, plugins *exte
 
 			authGroup.GET("/groups/:id/tags", tagH.ListByGroup)
 			authGroup.POST("/groups/:id/tags", middleware.RequireRole("admin"), tagH.Create)
+			authGroup.POST("/groups/:id/tags/batch", middleware.RequireRole("admin"), tagH.Batch)
+			authGroup.POST("/groups/:id/tags/import", middleware.RequireRole("admin"), tagH.Import)
+			authGroup.GET("/groups/:id/tags/export", tagH.Export)
 			authGroup.PUT("/tags/:id", middleware.RequireRole("admin"), tagH.Update)
 			authGroup.DELETE("/tags/:id", middleware.RequireRole("admin"), tagH.Delete)
 			authGroup.POST("/tags/:id/read", tagH.Read)
 			authGroup.POST("/tags/:id/write", middleware.RequireRole("admin"), tagH.Write)
 			authGroup.GET("/groups/:id/values", tagH.LastValues)
 
+			// 设备模板
+			authGroup.GET("/templates", templateH.List)
+			authGroup.GET("/templates/:id", templateH.Get)
+			authGroup.POST("/templates", middleware.RequireRole("admin"), templateH.Create)
+			authGroup.PUT("/templates/:id", middleware.RequireRole("admin"), templateH.Update)
+			authGroup.DELETE("/templates/:id", middleware.RequireRole("admin"), templateH.Delete)
+			authGroup.POST("/templates/:id/apply", middleware.RequireRole("admin"), templateH.Apply)
+
+			// 配置整包导出/导入
+			authGroup.GET("/config/export", middleware.RequireRole("admin"), configIOH.Export)
+			authGroup.POST("/config/import", middleware.RequireRole("admin"), configIOH.Import)
+
+			// 持久化告警与本地联动规则引擎
+			authGroup.GET("/alarms", alarmH.List)
+			authGroup.POST("/alarms/:id/ack", middleware.RequireRole("admin"), alarmH.Ack)
+			authGroup.POST("/alarms/:id/resolve", middleware.RequireRole("admin"), alarmH.Resolve)
+
+			authGroup.GET("/rules", ruleH.List)
+			authGroup.GET("/rules/:id", ruleH.Get)
+			authGroup.POST("/rules", middleware.RequireRole("admin"), ruleH.Create)
+			authGroup.PUT("/rules/:id", middleware.RequireRole("admin"), ruleH.Update)
+			authGroup.DELETE("/rules/:id", middleware.RequireRole("admin"), ruleH.Delete)
+			authGroup.POST("/rules/:id/test", middleware.RequireRole("admin"), ruleH.Test)
+
+			// SSE Ticket
+			authGroup.POST("/stream/ticket", streamH.IssueTicket)
+
 			authGroup.GET("/status", statusH.Status)
 			authGroup.GET("/operations", statusH.Operations)
 		}
 	}
+
+	// Prometheus metrics
+	r.GET("/metrics", metricsH.Metrics)
 
 	// 健康检查
 	r.GET("/healthz", func(c *gin.Context) {

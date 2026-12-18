@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, h } from 'vue'
+import { computed, onMounted, onUnmounted, ref, h } from 'vue'
 import { useRouter } from 'vue-router'
-import { NButton, NInput, NSelect, NSwitch, NSpace, useMessage, useDialog, NDataTable, NModal, NForm, NFormItem, NP, type DataTableColumns } from 'naive-ui'
+import { NButton, NInput, NSelect, NSwitch, NSpace, NTag, useMessage, useDialog, NDataTable, NModal, NForm, NFormItem, NP, type DataTableColumns } from 'naive-ui'
 import {
   listDriverExtensions,
   listConnections,
@@ -10,8 +10,14 @@ import {
   updateConnection,
   getConnection,
   configDefaults,
+  getConnectionTrace,
+  toggleConnectionTrace,
+  clearConnectionTrace,
+  browseConnectionNodes,
   type ExtensionDescriptor,
-  type Connection
+  type Connection,
+  type ConnectionTraceState,
+  type BrowseNode
 } from '@/api'
 import { useI18n } from '@/i18n'
 import { useOperations } from '@/composables/useOperations'
@@ -155,10 +161,120 @@ function onDelete(id: string) {
   })
 }
 
+// Packet Trace 抓包
+const showTrace = ref(false)
+const traceConn = ref<Connection | null>(null)
+const traceState = ref<ConnectionTraceState | null>(null)
+const traceLoading = ref(false)
+let traceTimer: number | undefined
+
+function stopTracePolling() {
+  if (traceTimer) {
+    window.clearInterval(traceTimer)
+    traceTimer = undefined
+  }
+}
+
+async function fetchTrace() {
+  if (!traceConn.value) return
+  try {
+    traceState.value = await getConnectionTrace(traceConn.value.id)
+  } catch (err: any) {
+    msg.error(err?.response?.data?.error || err?.message || t('common.load_failed'))
+  }
+}
+
+async function openTrace(conn: Connection) {
+  traceConn.value = conn
+  traceState.value = null
+  showTrace.value = true
+  traceLoading.value = true
+  await fetchTrace()
+  traceLoading.value = false
+  stopTracePolling()
+  traceTimer = window.setInterval(() => {
+    if (showTrace.value && traceState.value?.enabled && !document.hidden) {
+      void fetchTrace()
+    }
+  }, 2000)
+}
+
+async function onToggleTrace() {
+  if (!traceConn.value) return
+  const next = !(traceState.value?.enabled)
+  traceLoading.value = true
+  try {
+    await toggleConnectionTrace(traceConn.value.id, next)
+    await fetchTrace()
+  } catch (err: any) {
+    msg.error(err?.response?.data?.error || err?.message || t('common.save_failed'))
+  } finally {
+    traceLoading.value = false
+  }
+}
+
+async function onClearTrace() {
+  if (!traceConn.value) return
+  try {
+    await clearConnectionTrace(traceConn.value.id)
+    await fetchTrace()
+  } catch (err: any) {
+    msg.error(err?.response?.data?.error || err?.message || t('common.save_failed'))
+  }
+}
+
+function closeTrace() {
+  showTrace.value = false
+  stopTracePolling()
+}
+
+// Connection Browse 节点浏览
+const showBrowse = ref(false)
+const browseConn = ref<Connection | null>(null)
+const browseStack = ref<{ id: string; name: string }[]>([])
+const browseItems = ref<BrowseNode[]>([])
+const browseLoading = ref(false)
+
+async function loadBrowse(nodeId = '') {
+  if (!browseConn.value) return
+  browseLoading.value = true
+  try {
+    browseItems.value = await browseConnectionNodes(browseConn.value.id, nodeId)
+  } catch (err: any) {
+    browseItems.value = []
+    msg.error(err?.response?.data?.error || err?.message || t('conn.browse_empty'))
+  } finally {
+    browseLoading.value = false
+  }
+}
+
+async function openBrowseConn(conn: Connection) {
+  browseConn.value = conn
+  browseStack.value = []
+  showBrowse.value = true
+  await loadBrowse('')
+}
+
+async function enterBrowseFolder(node: BrowseNode) {
+  if (!node.folder) return
+  browseStack.value.push({ id: node.id, name: node.name })
+  await loadBrowse(node.id)
+}
+
+async function browseParent() {
+  browseStack.value.pop()
+  const parent = browseStack.value[browseStack.value.length - 1]
+  await loadBrowse(parent ? parent.id : '')
+}
+
+onUnmounted(() => {
+  stopTracePolling()
+})
+
 const cols: DataTableColumns<Connection> = [
-  { title: 'ID', key: 'id', width: 160, render: (c: Connection) => h('code', { class: 'ops-mono', style: 'color:var(--amber);font-size:11px' }, c.id.slice(0, 12) + '…') },
-  { title: t('conn.col_name'), key: 'name', minWidth: 160, ellipsis: { tooltip: true }, render: (c: Connection) => h('span', { style: 'font-weight:600;color:var(--text-strong);white-space:nowrap;' }, c.name) },
-  { title: t('conn.col_driver'), key: 'driver', width: 140, render: (c: Connection) => h('span', { class: 'ops-tag amber' }, c.driver) },
+  { title: 'ID', key: 'id', width: 140, render: (c: Connection) => h('code', { class: 'ops-mono', style: 'color:var(--amber);font-size:11px' }, c.id.slice(0, 12) + '…') },
+  { title: t('conn.col_name'), key: 'name', minWidth: 150, ellipsis: { tooltip: true }, render: (c: Connection) => h('span', { style: 'font-weight:600;color:var(--text-strong);white-space:nowrap;' }, c.name) },
+  { title: t('conn.col_driver'), key: 'driver', width: 130, render: (c: Connection) => h('span', { class: 'ops-tag amber' }, c.driver) },
   {
     title: t('conn.col_status'),
     key: 'status',
@@ -171,13 +287,15 @@ const cols: DataTableColumns<Connection> = [
       return h('span', { class: 'ops-state ' + (connected ? 'live' : 'dead') }, t(connected ? 'devices.status_live' : 'devices.status_off'))
     }
   },
-  { title: t('conn.desc'), key: 'description', minWidth: 160, ellipsis: { tooltip: true } },
+  { title: t('conn.desc'), key: 'description', minWidth: 140, ellipsis: { tooltip: true } },
   {
     title: t('conn.col_actions'),
     key: 'action',
-    width: 180,
+    width: 310,
     render: (c: Connection) => h(NSpace, { size: 6, wrap: false }, () => [
       h(NButton, { class: 'ops-mini-button', size: 'small', onClick: () => openEdit(c.id) }, () => t('devices.action_edit')),
+      h(NButton, { class: 'ops-mini-button', size: 'small', type: 'info', onClick: () => openTrace(c) }, () => t('conn.trace')),
+      h(NButton, { class: 'ops-mini-button', size: 'small', onClick: () => openBrowseConn(c) }, () => t('conn.browse')),
       h(NButton, { class: 'ops-mini-button', size: 'small', type: 'error', onClick: () => onDelete(c.id) }, () => t('devices.action_del'))
     ])
   }
@@ -208,7 +326,7 @@ const cols: DataTableColumns<Connection> = [
     </section>
 
     <div class="ops-table-card">
-      <n-data-table :columns="cols" :data="connections" :bordered="false" :pagination="false" size="small" :scroll-x="940" />
+      <n-data-table :columns="cols" :data="connections" :bordered="false" :pagination="false" size="small" :scroll-x="1080" />
     </div>
 
     <!-- 新建 -->
@@ -227,9 +345,82 @@ const cols: DataTableColumns<Connection> = [
         <n-form-item :label="t('conn.name')" :required="true"><n-input v-model:value="formEdit.name" /></n-form-item>
         <n-form-item :label="t('conn.desc')"><n-input v-model:value="formEdit.description" /></n-form-item>
         <n-form-item :label="t('conn.driver')" :required="true"><n-select :value="formEdit.driver" :options="driverOptions()" @update:value="changeDriver(formEdit, $event)" /></n-form-item>
-        <n-form-item :label="t('gw.enabled')" v-if="false"><n-switch v-model:value="formEdit.enabled" /></n-form-item>
+        <n-form-item :label="t('gw.enabled')"><n-switch v-model:value="formEdit.enabled" /></n-form-item>
         <dynamic-config-form v-model="formEdit.config!" :schema="schemaFor(formEdit.driver)" />
       </n-form>
+    </n-modal>
+
+    <!-- 原始报文抓包 -->
+    <n-modal :show="showTrace" class="ops-dialog ops-dialog-wide" preset="dialog" :title="`${t('conn.trace_title')}: ${traceConn?.name || ''}`" @update:show="(v: boolean) => { if (!v) closeTrace() }">
+      <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; flex-wrap: wrap;">
+        <n-space size="small">
+          <n-button size="small" :type="traceState?.enabled ? 'warning' : 'primary'" :loading="traceLoading" @click="onToggleTrace">
+            {{ t(traceState?.enabled ? 'conn.trace_disable' : 'conn.trace_enable') }}
+          </n-button>
+          <n-button size="small" @click="fetchTrace">{{ t('conn.trace_refresh') }}</n-button>
+          <n-button size="small" type="error" @click="onClearTrace">{{ t('conn.trace_clear') }}</n-button>
+        </n-space>
+        <span class="ops-mono" style="font-size: 12px; color: var(--muted);">
+          {{ traceState?.frames?.length || 0 }} / {{ traceState?.capacity || 200 }}
+        </span>
+      </div>
+      <div style="max-height: 420px; overflow: auto; border: 1px solid var(--line);">
+        <table class="ops-table">
+          <thead>
+            <tr>
+              <th>{{ t('conn.trace_time') }}</th>
+              <th>{{ t('conn.trace_dir') }}</th>
+              <th>{{ t('conn.trace_len') }}</th>
+              <th>{{ t('conn.trace_hex') }}</th>
+              <th>{{ t('conn.trace_note') }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="fr in [...(traceState?.frames || [])].reverse()" :key="fr.id">
+              <td class="ops-mono" style="font-size: 11px; white-space: nowrap;">{{ fr.timestamp?.slice(11, 23) || fr.timestamp }}</td>
+              <td><span :class="fr.direction === 'tx' ? 'ops-badge-tx' : 'ops-badge-rx'">{{ fr.direction.toUpperCase() }}</span></td>
+              <td class="ops-mono">{{ fr.len }}B</td>
+              <td><code class="ops-hex-block">{{ fr.hex }}</code></td>
+              <td style="font-size: 12px; color: var(--muted);">{{ fr.note || '—' }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <div v-if="!traceState?.frames?.length" class="ops-empty">{{ t('conn.trace_empty') }}</div>
+      </div>
+    </n-modal>
+
+    <!-- 连接节点浏览 -->
+    <n-modal v-model:show="showBrowse" class="ops-dialog ops-dialog-wide" preset="dialog" :title="`${t('conn.browse_title')}: ${browseConn?.name || ''}`">
+      <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px;">
+        <div class="ops-mono" style="font-size: 12px; color: var(--muted);">
+          / {{ browseStack.map(s => s.name).join(' / ') }}
+        </div>
+        <n-button size="small" :disabled="!browseStack.length || browseLoading" @click="browseParent">{{ t('conn.browse_parent') }}</n-button>
+      </div>
+      <div style="max-height: 400px; overflow: auto; border: 1px solid var(--line);">
+        <table class="ops-table">
+          <thead>
+            <tr>
+              <th>NAME</th>
+              <th>NODE ID</th>
+              <th>TYPE</th>
+              <th>ACCESS</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="node in browseItems" :key="node.id" :style="node.folder ? 'cursor:pointer' : ''" @click="node.folder && enterBrowseFolder(node)">
+              <td>
+                <n-tag size="small" :type="node.folder ? 'info' : 'default'" style="margin-right: 6px;">{{ node.folder ? 'DIR' : 'VAR' }}</n-tag>
+                <strong>{{ node.name }}</strong>
+              </td>
+              <td><code class="ops-mono" style="font-size: 12px;">{{ node.id }}</code></td>
+              <td>{{ node.type || '—' }}</td>
+              <td>{{ (node.accessModes || []).join(', ') || '—' }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <div v-if="!browseLoading && !browseItems.length" class="ops-empty">{{ t('conn.browse_empty') }}</div>
+      </div>
     </n-modal>
   </div>
 </template>

@@ -274,3 +274,96 @@ func (h *ConnectionHandler) Drivers(c *gin.Context) {
 	descriptors := h.runner.DriverDescriptors()
 	c.JSON(http.StatusOK, gin.H{"items": descriptors})
 }
+
+// GetTrace 查询南向物理连接的抓包开关与最近环形缓存帧列表。
+func (h *ConnectionHandler) GetTrace(c *gin.Context) {
+	id := c.Param("id")
+	conn, err := h.store.GetConnection(c.Request.Context(), id)
+	if err != nil {
+		errResp(c, http.StatusInternalServerError, err)
+		return
+	}
+	if conn == nil {
+		errResp(c, http.StatusNotFound, errNotFound)
+		return
+	}
+	tracer := h.runner.Tracer()
+	frames := tracer.List(id)
+	if frames == nil {
+		frames = []core.PacketFrame{}
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"connectionId": id,
+		"enabled":      tracer.IsEnabled(id),
+		"capacity":     tracer.Capacity(),
+		"frames":       frames,
+	})
+}
+
+// ToggleTrace 开启或关闭指定连接的原始报文抓包。
+func (h *ConnectionHandler) ToggleTrace(c *gin.Context) {
+	id := c.Param("id")
+	conn, err := h.store.GetConnection(c.Request.Context(), id)
+	if err != nil {
+		errResp(c, http.StatusInternalServerError, err)
+		return
+	}
+	if conn == nil {
+		errResp(c, http.StatusNotFound, errNotFound)
+		return
+	}
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		errResp(c, http.StatusBadRequest, err)
+		return
+	}
+	h.runner.Tracer().SetEnabled(id, req.Enabled)
+	c.JSON(http.StatusOK, gin.H{
+		"connectionId": id,
+		"enabled":      req.Enabled,
+	})
+}
+
+// ClearTrace 清空指定连接的抓包缓存。
+func (h *ConnectionHandler) ClearTrace(c *gin.Context) {
+	id := c.Param("id")
+	conn, err := h.store.GetConnection(c.Request.Context(), id)
+	if err != nil {
+		errResp(c, http.StatusInternalServerError, err)
+		return
+	}
+	if conn == nil {
+		errResp(c, http.StatusNotFound, errNotFound)
+		return
+	}
+	h.runner.Tracer().Clear(id)
+	c.JSON(http.StatusOK, gin.H{
+		"connectionId": id,
+		"cleared":      true,
+	})
+}
+
+// Browse 按物理连接直接浏览协议节点树（例如 OPC UA 节点地址浏览）。
+func (h *ConnectionHandler) Browse(c *gin.Context) {
+	id := c.Param("id")
+	conn, err := h.store.GetConnection(c.Request.Context(), id)
+	if err != nil {
+		errResp(c, http.StatusInternalServerError, err)
+		return
+	}
+	if conn == nil {
+		errResp(c, http.StatusNotFound, errNotFound)
+		return
+	}
+	nodes, err := h.runner.BrowseConnection(c.Request.Context(), id, c.Query("nodeId"))
+	if err != nil {
+		errResp(c, http.StatusInternalServerError, err)
+		return
+	}
+	if nodes == nil {
+		nodes = []core.NodeItem{}
+	}
+	c.JSON(http.StatusOK, gin.H{"items": nodes})
+}

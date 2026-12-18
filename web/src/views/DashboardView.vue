@@ -1,19 +1,91 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
+import { NForm, NFormItem, NInput, NModal, NSelect, useMessage } from 'naive-ui'
 import { useOperations } from '@/composables/useOperations'
 import { useI18n } from '@/i18n'
 import OpsTrendChart from '@/components/OpsTrendChart.vue'
 import { formatGoDateTime } from '@/utils/time'
+import { exportGatewayConfig, importGatewayConfig, type GatewayConfigBundle } from '@/api'
 
 const router = useRouter()
 const { t } = useI18n()
+const msg = useMessage()
 const { data, error, connectedConnections, enabledConnections, connectedGroups, enabledGroups, connectedNorth, enabledNorth, criticalAlarms, overallHealth, history, refresh } = useOperations()
 const warningAlarms = computed(() => data.value.alarms.filter(item => item.severity === 'warning').length)
 const ioCount = computed(() => data.value.groups.reduce((total, group) => total + Object.entries(group.stats || {}).reduce((sum, [key, value]) => key.startsWith('ok.') ? sum + value : sum, 0), 0))
 const ioErrors = computed(() => data.value.groups.reduce((total, group) => total + (group.stats?.err || 0), 0))
+const diskQueuePending = computed(() => (data.value.northApps || []).reduce((sum, app) => sum + (app.stats?.diskQueueDepth || 0) + (app.stats?.queueDepth || 0), 0))
+const eventBusDropped = computed(() => data.value.runtime?.eventBusDropped || 0)
 const health = overallHealth
 const time = formatGoDateTime
+
+const exporting = ref(false)
+const showImport = ref(false)
+const importing = ref(false)
+const importMode = ref<'merge' | 'replace'>('merge')
+const importText = ref('')
+
+async function onExportConfig() {
+  exporting.value = true
+  try {
+    const bundle = await exportGatewayConfig()
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `jetlinks-edge-config-${new Date().toISOString().slice(0, 10)}.json`
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    URL.revokeObjectURL(url)
+    msg.success(t('dash.export_success'))
+  } catch (err: any) {
+    msg.error(err?.response?.data?.error || err?.message || t('common.load_failed'))
+  } finally {
+    exporting.value = false
+  }
+}
+
+function openImportModal() {
+  importMode.value = 'merge'
+  importText.value = ''
+  showImport.value = true
+}
+
+function onSelectImportFile(ev: Event) {
+  const input = ev.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+  const reader = new FileReader()
+  reader.onload = () => {
+    importText.value = String(reader.result || '')
+  }
+  reader.readAsText(file)
+}
+
+async function onImportConfirm() {
+  let bundle: GatewayConfigBundle
+  try {
+    bundle = JSON.parse(importText.value)
+  } catch (err: any) {
+    msg.error(err?.message || 'Invalid JSON')
+    return false
+  }
+  importing.value = true
+  try {
+    await importGatewayConfig(bundle, importMode.value)
+    msg.success(t('dash.import_success'))
+    showImport.value = false
+    await refresh()
+    return true
+  } catch (err: any) {
+    msg.error(err?.response?.data?.error || err?.message || t('common.save_failed'))
+    return false
+  } finally {
+    importing.value = false
+  }
+}
 
 function getPluginStyle(type: string) {
   const t = type.toLowerCase()
@@ -34,7 +106,17 @@ function getPluginStyle(type: string) {
 
 <template>
   <div class="ops-page dashboard">
-    <div class="ops-heading"><div><h1 class="ops-title">{{ t('dash.overview') }}</h1><p class="ops-subtitle">{{ t('dash.subtitle_main') }}</p></div><div class="ops-actions"><button class="ops-button" @click="refresh">{{ t('devices.refresh') }}</button><button class="ops-button" @click="router.push('/groups')">{{ t('nav.devices') }}</button><button class="ops-button primary" @click="router.push('/topology')">{{ t('dash.quick_ops') }}</button></div></div>
+    <div class="ops-heading">
+      <div><h1 class="ops-title">{{ t('dash.overview') }}</h1><p class="ops-subtitle">{{ t('dash.subtitle_main') }}</p></div>
+      <div class="ops-actions">
+        <button class="ops-button" @click="refresh">{{ t('devices.refresh') }}</button>
+        <button class="ops-button" @click="router.push('/monitor')">{{ t('nav.monitor') }}</button>
+        <button class="ops-button" @click="router.push('/templates')">{{ t('nav.templates') }}</button>
+        <button class="ops-button" :disabled="exporting" @click="onExportConfig">{{ t('dash.export_config') }}</button>
+        <button class="ops-button" @click="openImportModal">{{ t('dash.import_config') }}</button>
+        <button class="ops-button primary" @click="router.push('/topology')">{{ t('dash.quick_ops') }}</button>
+      </div>
+    </div>
     <div v-if="error" class="ops-error">{{ error }}</div>
 
     <section class="ops-panel health-panel">
@@ -45,7 +127,7 @@ function getPluginStyle(type: string) {
         <div><span>{{ t('north.total_count') }}</span><strong>{{ data.northApps.length }}</strong><small><b>{{ connectedNorth }}</b> {{ t('common.online') }}&nbsp;&nbsp;{{ data.northApps.length - connectedNorth }} {{ t('common.offline') }}</small></div>
         <div class="health-score"><span>{{ t('dash.health_score') }}</span><strong>{{ health }}%</strong><small>{{ t('severity.critical') }} {{ criticalAlarms }} · {{ t('severity.warning') }} {{ warningAlarms }}</small></div>
         <div><span>{{ t('dash.data_collect') }}</span><strong>{{ ioCount }}</strong><small><b>{{ t('dash.success') }}</b>&nbsp;&nbsp;{{ t('dash.failed') }} {{ ioErrors }}</small></div>
-        <div><span>{{ t('dash.gw_status') }}</span><strong class="cyan">{{ t('dash.status_normal') }}</strong><small>{{ t('dash.tasks_count').replace('{count}', String(enabledGroups)) }}</small></div>
+        <div><span>{{ t('dash.gw_status') }}</span><strong class="cyan">{{ t('dash.status_normal') }}</strong><small>{{ t('dash.tasks_count').replace('{count}', String(enabledGroups)) }}</small><small>{{ t('dash.disk_queue') }}: <b>{{ diskQueuePending }}</b> · {{ t('dash.eventbus_dropped') }}: {{ eventBusDropped }}</small></div>
       </div>
     </section>
 

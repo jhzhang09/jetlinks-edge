@@ -47,6 +47,7 @@ export interface ExtensionDescriptor {
   connectionSchema?: ConfigField[]
   tagSchema?: ConfigField[]
   configSchema?: ConfigField[]
+  bindingSchema?: ConfigField[]
 }
 
 export interface ExternalPlugin {
@@ -64,11 +65,11 @@ export interface PluginChangeSet {
 }
 
 export function listExternalPlugins() {
-  return http.get('/plugins').then((r: any) => r.data as { directory: string; items: ExternalPlugin[] })
+  return http.get('/plugins').then((r: any) => r.data as { directory: string; items: ExternalPlugin[]; errors?: Record<string, string> })
 }
 
 export function reloadExternalPlugins() {
-  return http.post('/plugins/reload').then((r: any) => r.data as { changes: PluginChangeSet; items: ExternalPlugin[] })
+  return http.post('/plugins/reload').then((r: any) => r.data as { changes: PluginChangeSet; items: ExternalPlugin[]; errors?: Record<string, string> })
 }
 export function listDriverExtensions() {
   return http.get('/extensions/drivers').then((r: any) => r.data as { items: ExtensionDescriptor[] })
@@ -104,6 +105,8 @@ export interface NorthAppStatus {
   running: boolean
   connected: boolean
   lastError?: string
+  stats?: Record<string, number>
+  lastTime?: string
 }
 
 export function listNorthApps() {
@@ -172,7 +175,9 @@ export interface Group {
   intervalMs: number
   config: Record<string, any>
   enabled: boolean
+  mode?: 'poll' | 'subscribe'
   northAppId?: string
+  bindings?: GroupNorthAppBinding[]
   device: DeviceConfig
   tags?: Tag[]
 }
@@ -206,7 +211,12 @@ export interface Tag {
   byteOrder: string
   bit: number
   decimal: number
+  bias?: number
   precision: number
+  deadband?: number
+  reportOnChange?: boolean
+  minReportIntervalMs?: number
+  valueMap?: Record<string, string>
   access: 'ro' | 'wo' | 'rw'
   description?: string
   config: Record<string, any>
@@ -231,7 +241,7 @@ export function writeTag(id: string, value: any) {
   return http.post(`/tags/${id}/write`, { value }).then((r: any) => r.data)
 }
 export function lastValues(groupId: string) {
-  return http.get(`/groups/${groupId}/values`).then((r: any) => r.data as Record<string, { value: any; quality: string; time: string }>)
+  return http.get(`/groups/${groupId}/values`).then((r: any) => r.data as Record<string, { value: any; raw?: any; quality: string; error?: string; time: string }>)
 }
 
 // ===== Status =====
@@ -286,6 +296,7 @@ export interface OperationRuntime {
   memorySysBytes: number
   memoryUsedPercent: number
   uptimeSeconds: number
+  eventBusDropped?: number
 }
 
 export interface OperationConnection {
@@ -318,4 +329,410 @@ export function operations() {
 
 export function browseOPCUA(groupId: string, nodeId?: string) {
   return http.get(`/groups/${groupId}/opcua/browse`, { params: { nodeId } }).then((r: any) => r.data as { items: any[] })
+}
+
+// ==================== Phase 3: Bindings, Templates, Batch Tags, Config I/O, Alarms, Rules, SSE, Trace ====================
+
+export interface GroupNorthAppBinding {
+  groupId: string
+  northAppId: string
+  config?: Record<string, any>
+  createdAt?: string
+}
+
+export function listBindings(params?: { groupId?: string; northAppId?: string }) {
+  return http.get('/bindings', { params }).then((r: any) => (r.data.items || []) as GroupNorthAppBinding[])
+}
+
+export function saveBinding(data: { groupId: string; northAppId: string; config?: Record<string, any> }) {
+  return http.post('/bindings', data).then((r: any) => r.data as GroupNorthAppBinding)
+}
+
+export function updateBinding(groupId: string, northAppId: string, config: Record<string, any>) {
+  return http
+    .put(`/bindings/${encodeURIComponent(groupId)}/${encodeURIComponent(northAppId)}`, { config })
+    .then((r: any) => r.data as GroupNorthAppBinding)
+}
+
+export function deleteBinding(groupId: string, northAppId: string) {
+  return http
+    .delete(`/bindings/${encodeURIComponent(groupId)}/${encodeURIComponent(northAppId)}`)
+    .then((r: any) => r.data as { groupId: string; northAppId: string; deleted: boolean })
+}
+
+export interface TemplateTag {
+  name: string
+  address: string
+  type: string
+  byteOrder?: string
+  bit?: number
+  decimal?: number
+  bias?: number
+  precision?: number
+  deadband?: number
+  reportOnChange?: boolean
+  minReportIntervalMs?: number
+  valueMap?: Record<string, string>
+  access: 'ro' | 'wo' | 'rw'
+  description?: string
+  config?: Record<string, any>
+}
+
+export interface DeviceTemplate {
+  id: string
+  name: string
+  driver: string
+  description?: string
+  groupConfig?: Record<string, any>
+  tags: TemplateTag[]
+  createdAt?: string
+  updatedAt?: string
+}
+
+export interface ApplyTemplateRequest {
+  connectionId: string
+  groupId?: string
+  name?: string
+  description?: string
+  mode?: 'poll' | 'subscribe'
+  intervalMs?: number
+  enabled?: boolean
+  northAppId?: string
+  bindings?: GroupNorthAppBinding[]
+  device?: DeviceConfig
+  groupConfig?: Record<string, any>
+  addressOffset?: number
+}
+
+export interface ApplyTemplateResult {
+  group: Group
+  tags: Tag[]
+}
+
+export function listTemplates() {
+  return http.get('/templates').then((r: any) => (r.data.items || []) as DeviceTemplate[])
+}
+
+export function getTemplate(id: string) {
+  return http.get(`/templates/${encodeURIComponent(id)}`).then((r: any) => r.data as DeviceTemplate)
+}
+
+export function createTemplate(data: Partial<DeviceTemplate>) {
+  return http.post('/templates', data).then((r: any) => r.data as DeviceTemplate)
+}
+
+export function updateTemplate(id: string, data: Partial<DeviceTemplate>) {
+  return http.put(`/templates/${encodeURIComponent(id)}`, data).then((r: any) => r.data as DeviceTemplate)
+}
+
+export function deleteTemplate(id: string) {
+  return http.delete(`/templates/${encodeURIComponent(id)}`).then((r: any) => r.data)
+}
+
+export function applyTemplate(id: string, data: ApplyTemplateRequest) {
+  return http.post(`/templates/${encodeURIComponent(id)}/apply`, data).then((r: any) => r.data as ApplyTemplateResult)
+}
+
+export function saveGroupAsTemplate(groupId: string, data?: { id?: string; name?: string; description?: string }) {
+  return http
+    .post(`/groups/${encodeURIComponent(groupId)}/save-template`, data || {})
+    .then((r: any) => r.data as DeviceTemplate)
+}
+
+export interface BatchTagError {
+  index: number
+  name?: string
+  error: string
+}
+
+export interface BatchTagsRequest {
+  upsert?: Partial<Tag>[]
+  deleteIds?: string[]
+}
+
+export interface BatchTagsResult {
+  upserted: number
+  deleted: number
+  items: Tag[]
+}
+
+export interface ImportTagsResult {
+  dryRun?: boolean
+  total?: number
+  validCount?: number
+  invalidCount?: number
+  imported?: number
+  items?: Tag[]
+  errors?: BatchTagError[]
+  error?: string
+}
+
+export function batchTags(groupId: string, data: BatchTagsRequest) {
+  return http.post(`/groups/${encodeURIComponent(groupId)}/tags/batch`, data).then((r: any) => r.data as BatchTagsResult)
+}
+
+export function importTags(
+  groupId: string,
+  payload: File | Partial<Tag>[] | string,
+  options?: { dryRun?: boolean; format?: 'csv' | 'json' }
+) {
+  const params: Record<string, any> = {}
+  if (options?.dryRun) params.dryRun = 'true'
+  if (options?.format) params.format = options.format
+
+  if (payload instanceof File) {
+    const fd = new FormData()
+    fd.append('file', payload)
+    return http
+      .post(`/groups/${encodeURIComponent(groupId)}/tags/import`, fd, {
+        params,
+        headers: { 'Content-Type': 'multipart/form-data' }
+      })
+      .then((r: any) => r.data as ImportTagsResult)
+  }
+
+  if (Array.isArray(payload)) {
+    return http
+      .post(`/groups/${encodeURIComponent(groupId)}/tags/import`, payload, { params })
+      .then((r: any) => r.data as ImportTagsResult)
+  }
+
+  const trimmed = payload.trim()
+  const isJson = options?.format === 'json' || trimmed.startsWith('[') || trimmed.startsWith('{')
+  return http
+    .post(`/groups/${encodeURIComponent(groupId)}/tags/import`, payload, {
+      params,
+      headers: { 'Content-Type': isJson ? 'application/json' : 'text/csv; charset=utf-8' }
+    })
+    .then((r: any) => r.data as ImportTagsResult)
+}
+
+export async function downloadExportTags(groupId: string, format: 'csv' | 'json' = 'csv') {
+  const resp = await http.get(`/groups/${encodeURIComponent(groupId)}/tags/export`, {
+    params: { format },
+    responseType: 'blob'
+  })
+  const blob = resp.data instanceof Blob ? resp.data : new Blob([resp.data])
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `tags-${groupId}.${format}`
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  URL.revokeObjectURL(url)
+}
+
+export interface GatewayConfigBundle {
+  version: string
+  exportedAt?: string
+  connections: Connection[]
+  northApps: NorthApp[]
+  groups: Group[]
+  bindings: GroupNorthAppBinding[]
+  tags: Tag[]
+  templates: DeviceTemplate[]
+  rules: EdgeRule[]
+}
+
+export function exportGatewayConfig() {
+  return http.get('/config/export').then((r: any) => r.data as GatewayConfigBundle)
+}
+
+export function importGatewayConfig(bundle: GatewayConfigBundle, mode: 'merge' | 'replace' = 'merge') {
+  return http.post('/config/import', bundle, { params: { mode } }).then((r: any) => r.data)
+}
+
+export interface AlarmRecord {
+  id: string
+  dedupeKey: string
+  sourceType: string
+  sourceId: string
+  sourceName: string
+  ruleId?: string
+  severity: 'critical' | 'warning' | 'info' | string
+  status: 'active' | 'acknowledged' | 'resolved' | string
+  message: string
+  details?: Record<string, any>
+  count: number
+  firstSeenAt: string
+  lastSeenAt: string
+  ackedAt?: string
+  ackedBy?: string
+  resolvedAt?: string
+}
+
+export interface AlarmListResponse {
+  items: AlarmRecord[]
+  total: number
+}
+
+export function listAlarms(params?: {
+  status?: string
+  severity?: string
+  sourceType?: string
+  limit?: number
+  offset?: number
+}) {
+  return http.get('/alarms', { params }).then((r: any) => r.data as AlarmListResponse)
+}
+
+export function ackAlarm(id: string) {
+  return http.post(`/alarms/${encodeURIComponent(id)}/ack`).then((r: any) => r.data as AlarmRecord)
+}
+
+export function resolveAlarm(id: string) {
+  return http.post(`/alarms/${encodeURIComponent(id)}/resolve`).then((r: any) => r.data as AlarmRecord)
+}
+
+export interface RuleCondition {
+  tagName: string
+  operator: 'gt' | 'gte' | 'lt' | 'lte' | 'eq' | 'neq' | 'bad_quality' | string
+  threshold?: any
+}
+
+export interface RuleAction {
+  type: 'raise_alarm' | 'write_tag' | 'log' | string
+  severity?: 'critical' | 'warning' | 'info' | string
+  message?: string
+  targetGroupId?: string
+  targetTagId?: string
+  targetTagName?: string
+  value?: any
+}
+
+export interface EdgeRule {
+  id: string
+  name: string
+  description?: string
+  enabled: boolean
+  groupId?: string
+  conditions: RuleCondition[]
+  logic: 'and' | 'or' | string
+  durationMs: number
+  cooldownMs: number
+  actions: RuleAction[]
+  createdAt?: string
+  updatedAt?: string
+}
+
+export interface ConditionEvalResult {
+  tagName: string
+  operator: string
+  threshold?: any
+  actual?: any
+  quality?: string
+  matched: boolean
+}
+
+export interface RuleTestResult {
+  ruleId: string
+  matched: boolean
+  conditions: ConditionEvalResult[]
+}
+
+export function listRules() {
+  return http.get('/rules').then((r: any) => (r.data.items || []) as EdgeRule[])
+}
+
+export function getRule(id: string) {
+  return http.get(`/rules/${encodeURIComponent(id)}`).then((r: any) => r.data as EdgeRule)
+}
+
+export function createRule(data: Partial<EdgeRule>) {
+  return http.post('/rules', data).then((r: any) => r.data as EdgeRule)
+}
+
+export function updateRule(id: string, data: Partial<EdgeRule>) {
+  return http.put(`/rules/${encodeURIComponent(id)}`, data).then((r: any) => r.data as EdgeRule)
+}
+
+export function deleteRule(id: string) {
+  return http.delete(`/rules/${encodeURIComponent(id)}`).then((r: any) => r.data)
+}
+
+export function testRule(id: string, data?: { groupId?: string; values?: Record<string, any> }) {
+  return http.post(`/rules/${encodeURIComponent(id)}/test`, data || {}).then((r: any) => r.data as RuleTestResult)
+}
+
+export interface PacketFrame {
+  id: number
+  timestamp: string
+  connectionId: string
+  direction: 'tx' | 'rx' | string
+  hex: string
+  len: number
+  note?: string
+}
+
+export interface ConnectionTraceState {
+  connectionId: string
+  enabled: boolean
+  capacity: number
+  frames: PacketFrame[]
+}
+
+export function getConnectionTrace(id: string) {
+  return http.get(`/connections/${encodeURIComponent(id)}/trace`).then((r: any) => r.data as ConnectionTraceState)
+}
+
+export function toggleConnectionTrace(id: string, enabled: boolean) {
+  return http
+    .post(`/connections/${encodeURIComponent(id)}/trace`, { enabled })
+    .then((r: any) => r.data as { connectionId: string; enabled: boolean })
+}
+
+export function clearConnectionTrace(id: string) {
+  return http
+    .delete(`/connections/${encodeURIComponent(id)}/trace`)
+    .then((r: any) => r.data as { connectionId: string; cleared: boolean })
+}
+
+export interface BrowseNode {
+  id: string
+  name: string
+  folder: boolean
+  type?: string
+  accessModes?: string[]
+  configuration?: Record<string, any>
+}
+
+export function browseConnectionNodes(id: string, nodeId = '') {
+  return http
+    .get(`/connections/${encodeURIComponent(id)}/browse`, { params: nodeId ? { nodeId } : undefined })
+    .then((r: any) => (r.data.items || []) as BrowseNode[])
+}
+
+export interface SampleBatchValue {
+  tagId: string
+  name: string
+  value: any
+  raw?: any
+  quality: string
+  error?: string
+  time: string
+}
+
+export interface SampleBatch {
+  groupId: string
+  connectionId: string
+  driver: string
+  groupName: string
+  values: SampleBatchValue[]
+  timestamp: string
+}
+
+export function issueStreamTicket() {
+  return http.post('/stream/ticket').then((r: any) => r.data as { ticket: string; expiresIn: number })
+}
+
+export async function openValueStream(groupId?: string): Promise<EventSource> {
+  const { ticket } = await issueStreamTicket()
+  const params = new URLSearchParams({ ticket })
+  if (groupId) params.set('groupId', groupId)
+  return new EventSource(`/api/v1/stream/values?${params.toString()}`)
+}
+
+export function fetchMetricsText() {
+  return http.get('/metrics', { baseURL: '', responseType: 'text' }).then((r: any) => r.data as string)
 }

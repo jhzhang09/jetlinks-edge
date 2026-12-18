@@ -23,7 +23,10 @@ const router = createRouter({
         { path: 'connections', name: 'connections', component: () => import('@/views/ConnectionsView.vue') },
         { path: 'groups', name: 'groups', component: () => import('@/views/GroupsView.vue') },
         { path: 'groups/:id', name: 'group-detail', component: () => import('@/views/GroupDetailView.vue') },
-        { path: 'northbound', name: 'northbound', component: () => import('@/views/NorthboundView.vue') }
+        { path: 'northbound', name: 'northbound', component: () => import('@/views/NorthboundView.vue') },
+        { path: 'monitor', name: 'monitor', component: () => import('@/views/MonitorView.vue') },
+        { path: 'templates', name: 'templates', component: () => import('@/views/TemplatesView.vue') },
+        { path: 'rules', name: 'rules', component: () => import('@/views/RulesView.vue') }
       ]
     }
   ]

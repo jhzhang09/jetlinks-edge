@@ -27,9 +27,12 @@ const menuItems = computed(() => [
   { label: t('nav.overview'), code: 'OV', path: '/dashboard' },
   { label: t('nav.connections'), code: 'CN', path: '/connections' },
   { label: t('nav.devices'), code: 'SB', path: '/groups' },
+  { label: t('nav.monitor'), code: 'RT', path: '/monitor' },
+  { label: t('nav.templates'), code: 'TM', path: '/templates' },
+  { label: t('nav.rules'), code: 'RL', path: '/rules' },
   { label: t('nav.topology'), code: 'TP', path: '/topology' },
   { label: t('nav.gateway'), code: 'NB', path: '/northbound' },
-	  { label: t('nav.plugins'), code: 'PX', path: '/plugins' },
+  { label: t('nav.plugins'), code: 'PX', path: '/plugins' },
   { label: t('nav.alarms'), code: 'AL', path: '/alarms', count: data.value.alarms.length }
 ])
 const uptime = computed(() => {
@@ -114,7 +117,7 @@ function handleUserAction(key: string) {
 <style scoped>
 .shell { min-height: 100vh; display: flex; background: var(--bg); }.sidebar { position: fixed; inset: 0 auto 0 0; z-index: 10; width: 204px; display: flex; flex-direction: column; border-right: 1px solid var(--line); background: #0b151e; transition: width 0.2s ease-in-out; }
 .brand { height: 66px; display: flex; align-items: center; gap: 11px; padding: 0 18px; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: #edf4f6; cursor: pointer; }.brand-mark { width: 32px; height: 32px; display: grid; flex: 0 0 32px; place-items: center; border: 1px solid var(--cyan); color: var(--cyan); font: 700 11px var(--mono); }.brand strong { font-size: 15px; white-space: nowrap; }
-.nav { flex: 1; padding: 9px 0; }.nav button { width: 100%; height: 54px; display: grid; grid-template-columns: 30px 1fr 24px; align-items: center; padding: 0 18px; border: 0; border-left: 3px solid transparent; background: transparent; color: #a5b5bd; font-size: 15px; font-weight: 600; text-align: left; cursor: pointer; }.nav button:hover, .nav button.active { background: #12232d; color: #e7f0f3; }.nav button.active { border-left-color: var(--cyan); color: var(--cyan); }.nav-code { color: #58717e; font: 11px var(--mono); }.nav b, .account b { display: grid; place-items: center; min-width: 20px; height: 20px; border-radius: 10px; background: var(--red); color: white; font-size: 12px; }
+.nav { flex: 1; padding: 9px 0; overflow-y: auto; }.nav button { width: 100%; height: 46px; display: grid; grid-template-columns: 30px 1fr 24px; align-items: center; padding: 0 18px; border: 0; border-left: 3px solid transparent; background: transparent; color: #a5b5bd; font-size: 14px; font-weight: 600; text-align: left; cursor: pointer; }.nav button:hover, .nav button.active { background: #12232d; color: #e7f0f3; }.nav button.active { border-left-color: var(--cyan); color: var(--cyan); }.nav-code { color: #58717e; font: 11px var(--mono); }.nav b, .account b { display: grid; place-items: center; min-width: 20px; height: 20px; border-radius: 10px; background: var(--red); color: white; font-size: 12px; }
 .collapse { height: 50px; border: 0; border-top: 1px solid var(--line); background: transparent; color: var(--muted); text-align: left; padding-left: 22px; cursor: pointer; transition: padding 0.2s ease-in-out; }.workspace { width: calc(100% - 204px); min-height: 100vh; margin-left: 204px; transition: width 0.2s ease-in-out, margin-left 0.2s ease-in-out; }
 .topbar { height: 66px; position: sticky; top: 0; z-index: 8; display: flex; align-items: center; border-bottom: 1px solid var(--line); background: rgba(7,16,25,.98); }
 .gateway, .runtime, .resources, .account { min-width: 0; height: 100%; display: flex; align-items: center; border-right: 1px solid var(--line); }

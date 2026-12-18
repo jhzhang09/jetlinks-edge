@@ -1,33 +1,171 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { useMessage } from 'naive-ui'
+import { NButton, NSelect, NSpace, useMessage } from 'naive-ui'
 import { useOperations } from '@/composables/useOperations'
 import { useI18n } from '@/i18n'
 import OpsTrendChart from '@/components/OpsTrendChart.vue'
 import { formatGoDateTime } from '@/utils/time'
+import { listAlarms, ackAlarm, resolveAlarm, openValueStream, type AlarmRecord } from '@/api'
 
 const { t } = useI18n()
 const router = useRouter()
 const message = useMessage()
 const { data, error, recover, refresh, history } = useOperations()
+
+const persistentAlarms = ref<AlarmRecord[]>([])
+const persistentTotal = ref(0)
+const statusFilter = ref<string>('all')
+const severity = ref<string>('all')
+const sourceFilter = ref<string>('')
 const selectedId = ref('')
-const severity = ref<'all' | 'critical' | 'warning'>('all')
 const recovering = ref(false)
-const alarms = computed(() => severity.value === 'all' ? data.value.alarms : data.value.alarms.filter(item => item.severity === severity.value))
-const selected = computed(() => data.value.alarms.find(item => item.id === selectedId.value) || alarms.value[0])
-const relatedValues = computed(() => selected.value ? data.value.recentValues.filter(item => item.groupId === selected.value?.sourceId).slice(0, 8) : [])
-const suggestions = computed(() => selected.value?.sourceType === 'north' 
-  ? [t('alarms.suggest.north_net'), t('alarms.suggest.north_auth'), t('alarms.suggest.north_restart')] 
+const acting = ref(false)
+let alarmStream: EventSource | null = null
+
+const sourceOptions = computed(() => [
+  { label: t('alarms.all'), value: '' },
+  { label: 'tag', value: 'tag' },
+  { label: 'rule', value: 'rule' },
+  { label: 'group', value: 'group' },
+  { label: 'connection', value: 'connection' },
+  { label: 'north', value: 'north' }
+])
+
+async function loadPersistentAlarms() {
+  try {
+    const res = await listAlarms({
+      status: statusFilter.value === 'all' ? undefined : statusFilter.value,
+      severity: severity.value === 'all' ? undefined : severity.value,
+      sourceType: sourceFilter.value || undefined,
+      limit: 100
+    })
+    persistentAlarms.value = res.items || []
+    persistentTotal.value = res.total || 0
+  } catch (err: any) {
+    message.error(err?.response?.data?.error || err?.message || t('common.load_failed'))
+  }
+}
+
+async function connectAlarmSSE() {
+  try {
+    if (alarmStream) {
+      alarmStream.close()
+      alarmStream = null
+    }
+    const es = await openValueStream()
+    es.addEventListener('alarm', () => {
+      void loadPersistentAlarms()
+    })
+    es.onerror = () => {
+      es.close()
+      if (alarmStream === es) alarmStream = null
+    }
+    alarmStream = es
+  } catch {}
+}
+
+onMounted(() => {
+  void loadPersistentAlarms()
+  void connectAlarmSSE()
+})
+
+onUnmounted(() => {
+  if (alarmStream) {
+    alarmStream.close()
+    alarmStream = null
+  }
+})
+
+watch([statusFilter, severity, sourceFilter], () => {
+  void loadPersistentAlarms()
+})
+
+const alarms = computed(() => persistentAlarms.value)
+const selected = computed(() => persistentAlarms.value.find(item => item.id === selectedId.value) || persistentAlarms.value[0])
+
+function targetRoute(rec?: AlarmRecord) {
+  if (!rec) return '/topology'
+  if (rec.sourceType === 'tag') {
+    const gid = rec.sourceId.split(':')[0]
+    return gid ? `/groups/${gid}` : '/groups'
+  }
+  if (rec.sourceType === 'group') return `/groups/${rec.sourceId}`
+  if (rec.sourceType === 'connection') return '/connections'
+  if (rec.sourceType === 'north') return '/northbound'
+  if (rec.sourceType === 'rule') return '/rules'
+  return '/topology'
+}
+
+const relatedValues = computed(() => {
+  if (!selected.value) return []
+  const gid = selected.value.sourceType === 'tag' ? selected.value.sourceId.split(':')[0] : selected.value.sourceId
+  return data.value.recentValues.filter(item => item.groupId === gid).slice(0, 8)
+})
+
+const suggestions = computed(() => selected.value?.sourceType === 'north'
+  ? [t('alarms.suggest.north_net'), t('alarms.suggest.north_auth'), t('alarms.suggest.north_restart')]
   : [t('alarms.suggest.south_net'), t('alarms.suggest.south_port'), t('alarms.suggest.south_reload')])
-watch(alarms, items => { if (!selectedId.value && items.length) selectedId.value = items[0].id }, { immediate: true })
+
+watch(alarms, items => {
+  if ((!selectedId.value || !items.some(i => i.id === selectedId.value)) && items.length) {
+    selectedId.value = items[0].id
+  }
+}, { immediate: true })
+
 const time = formatGoDateTime
+
+async function refreshAll() {
+  await Promise.all([refresh(), loadPersistentAlarms()])
+}
+
+async function onAck() {
+  if (!selected.value) return
+  acting.value = true
+  try {
+    await ackAlarm(selected.value.id)
+    message.success(t('alarms.status_acked'))
+    await loadPersistentAlarms()
+  } catch (err: any) {
+    message.error(err?.response?.data?.error || err?.message || t('common.save_failed'))
+  } finally {
+    acting.value = false
+  }
+}
+
+async function onResolve() {
+  if (!selected.value) return
+  acting.value = true
+  try {
+    await resolveAlarm(selected.value.id)
+    message.success(t('alarms.status_resolved'))
+    await loadPersistentAlarms()
+  } catch (err: any) {
+    message.error(err?.response?.data?.error || err?.message || t('common.save_failed'))
+  } finally {
+    acting.value = false
+  }
+}
+
 async function retry() {
   if (!selected.value) return
   recovering.value = true
-  try { await recover(selected.value.sourceType, selected.value.sourceId); message.success(t('alarms.recheck_success')) }
-  catch (cause: any) { message.error(cause?.message || t('common.reload_failed')) }
-  finally { recovering.value = false }
+  const srcId = selected.value.sourceType === 'tag' ? selected.value.sourceId.split(':')[0] : selected.value.sourceId
+  try {
+    await recover(selected.value.sourceType, srcId)
+    message.success(t('alarms.recheck_success'))
+    await loadPersistentAlarms()
+  } catch (cause: any) {
+    message.error(cause?.message || t('common.reload_failed'))
+  } finally {
+    recovering.value = false
+  }
+}
+
+function statusLabel(st: string) {
+  if (st === 'acknowledged') return t('alarms.status_acked')
+  if (st === 'resolved') return t('alarms.status_resolved')
+  return t('alarms.status_active')
 }
 </script>
 
@@ -36,28 +174,63 @@ async function retry() {
     <div class="ops-heading" style="padding: 16px 20px 0 20px;">
       <div>
         <h1 class="ops-title">{{ t('nav.alarms') }}</h1>
-        <p class="ops-subtitle">{{ t('alarms.details_diagnosis') }}</p>
+        <p class="ops-subtitle">{{ t('alarms.history_total') }}: {{ persistentTotal }} · {{ t('alarms.details_diagnosis') }}</p>
       </div>
       <div class="ops-actions">
-        <button class="ops-button" @click="refresh">{{ t('devices.refresh') }}</button>
+        <button class="ops-button" @click="refreshAll">{{ t('devices.refresh') }}</button>
       </div>
     </div>
     <div v-if="error" class="ops-error" style="margin: 10px 20px 0 20px;">{{ error }}</div>
     <div class="alarm-layout">
       <section class="queue-column">
-        <header><strong>{{ t('alarms.queue') }} <small>({{ data.alarms.length }})</small></strong></header>
-        <div class="severity-tabs"><button :class="{ active: severity === 'all' }" @click="severity = 'all'">{{ t('common.all') }} {{ data.alarms.length }}</button><button :class="{ active: severity === 'critical' }" @click="severity = 'critical'">{{ t('severity.critical') }} {{ data.alarms.filter(item => item.severity === 'critical').length }}</button><button :class="{ active: severity === 'warning' }" @click="severity = 'warning'">{{ t('severity.warning') }} {{ data.alarms.filter(item => item.severity === 'warning').length }}</button></div>
-        <button v-for="alarm in alarms" :key="alarm.id" class="alarm-card" :class="{ selected: selected?.id === alarm.id, critical: alarm.severity === 'critical' }" @click="selectedId = alarm.id"><span><time>{{ time(alarm.time) }}</time><b>{{ t('severity.' + alarm.severity) }}</b></span><strong>{{ alarm.sourceName }} {{ alarm.message }}</strong><small>{{ t('source.' + alarm.sourceType) }} / {{ alarm.sourceId }}</small><em>{{ t('alarms.unresolved') }}</em></button>
+        <header>
+          <strong>{{ t('alarms.queue') }} <small>({{ persistentTotal }})</small></strong>
+          <n-select v-model:value="sourceFilter" :options="sourceOptions" size="tiny" style="width: 110px;" />
+        </header>
+        <div class="severity-tabs" style="grid-template-columns: repeat(4, 1fr);">
+          <button :class="{ active: statusFilter === 'all' }" @click="statusFilter = 'all'">{{ t('alarms.all') }}</button>
+          <button :class="{ active: statusFilter === 'active' }" @click="statusFilter = 'active'">{{ t('alarms.status_active') }}</button>
+          <button :class="{ active: statusFilter === 'acknowledged' }" @click="statusFilter = 'acknowledged'">{{ t('alarms.status_acked') }}</button>
+          <button :class="{ active: statusFilter === 'resolved' }" @click="statusFilter = 'resolved'">{{ t('alarms.status_resolved') }}</button>
+        </div>
+        <div class="severity-tabs">
+          <button :class="{ active: severity === 'all' }" @click="severity = 'all'">{{ t('common.all') }}</button>
+          <button :class="{ active: severity === 'critical' }" @click="severity = 'critical'">{{ t('severity.critical') }}</button>
+          <button :class="{ active: severity === 'warning' }" @click="severity = 'warning'">{{ t('severity.warning') }}</button>
+        </div>
+        <button v-for="alarm in alarms" :key="alarm.id" class="alarm-card" :class="{ selected: selected?.id === alarm.id, critical: alarm.severity === 'critical' }" @click="selectedId = alarm.id">
+          <span><time>{{ time(alarm.lastSeenAt || alarm.firstSeenAt) }}</time><b>{{ t('severity.' + (alarm.severity === 'info' ? 'warning' : alarm.severity)) }}</b></span>
+          <strong>{{ alarm.sourceName }} · {{ alarm.message }}</strong>
+          <small>{{ alarm.sourceType }} / {{ alarm.sourceId }} · x{{ alarm.count }}</small>
+          <em>{{ statusLabel(alarm.status) }}</em>
+        </button>
         <div v-if="!alarms.length" class="ops-empty">{{ t('dash.no_active_alarms') }}</div>
       </section>
 
       <main class="diagnosis-column">
         <h1>{{ t('alarms.details_diagnosis') }}</h1>
         <template v-if="selected">
-          <section class="incident-summary"><div><b>{{ t('severity.' + selected.severity) }}</b><h2>{{ selected.sourceName }} {{ selected.message }}</h2><p>{{ t('source.' + selected.sourceType) }} / {{ selected.sourceId }}</p></div><dl><dt>{{ t('alarms.first_time') }}</dt><dd>{{ time(selected.time) }}</dd><dt>{{ t('alarms.status') }}</dt><dd>{{ t('alarms.unresolved') }}</dd><dt>{{ t('alarms.id') }}</dt><dd>{{ selected.id }}</dd></dl></section>
+          <section class="incident-summary">
+            <div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;">
+              <div>
+                <b>{{ t('severity.' + (selected.severity === 'info' ? 'warning' : selected.severity)) }}</b>
+                <h2>{{ selected.sourceName }} — {{ selected.message }}</h2>
+                <p>{{ selected.sourceType }} / {{ selected.sourceId }}<span v-if="selected.ruleId"> · Rule: {{ selected.ruleId }}</span></p>
+              </div>
+              <n-space size="small">
+                <n-button size="small" type="warning" :loading="acting" :disabled="selected.status !== 'active'" @click="onAck">{{ t('alarms.ack') }}</n-button>
+                <n-button size="small" type="primary" :loading="acting" :disabled="selected.status === 'resolved'" @click="onResolve">{{ t('alarms.resolve') }}</n-button>
+              </n-space>
+            </div>
+            <dl>
+              <dt>{{ t('alarms.first_time') }}</dt><dd>{{ time(selected.firstSeenAt) }}</dd>
+              <dt>{{ t('alarms.status') }}</dt><dd>{{ statusLabel(selected.status) }} ({{ t('alarms.count') }}: {{ selected.count }})</dd>
+              <dt>{{ t('alarms.id') }}</dt><dd>{{ selected.id }}<span v-if="selected.ackedBy"> · {{ t('alarms.acked_by') }}: {{ selected.ackedBy }}</span></dd>
+            </dl>
+          </section>
           <div class="diagnosis-tabs"><strong>{{ t('alarms.evidence_timeline') }}</strong><span>{{ t('alarms.metrics') }}</span><span>{{ t('alarms.device_info') }}</span></div>
           <div class="diagnosis-grid">
-            <section class="timeline ops-panel"><header class="ops-panel-header"><h2 class="ops-panel-title">{{ t('alarms.diagnosis_overview') }}</h2></header><div class="timeline-list"><div><b class="bad"></b><span>{{ time(selected.time) }}</span><strong>{{ t('alarms.detect_fault') }}</strong><small>{{ selected.message }}</small></div><div><b class="warn"></b><span>{{ t('alarms.current') }}</span><strong>{{ t('alarms.wait_action') }}</strong><small>{{ t('alarms.fault_exists') }}</small></div><div><b class="good"></b><span>{{ t('alarms.after_ops') }}</span><strong>{{ t('alarms.auto_recheck') }}</strong><small>{{ t('alarms.clear_desc') }}</small></div></div></section>
+            <section class="timeline ops-panel"><header class="ops-panel-header"><h2 class="ops-panel-title">{{ t('alarms.diagnosis_overview') }}</h2></header><div class="timeline-list"><div><b class="bad"></b><span>{{ time(selected.firstSeenAt) }}</span><strong>{{ t('alarms.detect_fault') }}</strong><small>{{ selected.message }}</small></div><div><b class="warn"></b><span>{{ time(selected.lastSeenAt) }}</span><strong>{{ statusLabel(selected.status) }}</strong><small>{{ t('alarms.count') }}: {{ selected.count }}</small></div><div><b class="good"></b><span>{{ selected.resolvedAt ? time(selected.resolvedAt) : t('alarms.after_ops') }}</span><strong>{{ t('alarms.auto_recheck') }}</strong><small>{{ t('alarms.clear_desc') }}</small></div></div></section>
             <section class="evidence ops-panel"><header class="ops-panel-header"><h2 class="ops-panel-title">{{ t('alarms.trend') }}</h2><span class="ops-panel-meta">{{ t('dash.realtime_snapshot') }}</span></header><div class="chart"><OpsTrendChart :healthy="history.healthy" :warning="history.warning" :critical="history.critical" /></div><h3>{{ t('alarms.recent_tags') }}</h3><table class="ops-table"><thead><tr><th>{{ t('alarms.col_tag_name') }}</th><th>{{ t('alarms.col_live_val') }}</th><th>{{ t('alarms.col_quality') }}</th><th>{{ t('tags.col_update_time') }}</th></tr></thead><tbody><tr v-for="item in relatedValues" :key="item.tagId"><td>{{ item.name }}</td><td>{{ item.value }}</td><td :class="item.quality === 'good' ? 'good' : 'bad'">{{ t(item.quality === 'good' ? 'tags.quality_good' : 'tags.quality_bad') }}</td><td>{{ time(item.time) }}</td></tr></tbody></table><div v-if="!relatedValues.length" class="small-empty">{{ t('alarms.empty_recent') }}</div></section>
           </div>
         </template>
@@ -68,7 +241,7 @@ async function retry() {
         <h1>{{ t('alarms.details_diagnosis') }}</h1>
         <section><h2>{{ t('alarms.rca') }}</h2><p v-if="selected">{{ t('alarms.evidence_desc').replace('{msg}', selected.message) }}</p><ul><li v-for="item in suggestions" :key="item">{{ item }}</li></ul></section>
         <section><h2>{{ t('alarms.recommend') }}</h2><ol><li v-for="(item, index) in suggestions" :key="item"><b>{{ index + 1 }}</b>{{ item }}</li></ol></section>
-        <section class="quick-actions"><h2>{{ t('alarms.quick_ops') }}</h2><button :disabled="!selected || recovering" @click="retry">{{ recovering ? t('alarms.rechecking') : t('alarms.recheck') }}</button><button :disabled="!selected" @click="selected && router.push(selected.route)">{{ t('alarms.open_detail') }}</button><button @click="router.push('/topology')">{{ t('alarms.view_topo') }}</button></section>
+        <section class="quick-actions"><h2>{{ t('alarms.quick_ops') }}</h2><button :disabled="!selected || recovering" @click="retry">{{ recovering ? t('alarms.rechecking') : t('alarms.recheck') }}</button><button :disabled="!selected" @click="selected && router.push(targetRoute(selected))">{{ t('alarms.open_detail') }}</button><button @click="router.push('/topology')">{{ t('alarms.view_topo') }}</button></section>
         <section><h2>{{ t('alarms.records') }}</h2><textarea :placeholder="t('alarms.record_placeholder')"></textarea><button class="record">{{ t('alarms.record') }}</button></section>
       </aside>
     </div>

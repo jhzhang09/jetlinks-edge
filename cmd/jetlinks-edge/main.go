@@ -122,7 +122,16 @@ func main() {
 		PacketTraceSize: cfg.Collector.PacketTraceSize,
 	})
 
-	// 5. 启动核心：加载北向应用、南向连接和采集组
+	// 5. 启动核心：加载北向应用、南向连接和采集组，并挂载本地告警和规则引擎
+	alarmManager := core.NewAlarmManager(st, runner.EventBus())
+	if err := alarmManager.Start(context.Background()); err != nil {
+		zap.L().Warn("start alarm manager failed", zap.Error(err))
+	}
+	ruleEngine := core.NewRuleEngine(st, runner, alarmManager, runner.EventBus())
+	if err := ruleEngine.Start(context.Background()); err != nil {
+		zap.L().Warn("start rule engine failed", zap.Error(err))
+	}
+
 	if err := runner.Start(context.Background()); err != nil {
 		zap.L().Fatal("runner start failed", zap.Error(err))
 	}
@@ -146,7 +155,11 @@ func main() {
 	}
 
 	// 6. 启动 Web 管理服务
-	webServer := web.New(cfg, st, runner, pluginManager, authSvc)
+	webServer := web.NewWithOptions(cfg, st, runner, pluginManager, web.ServerOptions{
+		Auth:   authSvc,
+		Alarms: alarmManager,
+		Rules:  ruleEngine,
+	})
 	go func() {
 		if err := webServer.Start(cfg.Web.Addr); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			zap.L().Fatal("web server failed", zap.Error(err))
@@ -167,7 +180,12 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	webServer.Shutdown(ctx)
+	ruleEngine.Stop()
+	alarmManager.Stop()
 	runner.Stop()
+	if pluginManager != nil {
+		pluginManager.Close()
+	}
 	if err := st.Close(); err != nil {
 		zap.L().Warn("close store failed", zap.Error(err))
 	}

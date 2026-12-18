@@ -125,6 +125,21 @@ const cols: DataTableColumns<NorthAppStatus> = [
     }
   },
   { title: t('gw.col_enabled'), key: 'enabled', width: 80, render: (a: NorthAppStatus) => h('span', { class: 'ops-tag '+(a.enabled?'cyan':'dim') }, t(a.enabled?'gw.enabled_yes':'gw.enabled_no')) },
+  {
+    title: 'Queue',
+    key: 'queue',
+    width: 110,
+    render: (a: NorthAppStatus) => {
+      const diskDepth = a.stats?.diskQueueDepth || 0
+      const memDepth = a.stats?.queueDepth || 0
+      const pending = diskDepth + memDepth
+      const detail = `diskQueueDepth=${diskDepth}, diskQueueBytes=${a.stats?.diskQueueBytes || 0}, sent=${a.stats?.sent || 0}, failed=${a.stats?.failed || 0}`
+      return h(NTooltip, { trigger: 'hover', placement: 'top' }, {
+        trigger: () => h('span', { class: `ops-tag ${pending > 0 ? 'amber' : 'dim'}`, style: 'cursor: pointer;' }, String(pending)),
+        default: () => detail
+      })
+    }
+  },
   { title: t('gw.col_actions'), key: 'action', width: 200,
     render: (a: NorthAppStatus) => h(NSpace, { size: 6, wrap: false }, () => [
       h(NButton, { class:'ops-mini-button', size: 'small', onClick: () => openEdit(a.id) }, () => t('gw.action_edit')),
@@ -158,7 +173,7 @@ const cols: DataTableColumns<NorthAppStatus> = [
     </section>
 
     <div class="ops-table-card">
-      <n-data-table :columns="cols" :data="apps" :bordered="false" :pagination="false" size="small" :scroll-x="960" />
+      <n-data-table :columns="cols" :data="apps" :bordered="false" :pagination="false" size="small" :scroll-x="1080" />
     </div>
 
     <n-modal v-model:show="showForm" class="ops-dialog" preset="dialog" :title="t(editing?'gw.edit_title':'gw.register_title')" :positive-text="t('gw.save')" :negative-text="t('gw.cancel')" @positive-click="onSubmit">

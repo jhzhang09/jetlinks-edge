@@ -5,6 +5,7 @@ import { NButton, NInput, NInputNumber, NSelect, NSwitch, NSpace, useMessage, us
 import {
   listGroups,
   listDriverExtensions,
+  listNorthExtensions,
   deleteGroup,
   reloadGroup,
   createGroup,
@@ -12,11 +13,15 @@ import {
   getGroup,
   listNorthApps,
   listConnections,
+  listTemplates,
+  applyTemplate,
   configDefaults,
   type ExtensionDescriptor,
   type Group,
+  type GroupNorthAppBinding,
   type Connection,
-  type NorthAppStatus
+  type NorthAppStatus,
+  type DeviceTemplate
 } from '@/api'
 import { useI18n } from '@/i18n'
 import DynamicConfigForm from '@/components/DynamicConfigForm.vue'
@@ -28,13 +33,20 @@ const dialog = useDialog()
 const groups = ref<Group[]>([])
 const connections = ref<Connection[]>([])
 const extensions = ref<ExtensionDescriptor[]>([])
+const northExtensions = ref<ExtensionDescriptor[]>([])
 const northApps = ref<NorthAppStatus[]>([])
+const templates = ref<DeviceTemplate[]>([])
 const statusMap = ref<Record<string, boolean>>({})
 
-const isJetLinksGateway = (appIds?: string[] | string) => {
-  if (!appIds) return false
-  const ids = Array.isArray(appIds) ? appIds : (typeof appIds === 'string' ? appIds.split(',') : [])
-  return ids.some(id => northApps.value.find(a => a.id === id)?.type === 'jetlinks-mqtt')
+const modeOptions = computed(() => [
+  { label: t('groups.mode_poll'), value: 'poll' },
+  { label: t('groups.mode_subscribe'), value: 'subscribe' }
+])
+
+function bindingSchemaForApp(appId: string) {
+  const app = northApps.value.find(a => a.id === appId)
+  if (!app) return []
+  return northExtensions.value.find(e => e.type === app.type)?.bindingSchema || []
 }
 
 const isAppSelected = (form: any, appId: string) => {
@@ -45,21 +57,46 @@ const toggleAppSelection = (form: any, appId: string) => {
   if (!form.northAppIds) {
     form.northAppIds = []
   }
+  if (!form.bindingConfigs) {
+    form.bindingConfigs = {}
+  }
   const idx = form.northAppIds.indexOf(appId)
   if (idx > -1) {
     form.northAppIds.splice(idx, 1)
   } else {
     form.northAppIds.push(appId)
+    const schema = bindingSchemaForApp(appId)
+    const seed = form.bindingConfigs[appId] || {}
+    const app = northApps.value.find(a => a.id === appId)
+    if (app?.type === 'jetlinks-mqtt' && form.device) {
+      if (!seed.productId && form.device.productId) seed.productId = form.device.productId
+      if (!seed.deviceId && form.device.deviceId) seed.deviceId = form.device.deviceId
+    }
+    form.bindingConfigs[appId] = configDefaults(schema, seed)
   }
 }
 
 // 新建
 const showCreate = ref(false)
-const formNew = ref<any>({ connectionId: '', intervalMs: 1000, enabled: true, config: {}, device: { productId: '', deviceId: '' }, northAppIds: [] })
+const formNew = ref<any>({ name: '', description: '', connectionId: '', mode: 'poll', intervalMs: 1000, enabled: true, config: {}, device: { productId: '', deviceId: '' }, northAppIds: [], bindingConfigs: {} })
 // 编辑
 const showEdit = ref(false)
 const editingId = ref('')
 const formEdit = ref<any>({})
+
+// 从模板创建
+const showFromTemplate = ref(false)
+const tplLoading = ref(false)
+const formTpl = ref<{ templateId: string; connectionId: string; name: string; intervalMs: number; mode: 'poll' | 'subscribe'; addressOffset: number; productId: string; deviceId: string }>({
+  templateId: '',
+  connectionId: '',
+  name: '',
+  intervalMs: 1000,
+  mode: 'poll',
+  addressOffset: 0,
+  productId: '',
+  deviceId: ''
+})
 
 async function refresh() {
   const r = await listGroups()
@@ -73,7 +110,14 @@ async function loadConnections() {
 
 const schemaFor = (driver?: string) => extensions.value.find(item => item.type === driver)?.configSchema || []
 const connectionOptions = computed(() => connections.value.map(c => ({ label: `${c.name} (${c.driver})`, value: c.id })))
-const northAppOptions = computed(() => northApps.value.filter(a => a.running).map(a => ({ label: `${a.name} (${a.type})`, value: a.id })))
+const selectedTemplate = computed(() => templates.value.find(tpl => tpl.id === formTpl.value.templateId))
+const compatibleConnectionOptions = computed(() => {
+  const drv = selectedTemplate.value?.driver
+  return connections.value
+    .filter(c => !drv || c.driver === drv)
+    .map(c => ({ label: `${c.name} (${c.driver})`, value: c.id }))
+})
+const templateOptions = computed(() => templates.value.map(tpl => ({ label: `${tpl.name} (${tpl.driver}, ${tpl.tags?.length || 0} tags)`, value: tpl.id })))
 
 function onConnectionChange(form: Partial<Group>, connId: string) {
   form.connectionId = connId
@@ -89,17 +133,91 @@ function onConnectionChange(form: Partial<Group>, connId: string) {
 
 function openCreate() {
   formNew.value = {
+    name: '',
+    description: '',
     connectionId: '',
+    mode: 'poll',
     intervalMs: 1000,
     enabled: true,
     config: {},
-    device: { productId: '', deviceId: '' }
+    device: { productId: '', deviceId: '' },
+    northAppIds: [],
+    bindingConfigs: {}
   }
   showCreate.value = true
 }
 
+async function openFromTemplate() {
+  try {
+    templates.value = await listTemplates()
+  } catch (err: any) {
+    msg.error(err?.response?.data?.error || err?.message || t('common.load_failed'))
+    return
+  }
+  const firstTpl = templates.value[0]
+  const firstConn = firstTpl ? connections.value.find(c => c.driver === firstTpl.driver) : undefined
+  formTpl.value = {
+    templateId: firstTpl?.id || '',
+    connectionId: firstConn?.id || '',
+    name: firstTpl ? `${firstTpl.name}-1` : '',
+    intervalMs: 1000,
+    mode: 'poll',
+    addressOffset: 0,
+    productId: '',
+    deviceId: ''
+  }
+  showFromTemplate.value = true
+}
+
+function onSelectTemplate(tplId: string) {
+  formTpl.value.templateId = tplId
+  const tpl = templates.value.find(x => x.id === tplId)
+  if (tpl) {
+    const compat = connections.value.find(c => c.driver === tpl.driver)
+    formTpl.value.connectionId = compat?.id || ''
+    if (!formTpl.value.name) {
+      formTpl.value.name = `${tpl.name}-1`
+    }
+  }
+}
+
+async function onApplyTemplate() {
+  if (!formTpl.value.templateId || !formTpl.value.connectionId) {
+    msg.warning(t('devices.required'))
+    return false
+  }
+  tplLoading.value = true
+  try {
+    await applyTemplate(formTpl.value.templateId, {
+      connectionId: formTpl.value.connectionId,
+      name: formTpl.value.name || undefined,
+      intervalMs: formTpl.value.intervalMs,
+      mode: formTpl.value.mode,
+      addressOffset: formTpl.value.addressOffset || 0,
+      device: formTpl.value.productId || formTpl.value.deviceId ? {
+        productId: formTpl.value.productId,
+        deviceId: formTpl.value.deviceId
+      } : undefined
+    })
+    msg.success(t('tpl.apply_success'))
+    showFromTemplate.value = false
+    await refresh()
+    loadStatus()
+    return true
+  } catch (err: any) {
+    msg.error(err?.response?.data?.error || err?.message || t('common.create_failed'))
+    return false
+  } finally {
+    tplLoading.value = false
+  }
+}
+
 async function loadDrivers() {
   extensions.value = (await listDriverExtensions()).items || []
+}
+
+async function loadNorthExtensions() {
+  northExtensions.value = (await listNorthExtensions()).items || []
 }
 
 async function loadNorthApps() {
@@ -122,9 +240,12 @@ onMounted(() => {
   refresh()
   loadConnections()
   loadDrivers()
+  loadNorthExtensions()
   loadNorthApps()
   loadStatus()
-  statusInterval = window.setInterval(loadStatus, 5000)
+  statusInterval = window.setInterval(() => {
+    if (!document.hidden) void loadStatus()
+  }, 5000)
 })
 
 onUnmounted(() => {
@@ -147,34 +268,61 @@ function validateConfig(config: Record<string, any> | undefined, schema: any[]):
   return true
 }
 
+function buildBindingsPayload(form: any, groupId = ''): GroupNorthAppBinding[] {
+  const ids: string[] = (form.northAppIds || []).filter(Boolean)
+  return ids.map(appId => ({
+    groupId,
+    northAppId: appId,
+    config: { ...(form.bindingConfigs?.[appId] || {}) }
+  }))
+}
+
+function syncDeviceFromBindings(form: any, bindings: GroupNorthAppBinding[]) {
+  const device = { ...(form.device || { productId: '', deviceId: '' }) }
+  for (const b of bindings) {
+    const app = northApps.value.find(a => a.id === b.northAppId)
+    if (app?.type === 'jetlinks-mqtt') {
+      if (b.config?.productId) device.productId = String(b.config.productId)
+      if (b.config?.deviceId) device.deviceId = String(b.config.deviceId)
+      break
+    }
+  }
+  return device
+}
+
 async function onCreate() {
   if (!formNew.value.name || !formNew.value.connectionId) {
     msg.warning(t('devices.required'))
-    return
+    return false
   }
   if (formNew.value.intervalMs === undefined || formNew.value.intervalMs === null || formNew.value.intervalMs < 100) {
     msg.warning(t('devices.interval') + ' ' + t('gw.required_field'))
-    return
+    return false
   }
-  if (isJetLinksGateway(formNew.value.northAppIds)) {
-    if (!formNew.value.device?.productId || !formNew.value.device?.deviceId) {
-      msg.warning(t('devices.product_id') + ' / ' + t('devices.device_id') + ' ' + t('gw.required_field'))
-      return
-    }
+  const bindings = buildBindingsPayload(formNew.value)
+  for (const b of bindings) {
+    const schema = bindingSchemaForApp(b.northAppId)
+    if (!validateConfig(b.config, schema)) return false
   }
-  if (!validateConfig(formNew.value.config, schemaFor(formNew.value.driver))) return
+  if (!validateConfig(formNew.value.config, schemaFor(formNew.value.driver))) return false
   try {
     const payload = { ...formNew.value }
-    payload.northAppId = payload.northAppIds ? payload.northAppIds.filter(Boolean).join(',') : ''
+    payload.northAppId = bindings.map(b => b.northAppId).join(',')
+    payload.bindings = bindings
+    payload.device = syncDeviceFromBindings(formNew.value, bindings)
     delete payload.northAppIds
+    delete payload.bindingConfigs
 
     await createGroup(payload)
     msg.success(t('devices.registered'))
     showCreate.value = false
-    formNew.value = { connectionId: '', intervalMs: 1000, enabled: true, config: {}, device: { productId: '', deviceId: '' }, northAppIds: [] }
+    openCreate()
+    showCreate.value = false
     refresh()
+    return true
   } catch (err: any) {
-    msg.error(err.message || t('common.create_failed'))
+    msg.error(err?.response?.data?.error || err.message || t('common.create_failed'))
+    return false
   }
 }
 
@@ -182,15 +330,31 @@ async function openEdit(id: string) {
   try {
     const g = await getGroup(id)
     editingId.value = id
+    const appIds = g.bindings?.length
+      ? g.bindings.map(b => b.northAppId)
+      : (g.northAppId ? g.northAppId.split(',').filter(Boolean) : [])
+    const bindingConfigs: Record<string, Record<string, any>> = {}
+    for (const appId of appIds) {
+      const existing = g.bindings?.find(b => b.northAppId === appId)?.config || {}
+      const seed = { ...existing }
+      const app = northApps.value.find(a => a.id === appId)
+      if (app?.type === 'jetlinks-mqtt' && g.device) {
+        if (!seed.productId && g.device.productId) seed.productId = g.device.productId
+        if (!seed.deviceId && g.device.deviceId) seed.deviceId = g.device.deviceId
+      }
+      bindingConfigs[appId] = configDefaults(bindingSchemaForApp(appId), seed)
+    }
     showEdit.value = true
     formEdit.value = {
       name: g.name,
       description: g.description || '',
       connectionId: g.connectionId,
       driver: g.driver,
+      mode: g.mode || 'poll',
       intervalMs: g.intervalMs,
       enabled: g.enabled,
-      northAppIds: g.northAppId ? g.northAppId.split(',').filter(Boolean) : [],
+      northAppIds: appIds,
+      bindingConfigs,
       config: g.config || {},
       device: g.device || { productId: '', deviceId: '' }
     }
@@ -202,31 +366,35 @@ async function openEdit(id: string) {
 async function onSaveEdit() {
   if (!formEdit.value.name || !formEdit.value.connectionId) {
     msg.warning(t('devices.required'))
-    return
+    return false
   }
   if (formEdit.value.intervalMs === undefined || formEdit.value.intervalMs === null || formEdit.value.intervalMs < 100) {
     msg.warning(t('devices.interval') + ' ' + t('gw.required_field'))
-    return
+    return false
   }
-  if (isJetLinksGateway(formEdit.value.northAppIds)) {
-    if (!formEdit.value.device?.productId || !formEdit.value.device?.deviceId) {
-      msg.warning(t('devices.product_id') + ' / ' + t('devices.device_id') + ' ' + t('gw.required_field'))
-      return
-    }
+  const bindings = buildBindingsPayload(formEdit.value, editingId.value)
+  for (const b of bindings) {
+    const schema = bindingSchemaForApp(b.northAppId)
+    if (!validateConfig(b.config, schema)) return false
   }
-  if (!validateConfig(formEdit.value.config, schemaFor(formEdit.value.driver))) return
+  if (!validateConfig(formEdit.value.config, schemaFor(formEdit.value.driver))) return false
   try {
     const payload = { ...formEdit.value }
-    payload.northAppId = payload.northAppIds ? payload.northAppIds.filter(Boolean).join(',') : ''
+    payload.northAppId = bindings.map(b => b.northAppId).join(',')
+    payload.bindings = bindings
+    payload.device = syncDeviceFromBindings(formEdit.value, bindings)
     delete payload.northAppIds
+    delete payload.bindingConfigs
 
     await updateGroup(editingId.value, payload)
     msg.success(t('devices.reloaded'))
     showEdit.value = false
     refresh()
     loadStatus()
+    return true
   } catch (err: any) {
-    msg.error(err.message || t('common.save_failed'))
+    msg.error(err?.response?.data?.error || err.message || t('common.save_failed'))
+    return false
   }
 }
 
@@ -259,17 +427,17 @@ async function onReload(id: string) {
   }
 }
 
-const naLabel = (id?: string) => id ? (northApps.value.find(x => x.id === id)?.name || id.slice(0, 8)) : t('devices.gateway_none')
 const connLabel = (id: string) => connections.value.find(x => x.id === id)?.name || id.slice(0, 8)
 const enabledCount = computed(() => groups.value.filter(item => item.enabled).length)
 const connectedCount = computed(() => groups.value.filter(item => statusMap.value[item.id] === true).length)
 const linkedCount = computed(() => groups.value.filter(item => item.northAppId).length)
 
 const cols: DataTableColumns<Group> = [
-  { title: 'ID', key: 'id', width: 130, render: (g: Group) => h('code', { class: 'ops-mono', style: 'color:var(--amber);font-size:11px' }, g.id.slice(0, 10) + '…') },
+  { title: 'ID', key: 'id', width: 120, render: (g: Group) => h('code', { class: 'ops-mono', style: 'color:var(--amber);font-size:11px' }, g.id.slice(0, 10) + '…') },
   { title: t('devices.col_name'), key: 'name', minWidth: 140, ellipsis: { tooltip: true }, render: (g: Group) => h('span', { style: 'font-weight:600;color:var(--text-strong);white-space:nowrap;' }, g.name) },
-  { title: t('devices.connection'), key: 'connectionId', width: 140, render: (g: Group) => h('span', { class: 'ops-tag cyan' }, connLabel(g.connectionId)) },
+  { title: t('devices.connection'), key: 'connectionId', width: 130, render: (g: Group) => h('span', { class: 'ops-tag cyan' }, connLabel(g.connectionId)) },
   { title: t('devices.col_driver'), key: 'driver', width: 100, render: (g: Group) => h('span', { class: 'ops-tag amber' }, g.driver || '--') },
+  { title: t('groups.mode'), key: 'mode', width: 95, render: (g: Group) => h('span', { class: 'ops-tag dim' }, g.mode || 'poll') },
   { title: t('devices.col_interval'), key: 'intervalMs', width: 90, render: (g: Group) => h('code', { class: 'ops-mono', style: 'color:var(--cyan)' }, g.intervalMs + 'ms') },
   {
     title: t('devices.gateway'),
@@ -324,6 +492,7 @@ const cols: DataTableColumns<Group> = [
       </div>
       <div class="ops-actions">
         <button class="ops-button primary" @click="openCreate">{{ t('devices.register') }}</button>
+        <button class="ops-button" @click="openFromTemplate">{{ t('groups.from_template') }}</button>
         <button class="ops-button" @click="refresh">{{ t('devices.refresh') }}</button>
         <button class="ops-button" @click="router.push('/northbound')">{{ t('devices.gw_config') }}</button>
       </div>
@@ -337,7 +506,7 @@ const cols: DataTableColumns<Group> = [
       </div>
     </section>
     <div class="ops-table-card">
-      <n-data-table :columns="cols" :data="groups" :bordered="false" :pagination="false" size="small" :scroll-x="1080" />
+      <n-data-table :columns="cols" :data="groups" :bordered="false" :pagination="false" size="small" :scroll-x="1140" />
     </div>
 
     <!-- 新建 -->
@@ -347,6 +516,7 @@ const cols: DataTableColumns<Group> = [
         <n-form-item :label="t('devices.connection')" :required="true">
           <n-select :value="formNew.connectionId" :options="connectionOptions" @update:value="onConnectionChange(formNew, $event)" />
         </n-form-item>
+        <n-form-item :label="t('groups.mode')"><n-select v-model:value="formNew.mode" :options="modeOptions" /></n-form-item>
         <n-form-item :label="t('devices.interval')" :required="true"><n-input-number v-model:value="formNew.intervalMs" :min="100" /></n-form-item>
         <dynamic-config-form v-model="formNew.config!" :schema="schemaFor(formNew.driver)" />
         <n-form-item :label="t('devices.gateway')">
@@ -371,18 +541,22 @@ const cols: DataTableColumns<Group> = [
                 </div>
               </div>
               
-              <div 
-                v-if="isAppSelected(formNew, app.id) && app.type === 'jetlinks-mqtt'" 
-                class="gateway-card-body"
-              >
-                <div class="gateway-field-row">
-                  <div class="field-label">{{ t('devices.product_id') }} *</div>
-                  <n-input v-model:value="formNew.device!.productId" :placeholder="t('devices.product_id_placeholder')" size="small" />
-                </div>
-                <div class="gateway-field-row">
-                  <div class="field-label">{{ t('devices.device_id') }} *</div>
-                  <n-input v-model:value="formNew.device!.deviceId" :placeholder="t('devices.device_id_placeholder')" size="small" />
-                </div>
+              <div v-if="isAppSelected(formNew, app.id)" class="gateway-card-body">
+                <template v-if="bindingSchemaForApp(app.id).length">
+                  <n-form label-placement="left" label-width="115" size="small">
+                    <dynamic-config-form v-model="formNew.bindingConfigs[app.id]" :schema="bindingSchemaForApp(app.id)" />
+                  </n-form>
+                </template>
+                <template v-else-if="app.type === 'jetlinks-mqtt'">
+                  <div class="gateway-field-row">
+                    <div class="field-label">{{ t('devices.product_id') }} *</div>
+                    <n-input v-model:value="formNew.device!.productId" :placeholder="t('devices.product_id_placeholder')" size="small" />
+                  </div>
+                  <div class="gateway-field-row">
+                    <div class="field-label">{{ t('devices.device_id') }} *</div>
+                    <n-input v-model:value="formNew.device!.deviceId" :placeholder="t('devices.device_id_placeholder')" size="small" />
+                  </div>
+                </template>
               </div>
             </div>
             <div v-if="!northApps.length" class="empty-gateway">{{ t('empty.north_apps') }}</div>
@@ -400,6 +574,7 @@ const cols: DataTableColumns<Group> = [
         <n-form-item :label="t('devices.connection')" :required="true">
           <n-select :value="formEdit.connectionId" :options="connectionOptions" @update:value="onConnectionChange(formEdit, $event)" />
         </n-form-item>
+        <n-form-item :label="t('groups.mode')"><n-select v-model:value="formEdit.mode" :options="modeOptions" /></n-form-item>
         <n-form-item :label="t('devices.interval')" :required="true"><n-input-number v-model:value="formEdit.intervalMs" :min="100" /></n-form-item>
         <n-form-item :label="t('gw.enabled')"><n-switch v-model:value="formEdit.enabled" /></n-form-item>
         <dynamic-config-form v-model="formEdit.config!" :schema="schemaFor(formEdit.driver)" />
@@ -425,23 +600,45 @@ const cols: DataTableColumns<Group> = [
                 </div>
               </div>
               
-              <div 
-                v-if="isAppSelected(formEdit, app.id) && app.type === 'jetlinks-mqtt'" 
-                class="gateway-card-body"
-              >
-                <div class="gateway-field-row">
-                  <div class="field-label">{{ t('devices.product_id') }} *</div>
-                  <n-input v-model:value="formEdit.device!.productId" :placeholder="t('devices.product_id_placeholder')" size="small" />
-                </div>
-                <div class="gateway-field-row">
-                  <div class="field-label">{{ t('devices.device_id') }} *</div>
-                  <n-input v-model:value="formEdit.device!.deviceId" :placeholder="t('devices.device_id_placeholder')" size="small" />
-                </div>
+              <div v-if="isAppSelected(formEdit, app.id)" class="gateway-card-body">
+                <template v-if="bindingSchemaForApp(app.id).length">
+                  <n-form label-placement="left" label-width="115" size="small">
+                    <dynamic-config-form v-model="formEdit.bindingConfigs[app.id]" :schema="bindingSchemaForApp(app.id)" />
+                  </n-form>
+                </template>
+                <template v-else-if="app.type === 'jetlinks-mqtt'">
+                  <div class="gateway-field-row">
+                    <div class="field-label">{{ t('devices.product_id') }} *</div>
+                    <n-input v-model:value="formEdit.device!.productId" :placeholder="t('devices.product_id_placeholder')" size="small" />
+                  </div>
+                  <div class="gateway-field-row">
+                    <div class="field-label">{{ t('devices.device_id') }} *</div>
+                    <n-input v-model:value="formEdit.device!.deviceId" :placeholder="t('devices.device_id_placeholder')" size="small" />
+                  </div>
+                </template>
               </div>
             </div>
             <div v-if="!northApps.length" class="empty-gateway">{{ t('empty.north_apps') }}</div>
           </div>
         </n-form-item>
+      </n-form>
+    </n-modal>
+
+    <!-- 从模板实例化 -->
+    <n-modal v-model:show="showFromTemplate" class="ops-dialog" preset="dialog" :title="t('groups.from_template')" :positive-text="t('groups.apply_template')" :negative-text="t('devices.cancel')" :loading="tplLoading" @positive-click="onApplyTemplate">
+      <n-form :model="formTpl" label-placement="left" label-width="150" size="small">
+        <n-form-item :label="t('groups.template')" :required="true">
+          <n-select :value="formTpl.templateId || null" :options="templateOptions" @update:value="onSelectTemplate" />
+        </n-form-item>
+        <n-form-item :label="t('devices.connection')" :required="true">
+          <n-select v-model:value="formTpl.connectionId" :options="compatibleConnectionOptions" />
+        </n-form-item>
+        <n-form-item :label="t('devices.name')"><n-input v-model:value="formTpl.name" /></n-form-item>
+        <n-form-item :label="t('groups.mode')"><n-select v-model:value="formTpl.mode" :options="modeOptions" /></n-form-item>
+        <n-form-item :label="t('devices.interval')"><n-input-number v-model:value="formTpl.intervalMs" :min="100" style="width:100%" /></n-form-item>
+        <n-form-item :label="t('groups.address_offset')"><n-input-number v-model:value="formTpl.addressOffset" style="width:100%" /></n-form-item>
+        <n-form-item :label="t('devices.product_id')"><n-input v-model:value="formTpl.productId" /></n-form-item>
+        <n-form-item :label="t('devices.device_id')"><n-input v-model:value="formTpl.deviceId" /></n-form-item>
       </n-form>
     </n-modal>
   </div>

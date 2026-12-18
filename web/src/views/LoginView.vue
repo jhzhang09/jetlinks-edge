@@ -10,7 +10,7 @@ const router = useRouter()
 const route = useRoute()
 
 const username = ref('admin')
-const password = ref('admin123')
+const password = ref('')
 const nodeEndpoint = `edge://${window.location.host}`
 const loading = ref(false)
 const failed = ref('')

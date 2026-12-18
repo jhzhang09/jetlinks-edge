@@ -13,6 +13,9 @@ const themeStore = useThemeStore()
 const canvas = ref<HTMLCanvasElement>()
 let observer: ResizeObserver | undefined
 let frame = 0
+let canvasWidth = 0
+let canvasHeight = 0
+let dpr = 1
 
 function getCssColor(name: string): string {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || '#31c5e7'
@@ -33,21 +36,40 @@ function nodeRect(board: DOMRect, id: string) {
   }
 }
 
+function syncCanvasSize() {
+  const element = canvas.value
+  if (!element) return
+  const rect = element.getBoundingClientRect()
+  const nextDpr = window.devicePixelRatio || 1
+  const nextW = Math.max(0, Math.round(rect.width * nextDpr))
+  const nextH = Math.max(0, Math.round(rect.height * nextDpr))
+  if (element.width !== nextW || element.height !== nextH) {
+    element.width = nextW
+    element.height = nextH
+  }
+  canvasWidth = rect.width
+  canvasHeight = rect.height
+  dpr = nextDpr
+}
+
 function scheduleDraw() {
-  // 仅在有 Resize 事件发生时重新调整大小或触发重绘（在持续动画循环中其实每帧都在画）
+  syncCanvasSize()
+  if (!document.hidden && frame === 0) {
+    animate()
+  }
 }
 
 function draw() {
   const element = canvas.value
-  if (!element) return
-  const rect = element.getBoundingClientRect()
-  const ratio = window.devicePixelRatio || 1
-  element.width = rect.width * ratio
-  element.height = rect.height * ratio
+  if (!element || document.hidden) return
+  if (canvasWidth === 0 || canvasHeight === 0) {
+    syncCanvasSize()
+  }
+  if (canvasWidth === 0 || canvasHeight === 0) return
   const context = element.getContext('2d')
   if (!context) return
-  context.scale(ratio, ratio)
-  context.clearRect(0, 0, rect.width, rect.height)
+  context.setTransform(dpr, 0, 0, dpr, 0, 0)
+  context.clearRect(0, 0, canvasWidth, canvasHeight)
 
   const board = element.parentElement?.getBoundingClientRect()
   if (!board) return
@@ -142,23 +164,43 @@ function draw() {
   }
 }
 
-// 动画循环渲染
+// 动画循环渲染（页面隐藏时暂停以节省 CPU）
 function animate() {
+  if (document.hidden) {
+    frame = 0
+    return
+  }
   draw()
   frame = window.requestAnimationFrame(animate)
 }
 
-watch(() => props.links, scheduleDraw, { deep: true })
-watch(() => themeStore.theme, scheduleDraw)
+function onVisibilityChange() {
+  if (document.hidden) {
+    if (frame) {
+      window.cancelAnimationFrame(frame)
+      frame = 0
+    }
+    return
+  }
+  syncCanvasSize()
+  if (frame === 0) animate()
+}
+
+watch(() => props.links, () => { nextTick(scheduleDraw) }, { deep: true })
+watch(() => themeStore.theme, () => { nextTick(scheduleDraw) })
 
 onMounted(() => {
+  syncCanvasSize()
   observer = new ResizeObserver(scheduleDraw)
   if (canvas.value?.parentElement) observer.observe(canvas.value.parentElement)
-  animate() // 挂载时激活 60FPS 重绘动画
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  if (!document.hidden) animate()
 })
 
 onUnmounted(() => {
-  window.cancelAnimationFrame(frame)
+  if (frame) window.cancelAnimationFrame(frame)
+  frame = 0
+  document.removeEventListener('visibilitychange', onVisibilityChange)
   observer?.disconnect()
 })
 </script>

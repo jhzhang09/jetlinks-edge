@@ -1,19 +1,123 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
+import { NButton, NForm, NFormItem, NModal, NSelect, NSpace, useMessage } from 'naive-ui'
 import { useOperations } from '@/composables/useOperations'
 import { useI18n } from '@/i18n'
 import TopologyFlowCanvas from '@/components/TopologyFlowCanvas.vue'
+import DynamicConfigForm from '@/components/DynamicConfigForm.vue'
 import { formatGoTime } from '@/utils/time'
+import {
+  listBindings,
+  saveBinding,
+  updateBinding,
+  deleteBinding,
+  listNorthExtensions,
+  configDefaults,
+  type GroupNorthAppBinding,
+  type ExtensionDescriptor
+} from '@/api'
 
 const { t } = useI18n()
 const router = useRouter()
+const msg = useMessage()
 const { data, error, refresh } = useOperations(3000)
 const selectedId = ref('')
 const selectedConnection = computed(() => data.value.connections?.find(item => item.id === selectedId.value))
 const selectedGroup = computed(() => data.value.groups.find(item => item.id === selectedId.value))
 const selectedNorth = computed(() => data.value.northApps.find(item => item.id === selectedId.value))
 const recentEvents = computed(() => [...data.value.alarms].slice(0, 7))
+
+const northExtensions = ref<ExtensionDescriptor[]>([])
+const showBindings = ref(false)
+const bindingsLoading = ref(false)
+const activeBindingGroupId = ref('')
+const activeBindings = ref<GroupNorthAppBinding[]>([])
+const newBindingAppId = ref('')
+const newBindingConfig = ref<Record<string, any>>({})
+
+onMounted(async () => {
+  try {
+    northExtensions.value = (await listNorthExtensions()).items || []
+  } catch {}
+})
+
+function northAppType(appId: string) {
+  return data.value.northApps.find(a => a.id === appId)?.type || ''
+}
+
+function bindingSchemaForApp(appId: string) {
+  const type = northAppType(appId)
+  return northExtensions.value.find(e => e.type === type)?.bindingSchema || []
+}
+
+async function openBindingsModal(groupId?: string) {
+  const gid = groupId || selectedGroup.value?.id
+  if (!gid) return
+  activeBindingGroupId.value = gid
+  showBindings.value = true
+  bindingsLoading.value = true
+  newBindingAppId.value = ''
+  newBindingConfig.value = {}
+  try {
+    const items = await listBindings({ groupId: gid })
+    activeBindings.value = items.map(item => ({
+      ...item,
+      config: configDefaults(bindingSchemaForApp(item.northAppId), item.config || {})
+    }))
+  } catch (err: any) {
+    msg.error(err?.response?.data?.error || err?.message || t('common.load_failed'))
+  } finally {
+    bindingsLoading.value = false
+  }
+}
+
+function onSelectNewBindingApp(appId: string) {
+  newBindingAppId.value = appId
+  newBindingConfig.value = configDefaults(bindingSchemaForApp(appId), {})
+}
+
+async function onAddBinding() {
+  if (!activeBindingGroupId.value || !newBindingAppId.value) return
+  try {
+    await saveBinding({
+      groupId: activeBindingGroupId.value,
+      northAppId: newBindingAppId.value,
+      config: newBindingConfig.value
+    })
+    msg.success(t('devices.reloaded'))
+    await Promise.all([openBindingsModal(activeBindingGroupId.value), refresh()])
+  } catch (err: any) {
+    msg.error(err?.response?.data?.error || err?.message || t('common.save_failed'))
+  }
+}
+
+async function onSaveBinding(b: GroupNorthAppBinding) {
+  try {
+    await updateBinding(b.groupId, b.northAppId, b.config || {})
+    msg.success(t('devices.reloaded'))
+    await Promise.all([openBindingsModal(b.groupId), refresh()])
+  } catch (err: any) {
+    msg.error(err?.response?.data?.error || err?.message || t('common.save_failed'))
+  }
+}
+
+async function onDeleteBinding(b: GroupNorthAppBinding) {
+  try {
+    await deleteBinding(b.groupId, b.northAppId)
+    msg.success(t('devices.removed'))
+    await Promise.all([openBindingsModal(b.groupId), refresh()])
+  } catch (err: any) {
+    msg.error(err?.response?.data?.error || err?.message || t('common.delete_failed'))
+  }
+}
+
+const unboundNorthOptions = computed(() => {
+  const bound = new Set(activeBindings.value.map(b => b.northAppId))
+  return data.value.northApps
+    .filter(a => !bound.has(a.id))
+    .map(a => ({ label: `${a.name} (${a.type})`, value: a.id }))
+})
 
 const southPlugins = computed(() => data.value.driverPlugins.map(plugin => ({
   ...plugin,
@@ -109,6 +213,8 @@ const time = formatGoTime
       </div>
       <div class="ops-actions">
         <button class="ops-button" @click="refresh">{{ t('topo.refresh') }}</button>
+        <button class="ops-button" @click="router.push('/monitor')">{{ t('topo.open_monitor') }}</button>
+        <button v-if="selectedGroup" class="ops-button" @click="openBindingsModal()">{{ t('topo.bindings') }} ({{ selectedGroup.name }})</button>
         <button class="ops-button primary" @click="router.push('/groups')">{{ t('topo.config') }}</button>
       </div>
     </div>
@@ -119,6 +225,7 @@ const time = formatGoTime
         <div class="flow-toolbar">
           <div class="toolbar-left">
             <span class="refresh-badge">{{ t('topo.refresh_interval') }}</span>
+            <button v-if="selectedGroup" @click="openBindingsModal()">[{{ t('groups.manage_bindings') }}: {{ selectedGroup.name }}]</button>
           </div>
           <div class="toolbar-legend">
             <!-- 链路图例 -->
@@ -296,6 +403,37 @@ const time = formatGoTime
       </table>
       <div v-if="!recentEvents.length" class="ops-empty">{{ t('log.empty_logs') }}</div>
     </section>
+
+    <n-modal v-model:show="showBindings" class="ops-dialog ops-dialog-wide" preset="dialog" :title="t('groups.manage_bindings')">
+      <div v-if="bindingsLoading" style="padding: 16px; color: var(--muted);">Loading...</div>
+      <div v-else style="display: flex; flex-direction: column; gap: 12px;">
+        <div v-for="b in activeBindings" :key="b.northAppId" class="ops-form-section" style="padding: 12px; border: 1px solid var(--line);">
+          <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px;">
+            <strong>{{ data.northApps.find(a => a.id === b.northAppId)?.name || b.northAppId }} <code class="ops-tag cyan">{{ northAppType(b.northAppId) }}</code></strong>
+            <n-space size="small">
+              <n-button size="small" type="primary" class="ops-mini-button" @click="onSaveBinding(b)">{{ t('groups.save_binding') }}</n-button>
+              <n-button size="small" type="error" class="ops-mini-button" @click="onDeleteBinding(b)">{{ t('groups.remove_binding') }}</n-button>
+            </n-space>
+          </div>
+          <n-form v-if="bindingSchemaForApp(b.northAppId).length" label-placement="left" label-width="140" size="small">
+            <dynamic-config-form v-model="b.config!" :schema="bindingSchemaForApp(b.northAppId)" />
+          </n-form>
+          <div v-else class="ops-mono" style="font-size: 12px; color: var(--muted);">{{ JSON.stringify(b.config || {}) }}</div>
+        </div>
+        <div v-if="!activeBindings.length" class="ops-empty" style="min-height: 80px;">{{ t('devices.gateway_none') }}</div>
+
+        <div v-if="unboundNorthOptions.length" class="ops-form-section" style="padding: 12px; border: 1px dashed var(--line);">
+          <div style="font-weight: 600; margin-bottom: 8px;">{{ t('groups.add_binding') }}</div>
+          <n-form label-placement="left" label-width="140" size="small">
+            <n-form-item :label="t('devices.gateway')">
+              <n-select :value="newBindingAppId || null" :options="unboundNorthOptions" @update:value="onSelectNewBindingApp" />
+            </n-form-item>
+            <dynamic-config-form v-if="newBindingAppId && bindingSchemaForApp(newBindingAppId).length" v-model="newBindingConfig" :schema="bindingSchemaForApp(newBindingAppId)" />
+            <n-button size="small" type="primary" :disabled="!newBindingAppId" @click="onAddBinding">{{ t('groups.add_binding') }}</n-button>
+          </n-form>
+        </div>
+      </div>
+    </n-modal>
   </div>
 </template>
 

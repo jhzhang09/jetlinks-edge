@@ -147,7 +147,17 @@ func (s *Store) Ping(ctx context.Context) error {
 
 // Migrate 自动迁移表结构。
 func (s *Store) Migrate() error {
-	err := s.db.AutoMigrate(&core.Connection{}, &core.Group{}, &core.Tag{}, &User{}, &core.NorthApp{}, &core.GroupNorthAppBinding{})
+	err := s.db.AutoMigrate(
+		&core.Connection{},
+		&core.Group{},
+		&core.Tag{},
+		&User{},
+		&core.NorthApp{},
+		&core.GroupNorthAppBinding{},
+		&core.DeviceTemplate{},
+		&core.AlarmRecord{},
+		&core.EdgeRule{},
+	)
 	if err != nil {
 		return err
 	}

@@ -396,3 +396,66 @@ html[data-theme='light'] .plugin-name {
 html[data-theme='light'] .ops-title {
   color: var(--text) !important;
 }
+
+/* Phase 3 扩展徽章、抓包与流状态样式 */
+.ops-badge-tx,
+.ops-badge-rx {
+  display: inline-block;
+  padding: 2px 6px;
+  font: 700 11px var(--mono);
+  border-radius: 2px;
+}
+.ops-badge-tx {
+  color: var(--cyan);
+  background: rgba(49, 197, 231, 0.14);
+  border: 1px solid rgba(49, 197, 231, 0.35);
+}
+.ops-badge-rx {
+  color: var(--amber);
+  background: rgba(240, 181, 77, 0.14);
+  border: 1px solid rgba(240, 181, 77, 0.35);
+}
+.ops-hex-block {
+  font-family: var(--mono);
+  font-size: 12px;
+  word-break: break-all;
+  color: var(--text);
+}
+.ops-rule-row {
+  display: grid;
+  gap: 8px;
+  align-items: center;
+  padding: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  margin-bottom: 8px;
+}
+.ops-sse-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  font: 600 11px var(--mono);
+  border-radius: 10px;
+  border: 1px solid var(--line-strong);
+  cursor: pointer;
+}
+.ops-sse-pill.live {
+  color: var(--green);
+  border-color: rgba(74, 215, 162, 0.35);
+  background: rgba(74, 215, 162, 0.1);
+}
+.ops-sse-pill.connecting {
+  color: var(--amber);
+  border-color: rgba(240, 181, 77, 0.35);
+  background: rgba(240, 181, 77, 0.1);
+}
+.ops-sse-pill.off {
+  color: var(--muted);
+  background: var(--surface-2);
+}
+html[data-theme='light'] .ops-rule-row {
+  background: #f8fafc;
+}
+html[data-theme='light'] .ops-hex-block {
+  color: #0f172a;
+}

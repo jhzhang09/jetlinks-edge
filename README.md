@@ -10,12 +10,15 @@ JetLinks Edge 是面向工业物联网场景的高性能、轻量级边缘采集
 
 * **纯 Go 零 CGO 编译**：存储层使用纯 Go 实现的 SQLite（`glebarez/sqlite`，兼容标准 SQLite），在 `CGO_ENABLED=0` 下可无缝跨平台交叉编译，支持 AMD64、ARM64、ARMv7 等各类边缘计算硬件与工控机。
 * **单二进制自包含交付**：前端静态资源通过 Go 1.16+ `embed.FS` 机制直接内嵌至可执行文件中，无需部署外部 Nginx、Node.js 运行时或外部数据库，单文件开箱即用。
-* **物理链路与逻辑设备解耦**：采用 **“南向连接 (Connection) - 采集组 (Group) - 点位 (Tag) - 北向应用 (NorthApp)”** 解耦模型，支持多个逻辑采集组复用单条物理链路，有效降低底层 PLC 与网络负担。
+* **物理链路与逻辑设备解耦**：采用 **“南向连接 (Connection) - 采集组 (Group) - 点位 (Tag) - 北向绑定 (Binding) - 北向应用 (NorthApp)”** 模型，支持多个采集组复用物理连接、`poll` / `subscribe` 双采集模式以及每绑定私有 `BindingSchema` 配置。
+* **全链路边缘数据处理与可靠性**：
+  * **标准处理管线 (`Pipeline`)**：原生支持线性偏置 `bias`、死区过滤 `deadband`、变化上送 `reportOnChange`、最小心跳周期 `minReportIntervalMs` 与状态值映射 `valueMap`。
+  * **SQLite `DiskQueue` 断网续传**：每个北向通道支持内存异步重试与持久化 `DiskQueue` 落盘续传，网络断连后恢复自动按序补发。
+  * **边缘联动规则 & 持久化告警**：内置本地规则引擎（多条件 `AND/OR`、持续时长防抖、冷却抑制、告警触发与设备反控写点）及支持去重、确认（Ack）与自愈解决（Resolve）的持久化告警记录。
 * **双轨插件生态机制**：
-  * **内置高性能插件**：基于统一的 `DriverLifecycle` / `SouthDriver` 与 `NorthMessageHandler` / `NorthHandler` 接口。
-  * **进程级外部独立插件**：基于标准行式 JSON 管道通信与 JSON Manifest 元信息声明，跨平台支持 Linux、macOS、Windows，插件独立进程隔离，支持热加载与平滑热替换。
-* **高可用北向异步重试队列**：为每个北向出口通道提供独立有界队列（默认容量 1024，最多 5 次指数退避重试），网络短暂波动或平台故障不会阻塞南向设备的实时采集轮询。
-* **现代化工业控制台 Web UI**：内置 Vue 3 + TypeScript + Naive UI 控制台，支持中英双语与高对比度☀️白天 / 🌙夜间主题，提供自研 Canvas 2D 拓扑大屏、带悬浮探针与时间轴定位的运维趋势图、实时告警中心与插件中心。
+  * **内置高性能插件**：基于统一 `DriverLifecycle`、`TagValidator`、`BatchTagWriter`、`GroupSyncer`、`PacketTracer` 与 `BindingAwareNorth` 接口。
+  * **进程级外部独立插件 (`v1` & 多路复用 `v2`)**：基于 Stdio JSON 管道与 Manifest 元信息声明，v2 支持单进程池 `instanceId` 多路复用、双向 Host Call 与崩溃自动重启重建。
+* **全功能工业运维控制台与可观测性**：内置 Vue 3 + TypeScript + Naive UI 控制台（实时点位监控 SSE 大屏、设备模板库与偏移量实例化、边缘规则可视化编排与试运行、抓包 HEX 诊断、整包配置导入导出），并对外暴露 Prometheus `/metrics` 端点。
 
 ---
 
@@ -23,7 +26,7 @@ JetLinks Edge 是面向工业物联网场景的高性能、轻量级边缘采集
 
 ### 🌌 实时工控拓扑大屏 (Topology Live Monitor)
 
-拓扑图直观呈现 **“南向插件 - 南向连接 - 采集组 - 北向应用 - 北向插件”** 五级全链路拓扑，将静态插件归属卡片与实时运行态节点进行视觉分层设计，实时展示网络连通状态与动态数据流。
+拓扑图直观呈现 **“南向插件 - 南向连接 - 采集组 - 北向应用 - 北向插件”** 五级全链路拓扑，将静态插件归属卡片与实时运行态节点进行视觉分层设计，实时展示网络连通状态、绑定关系与动态数据流。
 
 ![实时拓扑大屏 - 夜间荧光模式](docs/assets/screenshot-topology-dark.png)
 
@@ -31,33 +34,36 @@ JetLinks Edge 是面向工业物联网场景的高性能、轻量级边缘采集
 
 ### 📊 核心管理界面大屏
 
-| ☀️ 拓扑大屏 (白天清晰模式) | 📈 运维看板 (实时趋势图 & 关键指标) |
+| ☀️ 拓扑大屏 (白天清晰模式) | 📈 运维看板 (实时趋势图 & 配置快照) |
 | :---: | :---: |
 | ![白天拓扑](docs/assets/screenshot-topology-light.png) | ![控制台总览](docs/assets/screenshot-dashboard.png) |
-| **🔌 南向连接 (物理通信链路)** | **📦 采集组 (逻辑设备管理)** |
+| **🔌 南向连接 (抓包诊断 / 节点浏览)** | **📦 采集组 (订阅模式 / 绑定 Schema / 模板实例化)** |
 | ![通道管理](docs/assets/screenshot-connections.png) | ![采集组管理](docs/assets/screenshot-groups.png) |
-| **🏷️ 采集点位列表与物模型配置** | **🚨 实时告警中心** |
+| **🏷️ 点位详情 (SSE 实时流 / 管线 / CSV 导入导出)** | **🚨 持久化告警中心 (过滤 / Ack / Resolve)** |
 | ![点位详情](docs/assets/screenshot-group-detail.png) | ![告警中心](docs/assets/screenshot-alarms.png) |
-| **🔑 系统登录页 (默认预填凭据)** | **🧩 插件中心 (外部独立插件热插拔)** |
-| ![登录页](docs/assets/screenshot-login.png) | 支持查看/重载进程级外部插件，呈现动态 Schema |
+| **🔑 系统登录页** | **🧩 插件中心 (v1 / v2 协议 & 异常清单提示)** |
+| ![登录页](docs/assets/screenshot-login.png) | 另有 **实时监控 (`/monitor`)**、**设备模板 (`/templates`)** 与 **边缘规则 (`/rules`)** 视图 |
 
 ---
 
 ## 核心数据与业务模型
 
-网关内部实体遵循严格的物理与逻辑分层设计（定义见 `internal/core/types.go` 与 `internal/core/connection.go`）：
+网关内部实体遵循严格的物理与逻辑分层设计（定义见 `internal/core/types.go`、`template.go`、`rule_engine.go` 与 `alarm.go`）：
 
 ```
-[南向插件] ──> [南向连接 Connection] ──> [采集组 Group (逻辑设备)] ──> [北向应用 North App] ──> [北向插件]
-  (驱动实现)          (物理通信参数)             (轮询周期/点位Tags/设备身份)        (MQTT通道/凭据)
+[南向插件] ──> [南向连接 Connection] ──> [采集组 Group (poll/subscribe)] ──> [Binding] ──> [北向应用 North App] ──> [北向插件]
+  (驱动)            (物理通信链路)           (点位 Tags / 数据管线 Pipeline)      (绑定配置)        (云端出口/DiskQueue)       (协议)
 ```
 
 | 实体 | 对应概念 | 说明 | 核心字段 |
 |---|---|---|---|
-| **南向连接** (`Connection`) | 物理通信链路 | 维持到底层设备或网关的 TCP/串口 连接，可被多个采集组复用，避免频繁开销连接 | `driver`, `config` (Host, Port, Timeout, IdleTimeout 等) |
-| **采集组** (`Group`) | 逻辑子设备 | 对应 JetLinks 平台的一台子设备，统筹周期采集并绑定北向出口，引用南向连接 | `connectionId`, `intervalMs`, `device: {productId, deviceId}` |
-| **点位** (`Tag`) | 物模型属性 | 隶属于采集组，映射到物理寄存器或地址，包含编解码规则 | `address`, `type`, `byteOrder`, `bit`, `decimal`, `access` |
-| **北向应用** (`NorthApp`) | 云端出口通道 | 对应平台的网关接入点，维护一条稳定的长连接，与具体子设备身份解耦 | `type`, `config` (Broker, ProductID, DeviceID, 凭据等) |
+| **南向连接** (`Connection`) | 物理通信链路 | 维持到底层设备或网关的 TCP/会话连接，支持 `PacketTracer` TX/RX 原始报文抓包与直连节点浏览 | `driver`, `enabled`, `config` |
+| **采集组** (`Group`) | 逻辑子设备 | 统筹轮询（`poll`）或订阅（`subscribe`）采集并关联北向绑定 | `connectionId`, `mode`, `intervalMs`, `bindings`, `device` |
+| **点位** (`Tag`) | 物模型属性 | 映射物理寄存器/NodeId，并携带边缘管线参数与编解码规则 | `address`, `type`, `byteOrder`, `decimal`, `bias`, `deadband`, `reportOnChange`, `minReportIntervalMs`, `valueMap` |
+| **北向应用** (`NorthApp`) | 云端出口通道 | 维护云端长连接与异步重试 / `DiskQueue` 队列，并通过 `BindingSchema` 定义每绑定私有配置 | `type`, `enabled`, `config` |
+| **设备模板** (`DeviceTemplate`) | 可复用物模型模板 | 沉淀标准点位集合，支持以 `addressOffset` 快速实例化多个同类设备采集组 | `driver`, `groupConfig`, `tags` |
+| **边缘规则** (`EdgeRule`) | 本地联动规则 | 基于采集样本实时评估多条件与持续防抖/冷却，触发告警或反控写点 | `groupId`, `logic`, `durationMs`, `cooldownMs`, `conditions`, `actions` |
+| **持久化告警** (`AlarmRecord`) | 告警历史状态 | 支持按 `dedupeKey` 合并计数、自动恢复（`resolved`）及人工确认/关闭 | `severity`, `status`, `count`, `sourceType`, `ackedBy` |
 
 ---
 
@@ -67,33 +73,25 @@ JetLinks Edge 是面向工业物联网场景的高性能、轻量级边缘采集
 
 * **Modbus TCP (`internal/driver/modbus`, `pkg/modbuslib`)**：
   * 功能码全覆盖：FC01 (读线圈)、FC02 (读离散输入)、FC03 (读保持寄存器)、FC04 (读输入寄存器)、FC05 (写单线圈)、FC06 (写单寄存器)、FC15 (写多线圈)、FC16 (写多寄存器)。
-  * **连续寄存器智能合并读取**：自动按从站号与地址区间合并离散读取请求，单次报文拉取多个点位，消除逐点轮询的协议开销。
+  * **连续区间智能合并与批量写入**：读取自动合并离散区间；实现了 `BatchTagWriter`（对连续保持寄存器自动合并 FC16 报文写入）、`TagValidator` 与 `PacketTracer` TX/RX 报文追踪。
   * 支持类型：`bool`、`int16`、`uint16`、`int32`、`uint32`、`int64`、`uint64`、`float32`、`float64`、`string`、`bytes`。
-  * 字节序全面支持：`AB`、`BA`、`ABCD`、`BADC`、`CDAB`、`DCBA`，支持寄存器 bit 位提取（bool 类型）及 `decimal` 精度缩放。
+  * 字节序全面支持：`AB`、`BA`、`ABCD`、`BADC`、`CDAB`、`DCBA`，支持寄存器 bit 位提取及管线缩放偏置。
 * **OPC UA (`internal/driver/opcua`)**：
-  * 支持安全策略：`None`、`Basic256Sha256`、`Basic128Rsa15`；安全模式：`None`、`Sign`、`SignAndEncrypt`。
-  * 支持匿名登录与用户名/密码认证。
-  * **节点树可视化浏览 (`NodeBrowser`)**：提供从根节点树状递归 Browse 工业 PLC 节点服务，支持在 Web 端批量勾选生成采集点位。
+  * 支持安全策略：`None`、`Basic256Sha256`、`Basic128Rsa15`；安全模式：`None`、`Sign`、`SignAndEncrypt`；支持匿名与用户名密码认证。
+  * 实现 `NodeBrowser` 节点树浏览、`TagValidator`、`BatchTagWriter`（单 `WriteRequest` 批量写）、`GroupSyncer` 与 `DataPusher`（`subscribe` 订阅模式服务端推送）。
 
 ### 2. 北向数据上送
 
 * **JetLinks 平台官方协议 (`internal/northbound/jetlinksmqtt`)**：
-  * 严格遵循官方协议规范 V1.3.1。
-  * **网关 + 子设备模型**：网关建立 1 条 MQTT 连接，多个子设备共享该长连接上送数据，极大降低服务端连接压力。
-  * **动态时间戳安全认证**：`clientId = DeviceID`，`username = SecureID + "|" + timestamp`，`password = MD5(SecureID + "|" + timestamp + "|" + SecureKey)`，周期自动刷新 timestamp 保证长连接安全不过期。
-  * **官方上行主题**：
-    * 属性上报：`/{gwPid}/{gwDid}/child/{childDid}/properties/report`
-    * 事件上报：`/{gwPid}/{gwDid}/child/{childDid}/event/{eventId}`
-    * 子设备注册/状态：`/{gwPid}/{gwDid}/child/{childDid}/{register|online|offline}`
-  * **官方下行控制**：读属性（`properties/read`）、写属性（`properties/write`）、功能调用（`function/invoke`），支持执行结果主动回复。
+  * 严格遵循官方协议规范 V1.3.1，实现网关 + 子设备模型与动态时间戳 MD5 安全认证。
+  * 实现 `BindingSchema`（per-binding `productId` / `deviceId`）与 `BindingAwareNorth`，支持官方读写属性、功能调用下行反控。
 * **Generic MQTT (`internal/northbound/mqtt`)**：
-  * 支持向通用 MQTT Broker（如 EMQX、Mosquitto）定时上送采集报文，支持配置发布主题、QoS 及下行控制命令响应。
+  * 支持向通用 MQTT Broker（如 EMQX、Mosquitto）推送数据，实现每绑定独立 `BindingSchema`（`uploadTopic`、`writeTopic`、`payloadFormat`、`qos`）及按绑定动态订阅下行写主题。
 
 ### 3. 进程级外部插件协议 (External Plugins)
 
-* 插件以独立子进程运行，与主程序通过标准输入输出（Stdio）进行行式 JSON 通信（详见 [docs/external-plugins.md](docs/external-plugins.md)）。
-* 在 `plugins/` 目录放置 JSON 清单（`apiVersion: jetlinks-edge-plugin/v1`）与对应可执行文件即可完成声明。
-* 支持动态元数据 Schema（连接参数、点位参数自动在 Web 表单渲染）、热加载、崩溃隔离与平滑重载。
+* 支持 `jetlinks-edge-plugin/v1`（独立进程）与 `jetlinks-edge-plugin/v2`（单进程 `instanceId` 多路复用共享池），详见 [外部插件协议与热插拔](docs/external-plugins.md)。
+* 在 `plugins/` 目录放置 Manifest JSON 与对应可执行文件，支持连接/采集组/点位/绑定四类动态 Schema、崩溃重启后自动重同步、热加载与受控 Host Call 双向调用。
 
 ---
 
@@ -101,26 +99,28 @@ JetLinks Edge 是面向工业物联网场景的高性能、轻量级边缘采集
 
 ```
 jetlinks-edge/
-├── cmd/jetlinks-edge/              # 程序主入口（main.go，依赖装配与生命周期收敛）
+├── cmd/jetlinks-edge/              # 程序主入口（main.go，依赖装配与优雅停机）
 ├── internal/
+│   ├── auth/                       # JWT 认证与服务端 TokenVersion 吊销管理
 │   ├── config/                     # 配置加载（Viper，支持 YAML/JSON 与环境变量覆盖）
-│   ├── core/                       # 运行时核心：调度器 Runner、驱动注册表、实体模型、异步队列
+│   ├── core/                       # 核心引擎：Runner、Pipeline、ValueCache、EventBus、DiskQueue、AlarmManager、RuleEngine、DeviceTemplate、PacketTracer
 │   ├── driver/
-│   │   ├── modbus/                 # Modbus TCP 南向驱动实现（智能区间合并读取）
-│   │   └── opcua/                  # OPC UA 南向驱动实现（支持 NodeId 浏览与安全策略）
-│   ├── externalplugin/             # 跨平台外部进程插件管理器（Manifest 加载、进程适配器）
+│   │   ├── modbus/                 # Modbus TCP 南向驱动（区间合并、FC16 批量写、抓包挂钩）
+│   │   └── opcua/                  # OPC UA 南向驱动（NodeId 浏览、订阅推送、批量写）
+│   ├── externalplugin/             # 跨平台外部进程插件管理器（v1 与多路复用 v2 共享进程池）
 │   ├── logger/                     # Zap 结构化日志引擎
 │   ├── northbound/
 │   │   ├── jetlinksmqtt/           # JetLinks 官方网关与子设备 MQTT 协议实现
-│   │   └── mqtt/                   # Generic MQTT 通用上送实现
-│   ├── store/                      # 持久化存储层（纯 Go SQLite / PostgreSQL 双引擎）
-│   └── web/                        # Gin Web 框架路由、JWT 认证中间件与 RESTful Handlers
+│   │   └── mqtt/                   # Generic MQTT 通用上送与每绑定主题订阅
+│   ├── store/                      # 持久化存储层（纯 Go SQLite / PostgreSQL，含模板/告警/规则/绑定仓储）
+│   └── web/                        # Gin Web 路由、中间件、REST API、SSE 实时流与 Prometheus /metrics
 ├── pkg/
 │   └── modbuslib/                  # 纯 Go 自研零外部依赖 Modbus 编解码库与 TCP 客户端
 ├── web/                            # Vue 3 + Vite + TypeScript + Naive UI 工业控制台
 ├── plugins/                        # 外部独立进程插件存放目录
 ├── scripts/                        # 自动化与仿真测试脚本（Modbus 仿真服务、E2E 测试、打包脚本）
 ├── docs/                           # 完整技术设计、协议规范与实操文档
+├── CHANGELOG.md                    # 版本与里程碑变更记录
 ├── Makefile                        # 统一工程构建脚本
 └── config.yaml                     # 默认配置文件
 ```
@@ -142,7 +142,7 @@ make run
 ```
 
 * 启动后，浏览器访问控制台：**http://localhost:7001**
-* 登录页已默认预填开发凭据：账号 `admin` / 密码 `admin123`，点击**连接**即可登录。
+* 请使用配置或环境变量指定的管理员账号与密码登录（未开启 `production` 模式时，默认初始用户名和密码由 `JETLINKS_EDGE_WEB_DEFAULT_USER` / `JETLINKS_EDGE_WEB_DEFAULT_PASSWORD` 决定）。
 
 ### 方式 2：开发调试模式（前后端热更新）
 
@@ -282,19 +282,21 @@ make lint    # 运行 golangci-lint 深度代码分析
 
 ## 路线图 (Roadmap)
 
-- [x] **v0.5.0 (已发布)**：
-  - 进程级外部独立插件热插拔架构与插件中心
-  - 实时拓扑图视觉分层（插件归属 vs 运行态拓扑）与动态数据流动画
-  - 运维看板趋势折线图（支持十字准线悬浮探针与时间轴定位）
-  - 登录体验优化（预填凭据）与 `0.0.0.0` 外部访问全适配
-  - 纯 Go SQLite 架构解耦，实现无 CGO 依赖全平台编译
-- [ ] **v0.6.0 (近期规划)**：
-  - Modbus RTU（串口 RS485 / RS232）南向通道原生支持
-  - 本地离线数据缓存（网络中断数据环形暂存，恢复后按序补发）
-- [ ] **v0.7.0 (中期规划)**：
-  - 西门子 Siemens S7 工业通信协议原生驱动
-  - Sparkplug B 工业物联网标准协议北向上送
-  - 边缘配置模板导入/导出与配置版本快照
+- [x] **v0.5.0 / v0.5.1-baseline**：
+  - 进程级外部独立插件热插拔架构（v1）与插件中心
+  - 实时拓扑图视觉分层与动态数据流动画
+  - 纯 Go SQLite 架构解耦，支持无 CGO 全平台编译
+- [x] **Phase 1 ~ Phase 3（架构重构与工业网关增强）**：
+  - 核心管线化（偏置 `bias` / 死区 `deadband` / 变化上送 / 心跳周期 / 值映射 `valueMap`）、`ValueCache` 与 `EventBus`
+  - 断网本地 SQLite `DiskQueue` Store-and-Forward 离线缓存与恢复重放
+  - 北向 `BindingSchema` 每绑定私有配置、Modbus FC16 批量写合并、OPC UA `subscribe` 订阅模式与单请求批量写
+  - 多路复用外部插件协议 `jetlinks-edge-plugin/v2`（共享进程池 + 双向 Host Call + 崩溃自恢复重建）
+  - 设备物模型模板库与 `addressOffset` 批量实例化、CSV/JSON 批量点位导入预演（`?dryRun=true`）与导出
+  - 整包配置导出/导入（`merge` / `replace`）、持久化告警中心（Ack/Resolve）、本地边缘联动规则引擎（`?dryRun` 试算）
+  - SSE 一次性 Ticket 实时点位流、南向抓包 TX/RX RingBuffer 诊断与 Prometheus `/metrics`
+- [ ] **后续规划**：
+  - Modbus RTU（串口 RS485 / RS232）与 Siemens S7 原生驱动
+  - Sparkplug B 北向工业标准协议支持
 
 ---
 

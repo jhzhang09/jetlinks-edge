@@ -7,11 +7,13 @@ import { useI18n } from '@/i18n'
 const { t } = useI18n()
 const message = useMessage()
 const plugins = ref<ExternalPlugin[]>([])
+const loadErrors = ref<Record<string, string>>({})
 const directory = ref('')
 const loading = ref(false)
 
 const driverCount = computed(() => plugins.value.filter(item => item.kind === 'driver').length)
 const northCount = computed(() => plugins.value.filter(item => item.kind === 'north').length)
+const errorEntries = computed(() => Object.entries(loadErrors.value || {}))
 
 async function refresh() {
   loading.value = true
@@ -19,6 +21,7 @@ async function refresh() {
     const result = await listExternalPlugins()
     plugins.value = result.items || []
     directory.value = result.directory
+    loadErrors.value = result.errors || {}
   } catch (error: any) {
     message.error(error?.response?.data?.error || error?.message || t('plugins.load_failed'))
   } finally {
@@ -31,6 +34,7 @@ async function reload() {
   try {
     const result = await reloadExternalPlugins()
     plugins.value = result.items || []
+    loadErrors.value = result.errors || {}
     const changed = result.changes.driverTypes.length + result.changes.northTypes.length
     message.success(t('plugins.reloaded').replace('{count}', String(changed)))
   } catch (error: any) {
@@ -52,19 +56,35 @@ const columns: DataTableColumns<ExternalPlugin> = [
   {
     title: t('plugins.direction'),
     key: 'kind',
-    width: 140,
+    width: 130,
     render: plugin => h('span', { class: `ops-tag ${plugin.kind === 'driver' ? 'cyan' : 'amber'}` }, t(`plugins.kind_${plugin.kind}`))
+  },
+  {
+    title: t('plugins.protocol'),
+    key: 'protocolVersion',
+    width: 180,
+    render: plugin => {
+      const pv = plugin.descriptor.protocolVersion || 'jetlinks-edge-plugin/v1'
+      const isV2 = pv.includes('v2')
+      return h('span', { class: `ops-tag ${isV2 ? 'cyan' : 'dim'}` }, pv)
+    }
   },
   {
     title: t('plugins.version'),
     key: 'version',
-    width: 130,
+    width: 110,
     render: plugin => h('code', { class: 'ops-mono' }, plugin.descriptor.version)
   },
   {
     title: t('plugins.capabilities'),
     key: 'capabilities',
-    render: plugin => h('div', { class: 'capabilities' }, (plugin.descriptor.capabilities || []).map(value => h('span', { class: 'ops-tag dim' }, value)))
+    render: plugin => {
+      const tags = (plugin.descriptor.capabilities || []).map(value => h('span', { class: 'ops-tag dim' }, value))
+      if (plugin.descriptor.bindingSchema && plugin.descriptor.bindingSchema.length > 0) {
+        tags.push(h('span', { class: 'ops-tag amber' }, t('plugins.binding_schema')))
+      }
+      return h('div', { class: 'capabilities' }, tags)
+    }
   },
   {
     title: t('plugins.manifest'),
@@ -95,11 +115,18 @@ onMounted(refresh)
       <div><span>{{ t('plugins.directory') }}</span><code>{{ directory || '—' }}</code></div>
       <div><span>{{ t('plugins.driver_count') }}</span><strong>{{ driverCount }}</strong></div>
       <div><span>{{ t('plugins.north_count') }}</span><strong>{{ northCount }}</strong></div>
-      <div><span>{{ t('plugins.protocol') }}</span><code>jetlinks-edge-plugin/v1</code></div>
+      <div><span>{{ t('plugins.protocol') }}</span><code>jetlinks-edge-plugin/v1, v2</code></div>
     </section>
 
+    <div v-if="errorEntries.length" class="ops-error" style="margin-bottom: 12px;">
+      <strong>{{ t('plugins.load_errors') }} ({{ errorEntries.length }}):</strong>
+      <div v-for="[file, errMsg] in errorEntries" :key="file" class="ops-mono" style="font-size: 12px; margin-top: 4px;">
+        {{ file }} — {{ errMsg }}
+      </div>
+    </div>
+
     <div class="ops-table-card">
-	  <n-data-table :columns="columns" :data="plugins" :loading="loading" :bordered="false" :pagination="false">
+	  <n-data-table :columns="columns" :data="plugins" :loading="loading" :bordered="false" :pagination="false" :scroll-x="960">
 		<template #empty>
 		  <div class="plugin-empty">
 			<strong>{{ t('plugins.empty_title') }}</strong>

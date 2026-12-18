@@ -153,13 +153,17 @@ export function useOperations(refreshInterval = 5000) {
     activeInstances++
     if (activeInstances === 1) {
       refresh()
-      globalTimer = window.setInterval(refresh, refreshInterval)
+      globalTimer = window.setInterval(() => {
+        if (!document.hidden && !loading.value) {
+          void refresh()
+        }
+      }, refreshInterval)
     }
   })
 
   onUnmounted(() => {
-    activeInstances--
-    if (activeInstances <= 0) {
+    activeInstances = Math.max(0, activeInstances - 1)
+    if (activeInstances === 0) {
       if (globalTimer) {
         window.clearInterval(globalTimer)
         globalTimer = undefined
