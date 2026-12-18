@@ -46,7 +46,15 @@ func TestQueuedNorthRetriesWithoutBlockingProducer(t *testing.T) {
 		t.Fatal("delivery was not retried")
 	}
 	state := queued.State()
-	if state.Stats["deliverySucceeded"] != 1 || target.attempts != 3 {
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for state.Stats["deliverySucceeded"] != 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("unexpected delivery state: %#v attempts=%d", state.Stats, target.attempts)
+		}
+		time.Sleep(5 * time.Millisecond)
+		state = queued.State()
+	}
+	if target.attempts != 3 {
 		t.Fatalf("unexpected delivery state: %#v attempts=%d", state.Stats, target.attempts)
 	}
 }

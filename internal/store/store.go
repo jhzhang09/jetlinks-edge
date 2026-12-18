@@ -440,14 +440,68 @@ func (s *Store) persistGroup(ctx context.Context, g *core.Group, create bool) er
 			}
 			g.Enabled = requestedEnabled
 		}
+		var existingBindings []core.GroupNorthAppBinding
+		if err := tx.Where("group_id = ?", g.ID).Find(&existingBindings).Error; err != nil {
+			return err
+		}
+		existingByApp := make(map[string]core.GroupNorthAppBinding, len(existingBindings))
+		for _, eb := range existingBindings {
+			existingByApp[eb.NorthAppID] = eb
+		}
+		providedCfgByApp := make(map[string]map[string]interface{}, len(g.Bindings))
+		for _, b := range g.Bindings {
+			if strings.TrimSpace(b.NorthAppID) == "" {
+				continue
+			}
+			providedCfgByApp[strings.TrimSpace(b.NorthAppID)] = b.Config
+		}
+
+		var targetAppIDs []string
+		if strings.TrimSpace(g.NorthAppID) != "" {
+			targetAppIDs = splitNorthAppIDs(g.NorthAppID)
+		} else if len(g.Bindings) > 0 {
+			seen := make(map[string]struct{}, len(g.Bindings))
+			for _, b := range g.Bindings {
+				appID := strings.TrimSpace(b.NorthAppID)
+				if appID == "" {
+					continue
+				}
+				if _, ok := seen[appID]; ok {
+					continue
+				}
+				seen[appID] = struct{}{}
+				targetAppIDs = append(targetAppIDs, appID)
+			}
+		}
+
 		if err := tx.Where("group_id = ?", g.ID).Delete(&core.GroupNorthAppBinding{}).Error; err != nil {
 			return err
 		}
-		for _, appID := range splitNorthAppIDs(g.NorthAppID) {
-			if err := tx.Create(&core.GroupNorthAppBinding{GroupID: g.ID, NorthAppID: appID}).Error; err != nil {
+		savedBindings := make([]core.GroupNorthAppBinding, 0, len(targetAppIDs))
+		for _, appID := range targetAppIDs {
+			cfg := providedCfgByApp[appID]
+			createdAt := time.Now()
+			if prev, ok := existingByApp[appID]; ok {
+				if cfg == nil {
+					cfg = prev.Config
+				}
+				if !prev.CreatedAt.IsZero() {
+					createdAt = prev.CreatedAt
+				}
+			}
+			binding := core.GroupNorthAppBinding{
+				GroupID:    g.ID,
+				NorthAppID: appID,
+				Config:     cfg,
+				CreatedAt:  createdAt,
+			}
+			if err := tx.Create(&binding).Error; err != nil {
 				return err
 			}
+			savedBindings = append(savedBindings, binding)
 		}
+		g.Bindings = savedBindings
+		g.NorthAppID = strings.Join(targetAppIDs, ",")
 		return nil
 	})
 }
@@ -640,14 +694,82 @@ func (s *Store) populateGroupBindings(ctx context.Context, groups []core.Group) 
 		Find(&bindings).Error; err != nil {
 		return err
 	}
-	byGroup := make(map[string][]string)
+	byGroupIDs := make(map[string][]string)
+	byGroupBindings := make(map[string][]core.GroupNorthAppBinding)
 	for _, binding := range bindings {
-		byGroup[binding.GroupID] = append(byGroup[binding.GroupID], binding.NorthAppID)
+		byGroupIDs[binding.GroupID] = append(byGroupIDs[binding.GroupID], binding.NorthAppID)
+		byGroupBindings[binding.GroupID] = append(byGroupBindings[binding.GroupID], binding)
 	}
 	for i := range groups {
-		groups[i].NorthAppID = strings.Join(byGroup[groups[i].ID], ",")
+		groups[i].NorthAppID = strings.Join(byGroupIDs[groups[i].ID], ",")
+		groups[i].Bindings = byGroupBindings[groups[i].ID]
 	}
 	return nil
+}
+
+var _ core.BindingLoader = (*Store)(nil)
+
+// ListBindings 查询采集组与北向应用绑定列表，支持按 groupId 和 northAppId 过滤。
+func (s *Store) ListBindings(ctx context.Context, groupID, northAppID string) ([]core.GroupNorthAppBinding, error) {
+	q := s.db.WithContext(ctx).Model(&core.GroupNorthAppBinding{})
+	if groupID != "" {
+		q = q.Where("group_id = ?", groupID)
+	}
+	if northAppID != "" {
+		q = q.Where("north_app_id = ?", northAppID)
+	}
+	var out []core.GroupNorthAppBinding
+	if err := q.Order("created_at asc, group_id asc, north_app_id asc").Find(&out).Error; err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// GetBinding 查询单条采集组与北向应用绑定记录。
+func (s *Store) GetBinding(ctx context.Context, groupID, northAppID string) (*core.GroupNorthAppBinding, error) {
+	var b core.GroupNorthAppBinding
+	if err := s.db.WithContext(ctx).First(&b, "group_id = ? AND north_app_id = ?", groupID, northAppID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &b, nil
+}
+
+// SaveBinding 新增或更新单条采集组与北向应用绑定配置。
+func (s *Store) SaveBinding(ctx context.Context, b *core.GroupNorthAppBinding) error {
+	if b == nil {
+		return errors.New("binding cannot be nil")
+	}
+	b.GroupID = strings.TrimSpace(b.GroupID)
+	b.NorthAppID = strings.TrimSpace(b.NorthAppID)
+	if b.GroupID == "" || b.NorthAppID == "" {
+		return errors.New("groupId and northAppId are required")
+	}
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var prev core.GroupNorthAppBinding
+		err := tx.First(&prev, "group_id = ? AND north_app_id = ?", b.GroupID, b.NorthAppID).Error
+		if err == nil {
+			if b.CreatedAt.IsZero() {
+				b.CreatedAt = prev.CreatedAt
+			}
+			return tx.Save(b).Error
+		}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		if b.CreatedAt.IsZero() {
+			b.CreatedAt = time.Now()
+		}
+		return tx.Create(b).Error
+	})
+}
+
+// DeleteBinding 删除单条采集组与北向应用绑定关系。
+func (s *Store) DeleteBinding(ctx context.Context, groupID, northAppID string) error {
+	return s.db.WithContext(ctx).
+		Delete(&core.GroupNorthAppBinding{}, "group_id = ? AND north_app_id = ?", groupID, northAppID).Error
 }
 
 // ============ 鉴权仓储与兼容封装 ============

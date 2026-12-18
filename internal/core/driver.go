@@ -69,3 +69,53 @@ type DriverStatus struct {
 	LastTime  time.Time        `json:"lastTime"`
 	Stats     map[string]int64 `json:"stats"`
 }
+
+// TagValidator 是支持在配置阶段校验点位合法性的南向驱动可选能力。
+type TagValidator interface {
+	ValidateTag(tag Tag) error
+}
+
+// GroupSyncer 是支持同步编译/订阅采集组元数据的南向驱动可选能力。
+type GroupSyncer interface {
+	SyncGroup(ctx context.Context, group *Group, tags []*Tag) error
+	RemoveGroup(ctx context.Context, groupID string) error
+}
+
+// TagWrite 表示批量写入中的单个点位写请求。
+type TagWrite struct {
+	Tag   Tag         `json:"tag"`
+	Value interface{} `json:"value"`
+}
+
+// TagWriteResult 表示批量写入中单个点位的执行结果。
+type TagWriteResult struct {
+	TagID string `json:"tagId"`
+	Error error  `json:"-"`
+}
+
+// BatchTagWriter 是支持批量点位写入合并优化的南向驱动可选能力。
+type BatchTagWriter interface {
+	WriteTags(ctx context.Context, writes []TagWrite) []TagWriteResult
+}
+
+// PacketTracer 是支持实时抓包回调的南向驱动可选能力。
+type PacketTracer interface {
+	SetTraceHook(fn func(direction string, frame []byte, note string))
+}
+
+// DataPusher 是支持驱动主动异步推数（订阅/事件驱动采集）的可选能力。
+type DataPusher interface {
+	SetPushHandler(fn func(groupID string, values []TagValue))
+}
+
+// NorthGroupBinder 描述北向实例感知采集组绑定变化的可选能力。
+type NorthGroupBinder interface {
+	RegisterGroup(g *Group) bool
+	DeregisterGroup(g *Group)
+}
+
+// BindingAwareNorth 描述支持接收每绑定独立配置的北向实例可选能力。
+type BindingAwareNorth interface {
+	RegisterBinding(g *Group, binding GroupNorthAppBinding) bool
+	DeregisterBinding(g *Group, binding GroupNorthAppBinding)
+}

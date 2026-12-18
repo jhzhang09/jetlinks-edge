@@ -103,6 +103,7 @@ func New(cfg *config.Config, st *store.Store, runner *core.Runner, plugins *exte
 	driverH := handler.NewDriverHandler(runner)
 	northAppH := handler.NewNorthAppHandler(runner)
 	groupH := handler.NewGroupHandler(runner, st)
+	bindingH := handler.NewBindingHandler(runner, st)
 	tagH := handler.NewTagHandler(runner, st)
 	statusH := handler.NewStatusHandler(runner, st)
 	connectionH := handler.NewConnectionHandler(runner, st)
@@ -156,6 +157,11 @@ func New(cfg *config.Config, st *store.Store, runner *core.Runner, plugins *exte
 			authGroup.DELETE("/groups/:id", middleware.RequireRole("admin"), groupH.Delete)
 			authGroup.POST("/groups/:id/reload", middleware.RequireRole("admin"), groupH.Reload)
 			authGroup.GET("/groups/:id/opcua/browse", groupH.BrowseOPCUA)
+
+			authGroup.GET("/bindings", bindingH.List)
+			authGroup.POST("/bindings", middleware.RequireRole("admin"), bindingH.Create)
+			authGroup.PUT("/bindings/:groupId/:northAppId", middleware.RequireRole("admin"), bindingH.Update)
+			authGroup.DELETE("/bindings/:groupId/:northAppId", middleware.RequireRole("admin"), bindingH.Delete)
 
 			authGroup.GET("/groups/:id/tags", tagH.ListByGroup)
 			authGroup.POST("/groups/:id/tags", middleware.RequireRole("admin"), tagH.Create)

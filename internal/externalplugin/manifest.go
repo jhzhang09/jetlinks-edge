@@ -17,7 +17,10 @@ import (
 	"github.com/jhzhang09/jetlinks-edge/internal/core"
 )
 
-const ProtocolVersion = "jetlinks-edge-plugin/v1"
+const (
+	ProtocolVersion   = "jetlinks-edge-plugin/v1"
+	ProtocolVersionV2 = "jetlinks-edge-plugin/v2"
+)
 
 const (
 	KindDriver = "driver"
@@ -37,6 +40,14 @@ type Manifest struct {
 	fingerprint  string
 }
 
+// ProtocolMajor 返回清单声明的协议主版本号（v2 返回 2，其它默认返回 1）。
+func (m Manifest) ProtocolMajor() int {
+	if m.APIVersion == ProtocolVersionV2 {
+		return 2
+	}
+	return 1
+}
+
 func loadManifest(directory, path string) (Manifest, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -46,7 +57,7 @@ func loadManifest(directory, path string) (Manifest, error) {
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		return Manifest{}, fmt.Errorf("decode manifest %s: %w", filepath.Base(path), err)
 	}
-	if manifest.APIVersion != ProtocolVersion {
+	if manifest.APIVersion != ProtocolVersion && manifest.APIVersion != ProtocolVersionV2 {
 		return Manifest{}, fmt.Errorf("manifest %s uses unsupported apiVersion %q", filepath.Base(path), manifest.APIVersion)
 	}
 	if manifest.Kind != KindDriver && manifest.Kind != KindNorth {
@@ -103,7 +114,7 @@ func loadManifest(directory, path string) (Manifest, error) {
 		return Manifest{}, err
 	}
 	manifest.Descriptor.Runtime = "external-process"
-	manifest.Descriptor.ProtocolVersion = ProtocolVersion
+	manifest.Descriptor.ProtocolVersion = manifest.APIVersion
 	manifest.manifestPath = path
 	manifest.commandPath = commandPath
 	manifest.fingerprint = fmt.Sprintf("%x", hasher.Sum(nil))

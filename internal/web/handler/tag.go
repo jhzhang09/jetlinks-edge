@@ -77,6 +77,10 @@ func (h *TagHandler) Create(c *gin.Context) {
 		errResp(c, http.StatusBadRequest, err)
 		return
 	}
+	if err := h.validateTagWithDriver(c.Request.Context(), group, t); err != nil {
+		errResp(c, http.StatusBadRequest, err)
+		return
+	}
 	if err := h.store.SaveTag(c.Request.Context(), &t); err != nil {
 		if errors.Is(err, store.ErrDuplicateTagName) {
 			errResp(c, http.StatusConflict, err)
@@ -97,6 +101,17 @@ func (h *TagHandler) Create(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, t)
+}
+
+func (h *TagHandler) validateTagWithDriver(ctx context.Context, group *core.Group, t core.Tag) error {
+	if group == nil || group.ConnectionID == "" {
+		return nil
+	}
+	conn, err := h.store.GetConnection(ctx, group.ConnectionID)
+	if err != nil || conn == nil {
+		return err
+	}
+	return h.runner.ValidateTagForConnection(ctx, conn, t)
 }
 
 // Update 更新点位。
@@ -140,6 +155,10 @@ func (h *TagHandler) Update(c *gin.Context) {
 	}
 	t.Config = config
 	if err := h.runner.ValidateTagConfig(group.Driver, t.Config); err != nil {
+		errResp(c, http.StatusBadRequest, err)
+		return
+	}
+	if err := h.validateTagWithDriver(c.Request.Context(), group, t); err != nil {
 		errResp(c, http.StatusBadRequest, err)
 		return
 	}

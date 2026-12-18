@@ -193,3 +193,48 @@ func TestBuildUploadPayloadValuesAndTagsFormats(t *testing.T) {
 		t.Fatalf("unexpected tags payload: %s", rawTags)
 	}
 }
+
+func TestBindingConfigOverridesUploadTopicPayloadFormatAndQoS(t *testing.T) {
+	desc := Descriptor()
+	if len(desc.BindingSchema) < 4 {
+		t.Fatalf("expected BindingSchema with 4 override fields, got %+v", desc.BindingSchema)
+	}
+
+	a := &app{
+		appID:    "app-1",
+		cfg:      AppConfig{UploadTopic: "/edge/{appId}/upload", WriteTopic: "/edge/{appId}/write", PayloadFormat: "values", QoS: 0},
+		groups:   map[string]*core.Group{},
+		bindings: map[string]core.GroupNorthAppBinding{},
+	}
+	msg := core.NorthMessage{
+		GroupID:   "g1",
+		DeviceID:  "d1",
+		Timestamp: time.UnixMilli(1700000000000),
+		BindingConfig: map[string]interface{}{
+			"uploadTopic":   "/custom/{appId}/{groupId}/{deviceId}",
+			"payloadFormat": "tags",
+			"qos":           float64(1),
+		},
+		Payload: map[string]interface{}{
+			"properties": map[string]interface{}{"temp": 25.0},
+		},
+	}
+
+	raw, err := a.buildUploadPayload(msg)
+	if err != nil {
+		t.Fatalf("buildUploadPayload failed: %v", err)
+	}
+	var out map[string]interface{}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := out["tags"].([]interface{}); !ok {
+		t.Fatalf("expected tags format override, got %s", raw)
+	}
+	if gotTopic := a.resolveUploadTopic(msg); gotTopic != "/custom/app-1/g1/d1" {
+		t.Fatalf("unexpected resolved upload topic: %q", gotTopic)
+	}
+	if gotQoS := a.resolveQoS(msg.BindingConfig); gotQoS != 1 {
+		t.Fatalf("expected overridden QoS=1, got %d", gotQoS)
+	}
+}

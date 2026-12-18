@@ -72,6 +72,13 @@ func (h *GroupHandler) Create(c *gin.Context) {
 		errResp(c, http.StatusConflict, &simpleErr{msg: "group id already exists"})
 		return
 	}
+	if g.Mode == "" {
+		g.Mode = core.GroupModePoll
+	}
+	if g.Mode != core.GroupModePoll && g.Mode != core.GroupModeSubscribe {
+		errResp(c, http.StatusBadRequest, &simpleErr{msg: "mode must be 'poll' or 'subscribe'"})
+		return
+	}
 	if g.IntervalMs == 0 {
 		g.IntervalMs = 1000
 	}
@@ -102,14 +109,8 @@ func (h *GroupHandler) Create(c *gin.Context) {
 		errResp(c, http.StatusBadRequest, err)
 		return
 	}
-	// 校验引用的北向应用存在，并在绑定了 JetLinks 网关北向时校验设备身份。
-	isRequired, err := h.validateNorthBindings(c.Request.Context(), g.NorthAppID)
-	if err != nil {
+	if err := h.validateNorthBindings(c.Request.Context(), &g, nil); err != nil {
 		errResp(c, http.StatusBadRequest, err)
-		return
-	}
-	if isRequired && (g.Device.ProductID == "" || g.Device.DeviceID == "") {
-		errResp(c, http.StatusBadRequest, errMissingField("device.productId/device.deviceId (when JetLinks Gateway is bound)"))
 		return
 	}
 	if err := h.store.CreateGroup(c.Request.Context(), &g); err != nil {
@@ -150,6 +151,16 @@ func (h *GroupHandler) Update(c *gin.Context) {
 		return
 	}
 	g.ID = id
+	if g.Mode == "" {
+		g.Mode = existing.Mode
+	}
+	if g.Mode == "" {
+		g.Mode = core.GroupModePoll
+	}
+	if g.Mode != core.GroupModePoll && g.Mode != core.GroupModeSubscribe {
+		errResp(c, http.StatusBadRequest, &simpleErr{msg: "mode must be 'poll' or 'subscribe'"})
+		return
+	}
 	if g.IntervalMs == 0 {
 		g.IntervalMs = 1000
 	}
@@ -183,13 +194,8 @@ func (h *GroupHandler) Update(c *gin.Context) {
 		errResp(c, http.StatusBadRequest, err)
 		return
 	}
-	isRequired, err := h.validateNorthBindings(c.Request.Context(), g.NorthAppID)
-	if err != nil {
+	if err := h.validateNorthBindings(c.Request.Context(), &g, existing); err != nil {
 		errResp(c, http.StatusBadRequest, err)
-		return
-	}
-	if isRequired && (g.Device.ProductID == "" || g.Device.DeviceID == "") {
-		errResp(c, http.StatusBadRequest, errMissingField("device.productId/device.deviceId (when JetLinks Gateway is bound)"))
 		return
 	}
 	if err := h.store.SaveGroup(c.Request.Context(), &g); err != nil {
@@ -266,27 +272,104 @@ func redactGroupSecrets(group *core.Group) {
 	}
 }
 
-func (h *GroupHandler) validateNorthBindings(ctx context.Context, northAppIDs string) (bool, error) {
-	if northAppIDs == "" {
-		return false, nil
+func (h *GroupHandler) validateNorthBindings(ctx context.Context, g *core.Group, existing *core.Group) error {
+	if g == nil {
+		return nil
 	}
-	requiresDevice := false
-	parts := strings.Split(northAppIDs, ",")
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
+	appIDs := collectBindingAppIDs(g.NorthAppID, g.Bindings)
+	if len(appIDs) == 0 {
+		g.NorthAppID = ""
+		g.Bindings = nil
+		return nil
+	}
+	g.NorthAppID = strings.Join(appIDs, ",")
+
+	existingByApp := make(map[string]map[string]interface{})
+	if existing != nil {
+		for _, eb := range existing.Bindings {
+			existingByApp[eb.NorthAppID] = eb.Config
 		}
-		app, err := h.store.GetNorthApp(ctx, part)
+	}
+	providedByApp := make(map[string]map[string]interface{}, len(g.Bindings))
+	for _, b := range g.Bindings {
+		if id := strings.TrimSpace(b.NorthAppID); id != "" && b.Config != nil {
+			providedByApp[id] = b.Config
+		}
+	}
+
+	normalized := make([]core.GroupNorthAppBinding, 0, len(appIDs))
+	for _, appID := range appIDs {
+		app, err := h.store.GetNorthApp(ctx, appID)
 		if err != nil {
-			return false, err
+			return err
 		}
 		if app == nil {
-			return false, fmt.Errorf("north app not found: %s", part)
+			return fmt.Errorf("north app not found: %s", appID)
 		}
-		if app.Type == "jetlinks-mqtt" {
-			requiresDevice = true
+		rawCfg := providedByApp[appID]
+		if rawCfg == nil {
+			rawCfg = existingByApp[appID]
 		}
+		candidate := cloneBindingConfigMap(rawCfg)
+		// 对兼容旧 API 只填了 group.device 的场景回退补齐子设备身份后再按 BindingSchema 校验。
+		if _, ok := candidate["productId"]; !ok && g.Device.ProductID != "" {
+			candidate["productId"] = g.Device.ProductID
+		}
+		if _, ok := candidate["deviceId"]; !ok && g.Device.DeviceID != "" {
+			candidate["deviceId"] = g.Device.DeviceID
+		}
+		if err := h.runner.ValidateNorthBindingConfig(app.Type, candidate); err != nil {
+			return fmt.Errorf("binding %s (%s): %w", appID, app.Type, err)
+		}
+		defaulted, err := h.runner.DefaultNorthBindingConfig(app.Type, rawCfg)
+		if err != nil {
+			return err
+		}
+		normalized = append(normalized, core.GroupNorthAppBinding{
+			GroupID:    g.ID,
+			NorthAppID: appID,
+			Config:     defaulted,
+		})
 	}
-	return requiresDevice, nil
+	g.Bindings = normalized
+	return nil
+}
+
+func collectBindingAppIDs(northAppIDs string, bindings []core.GroupNorthAppBinding) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	if strings.TrimSpace(northAppIDs) != "" {
+		for _, part := range strings.Split(northAppIDs, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			if _, ok := seen[part]; ok {
+				continue
+			}
+			seen[part] = struct{}{}
+			out = append(out, part)
+		}
+		return out
+	}
+	for _, b := range bindings {
+		id := strings.TrimSpace(b.NorthAppID)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+func cloneBindingConfigMap(src map[string]interface{}) map[string]interface{} {
+	out := make(map[string]interface{}, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
 }

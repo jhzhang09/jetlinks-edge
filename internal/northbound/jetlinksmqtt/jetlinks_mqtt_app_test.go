@@ -250,3 +250,50 @@ func TestDynamicCredentialsProviderAndGroupLifecycle(t *testing.T) {
 		t.Fatalf("expected offline publish on 1->0, got %v", fc.published)
 	}
 }
+
+func TestDescriptorBindingSchemaAndBindingAwareNorth(t *testing.T) {
+	desc := Descriptor()
+	if len(desc.BindingSchema) < 2 {
+		t.Fatalf("expected BindingSchema with productId and deviceId, got %+v", desc.BindingSchema)
+	}
+
+	a := &app{
+		cfg:        AppConfig{ProductID: "gw-p", DeviceID: "gw-d"},
+		ctx:        context.Background(),
+		groups:     map[string]*core.Group{},
+		deviceSubs: map[string]int{},
+	}
+	fc := &fakeMQTTClient{connected: true}
+	a.client = fc
+
+	g := &core.Group{ID: "g1", Name: "G1"}
+	binding := core.GroupNorthAppBinding{
+		GroupID:    "g1",
+		NorthAppID: "jl-1",
+		Config: map[string]interface{}{
+			"productId": "bind-p1",
+			"deviceId":  "bind-d1",
+		},
+	}
+	if !a.RegisterBinding(g, binding) {
+		t.Fatal("RegisterBinding returned false")
+	}
+	if len(fc.published) != 2 || !strings.HasSuffix(fc.published[0], "/child/bind-d1/register") {
+		t.Fatalf("expected child register for bind-d1, got %v", fc.published)
+	}
+	if err := a.OnMessage(context.Background(), core.NorthMessage{
+		GroupID:       "g1",
+		Timestamp:     time.UnixMilli(1700000000000),
+		BindingConfig: binding.Config,
+		Payload:       map[string]interface{}{"properties": map[string]interface{}{"temp": 21.5}},
+	}); err != nil {
+		t.Fatalf("OnMessage failed: %v", err)
+	}
+	if !strings.HasSuffix(fc.published[len(fc.published)-1], "/child/bind-d1/properties/report") {
+		t.Fatalf("expected properties report for bind-d1, got %v", fc.published)
+	}
+	a.DeregisterBinding(g, binding)
+	if !strings.HasSuffix(fc.published[len(fc.published)-1], "/child/bind-d1/offline") {
+		t.Fatalf("expected offline publish for bind-d1, got %v", fc.published)
+	}
+}

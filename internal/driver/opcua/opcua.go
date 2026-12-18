@@ -37,11 +37,29 @@ type driverImpl struct {
 	client *opcua.Client
 	stats  map[string]int64
 
+	pushFn     func(groupID string, values []core.TagValue)
+	subMu      sync.Mutex
+	subCancels map[string]context.CancelFunc
+	subGroups  map[string]opcuaSubGroup
+	subWG      sync.WaitGroup
+
 	reconnectDelay time.Duration
 	nextConnect    time.Time
 	lastError      string
 	lastTime       time.Time
 }
+
+type opcuaSubGroup struct {
+	group core.Group
+	tags  []core.Tag
+}
+
+var (
+	_ core.TagValidator   = (*driverImpl)(nil)
+	_ core.BatchTagWriter = (*driverImpl)(nil)
+	_ core.DataPusher     = (*driverImpl)(nil)
+	_ core.GroupSyncer    = (*driverImpl)(nil)
+)
 
 // OPCUAConfig 驱动连接参数配置结构。
 type OPCUAConfig struct {
@@ -73,6 +91,8 @@ func NewDriver(ctx context.Context, name string, cfg core.DriverConfig) (core.So
 		name:           name,
 		cfg:            oc,
 		stats:          map[string]int64{},
+		subCancels:     map[string]context.CancelFunc{},
+		subGroups:      map[string]opcuaSubGroup{},
 		reconnectDelay: reconnectDelay,
 	}, nil
 }
@@ -87,9 +107,9 @@ func Descriptor() core.ExtensionDescriptor {
 	return core.ExtensionDescriptor{
 		Type:         DriverName,
 		Name:         "OPC UA",
-		Description:  "通过 OPC UA 协议从工业 PLC 周期采集或写入点位",
+		Description:  "通过 OPC UA 协议从工业 PLC 周期采集或订阅写入点位",
 		Version:      "1.0.0",
-		Capabilities: []string{"polling", "read", "write", "browse"},
+		Capabilities: []string{"polling", "subscribe", "read", "write", "batch-write", "validate-tag", "browse"},
 		ConnectionSchema: []core.ConfigField{
 			{Key: "endpoint", Label: "端点地址", Type: core.ConfigFieldText, Required: true, Placeholder: "opc.tcp://127.0.0.1:4840"},
 			{Key: "policy", Label: "安全策略", Type: core.ConfigFieldSelect, Required: true, DefaultValue: "None", Options: []core.ConfigOption{
@@ -300,7 +320,24 @@ func (d *driverImpl) Connect(ctx context.Context) error {
 	d.lastError = ""
 	d.lastTime = time.Now()
 	d.mu.Unlock()
+	d.startSubscriptions(c)
 	return nil
+}
+
+func resolveTagNodeID(t core.Tag) (*ua.NodeID, string, error) {
+	nodeStr, _ := t.Config["nodeId"].(string)
+	nodeStr = strings.TrimSpace(nodeStr)
+	if nodeStr == "" {
+		nodeStr = strings.TrimSpace(string(t.Address))
+	}
+	if nodeStr == "" {
+		return nil, "", errors.New("opcua: nodeId or address is required")
+	}
+	id, err := ua.ParseNodeID(nodeStr)
+	if err != nil {
+		return nil, nodeStr, fmt.Errorf("opcua: invalid nodeId %q: %w", nodeStr, err)
+	}
+	return id, nodeStr, nil
 }
 
 // ReadTags 并发批量读取。
@@ -320,8 +357,7 @@ func (d *driverImpl) ReadTags(ctx context.Context, tags []core.Tag) ([]core.TagV
 			}
 			continue
 		}
-		nodeStr, _ := t.Config["nodeId"].(string)
-		nodeID, err := ua.ParseNodeID(nodeStr)
+		nodeID, _, err := resolveTagNodeID(t)
 		if err != nil {
 			out[i] = core.TagValue{
 				TagID:   t.ID,
@@ -457,6 +493,33 @@ func isCallerContextError(ctx context.Context, err error) bool {
 }
 
 // WriteTag 写入单点位。
+// ValidateTag 实现 core.TagValidator，校验 OPC UA NodeID 与数据类型是否合法。
+func (d *driverImpl) ValidateTag(tag core.Tag) error {
+	if _, _, err := resolveTagNodeID(tag); err != nil {
+		return err
+	}
+	if tag.Type != "" {
+		if !isSupportedOPCUAType(tag.Type) {
+			return fmt.Errorf("opcua: unsupported dataType %q", tag.Type)
+		}
+	}
+	return nil
+}
+
+func isSupportedOPCUAType(t core.DataType) bool {
+	switch t {
+	case core.TypeBool,
+		core.TypeInt16, core.TypeUInt16,
+		core.TypeInt32, core.TypeUInt32,
+		core.TypeInt64, core.TypeUInt64,
+		core.TypeFloat32, core.TypeFloat64,
+		core.TypeString, core.TypeBytes:
+		return true
+	default:
+		return false
+	}
+}
+
 func (d *driverImpl) WriteTag(ctx context.Context, tag core.Tag, value interface{}) error {
 	if tag.Access == core.AccessRO {
 		return core.ErrTagReadOnly
@@ -474,10 +537,9 @@ func (d *driverImpl) WriteTag(ctx context.Context, tag core.Tag, value interface
 		d.mu.Unlock()
 	}
 
-	nodeStr, _ := tag.Config["nodeId"].(string)
-	nodeID, err := ua.ParseNodeID(nodeStr)
+	nodeID, _, err := resolveTagNodeID(tag)
 	if err != nil {
-		return fmt.Errorf("invalid nodeId: %w", err)
+		return err
 	}
 
 	coerced, err := coerceVariantValue(tag.Type, value)
@@ -532,6 +594,99 @@ func (d *driverImpl) WriteTag(ctx context.Context, tag core.Tag, value interface
 	d.lastTime = time.Now()
 	d.mu.Unlock()
 	return nil
+}
+
+// WriteTags 实现 core.BatchTagWriter，合并同一批 OPC UA 节点为单次 WriteRequest。
+func (d *driverImpl) WriteTags(ctx context.Context, writes []core.TagWrite) []core.TagWriteResult {
+	results := make([]core.TagWriteResult, len(writes))
+	if len(writes) == 0 {
+		return results
+	}
+
+	var nodesToWrite []*ua.WriteValue
+	var indices []int
+
+	for i, w := range writes {
+		results[i] = core.TagWriteResult{TagID: w.Tag.ID}
+		if w.Tag.Access == core.AccessRO {
+			results[i].Error = core.ErrTagReadOnly
+			continue
+		}
+		nodeID, _, err := resolveTagNodeID(w.Tag)
+		if err != nil {
+			results[i].Error = err
+			continue
+		}
+		coerced, err := coerceVariantValue(w.Tag.Type, w.Value)
+		if err != nil {
+			results[i].Error = fmt.Errorf("invalid value for write: %w", err)
+			continue
+		}
+		variant, err := ua.NewVariant(coerced)
+		if err != nil {
+			results[i].Error = fmt.Errorf("invalid value for write: %w", err)
+			continue
+		}
+		nodesToWrite = append(nodesToWrite, &ua.WriteValue{
+			NodeID:      nodeID,
+			AttributeID: ua.AttributeIDValue,
+			Value:       &ua.DataValue{Value: variant},
+		})
+		indices = append(indices, i)
+	}
+
+	if len(nodesToWrite) == 0 {
+		return results
+	}
+
+	client, err := d.getOrConnect(ctx)
+	if err != nil {
+		for _, idx := range indices {
+			results[idx].Error = err
+		}
+		return results
+	}
+
+	resp, err := client.Write(ctx, &ua.WriteRequest{NodesToWrite: nodesToWrite})
+	if err != nil {
+		d.mu.Lock()
+		if !isCallerContextError(ctx, err) {
+			if d.client == client {
+				_ = client.Close(context.Background())
+				d.client = nil
+			}
+			d.nextConnect = time.Now().Add(d.reconnectDelay)
+		}
+		d.lastError = err.Error()
+		d.lastTime = time.Now()
+		d.stats["err"]++
+		d.mu.Unlock()
+		for _, idx := range indices {
+			results[idx].Error = err
+		}
+		return results
+	}
+
+	var okWrites int64
+	for j, idx := range indices {
+		if j >= len(resp.Results) {
+			results[idx].Error = errors.New("missing write status in server response")
+			continue
+		}
+		if resp.Results[j] != ua.StatusOK {
+			results[idx].Error = fmt.Errorf("write failed with status: %v", resp.Results[j])
+			continue
+		}
+		okWrites++
+	}
+	if okWrites > 0 {
+		d.mu.Lock()
+		d.stats["ok.write"] += okWrites
+		d.lastError = ""
+		d.lastTime = time.Now()
+		d.mu.Unlock()
+	}
+	return results
 }
 
 func coerceVariantValue(typ core.DataType, value interface{}) (interface{}, error) {
@@ -787,8 +942,225 @@ func asFloat64(v interface{}) (float64, error) {
 	}
 }
 
-// Disconnect 优雅释放 Session 连接。
+// SetPushHandler 实现 core.DataPusher，注册异步数据推送回调。
+func (d *driverImpl) SetPushHandler(fn func(groupID string, values []core.TagValue)) {
+	d.subMu.Lock()
+	d.pushFn = fn
+	d.subMu.Unlock()
+}
+
+func (d *driverImpl) emitPush(groupID string, values []core.TagValue) {
+	if len(values) == 0 {
+		return
+	}
+	d.subMu.Lock()
+	fn := d.pushFn
+	d.subMu.Unlock()
+	if fn != nil {
+		fn(groupID, values)
+	}
+}
+
+// SyncGroup 实现 core.GroupSyncer：当采集组模式为 subscribe 时建立 OPC UA 数据变化订阅。
+func (d *driverImpl) SyncGroup(_ context.Context, group *core.Group, tags []*core.Tag) error {
+	if group == nil || group.ID == "" {
+		return nil
+	}
+	if !strings.EqualFold(group.Mode, core.GroupModeSubscribe) {
+		return d.RemoveGroup(context.Background(), group.ID)
+	}
+
+	tagCopies := make([]core.Tag, 0, len(tags))
+	for _, t := range tags {
+		if t == nil || t.Access == core.AccessWO {
+			continue
+		}
+		if _, _, err := resolveTagNodeID(*t); err != nil {
+			continue
+		}
+		cp := *t
+		cp.SyncLegacyToConfig()
+		tagCopies = append(tagCopies, cp)
+	}
+	entry := opcuaSubGroup{
+		group: *group,
+		tags:  tagCopies,
+	}
+
+	d.stopGroupSubscription(group.ID)
+	d.subMu.Lock()
+	if d.subGroups == nil {
+		d.subGroups = map[string]opcuaSubGroup{}
+	}
+	d.subGroups[group.ID] = entry
+	d.subMu.Unlock()
+
+	d.mu.Lock()
+	c := d.client
+	d.mu.Unlock()
+	if c != nil {
+		return d.startGroupSubscription(c, group.ID, entry)
+	}
+	return nil
+}
+
+// RemoveGroup 实现 core.GroupSyncer，取消对应采集组的 OPC UA 订阅。
+func (d *driverImpl) RemoveGroup(_ context.Context, groupID string) error {
+	d.subMu.Lock()
+	delete(d.subGroups, groupID)
+	d.subMu.Unlock()
+	d.stopGroupSubscription(groupID)
+	return nil
+}
+
+func (d *driverImpl) startSubscriptions(c *opcua.Client) {
+	if c == nil {
+		return
+	}
+	d.subMu.Lock()
+	entries := make(map[string]opcuaSubGroup, len(d.subGroups))
+	for k, v := range d.subGroups {
+		entries[k] = v
+	}
+	d.subMu.Unlock()
+	for id, entry := range entries {
+		d.stopGroupSubscription(id)
+		_ = d.startGroupSubscription(c, id, entry)
+	}
+}
+
+func (d *driverImpl) stopGroupSubscription(groupID string) {
+	d.subMu.Lock()
+	cancel, ok := d.subCancels[groupID]
+	if ok {
+		delete(d.subCancels, groupID)
+	}
+	d.subMu.Unlock()
+	if ok && cancel != nil {
+		cancel()
+	}
+}
+
+func (d *driverImpl) stopAllSubscriptions() {
+	d.subMu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(d.subCancels))
+	for id, cancel := range d.subCancels {
+		cancels = append(cancels, cancel)
+		delete(d.subCancels, id)
+	}
+	d.subMu.Unlock()
+	for _, cancel := range cancels {
+		if cancel != nil {
+			cancel()
+		}
+	}
+	d.subWG.Wait()
+}
+
+func (d *driverImpl) startGroupSubscription(c *opcua.Client, groupID string, entry opcuaSubGroup) error {
+	if c == nil || len(entry.tags) == 0 {
+		return nil
+	}
+	interval := time.Duration(entry.group.IntervalMs) * time.Millisecond
+	if interval <= 0 {
+		interval = time.Second
+	}
+	subCtx, cancel := context.WithCancel(context.Background())
+
+	d.subMu.Lock()
+	if d.subCancels == nil {
+		d.subCancels = map[string]context.CancelFunc{}
+	}
+	d.subCancels[groupID] = cancel
+	d.subMu.Unlock()
+
+	notifyCh := make(chan *opcua.PublishNotificationData, 32)
+	sub, err := c.Subscribe(subCtx, &opcua.SubscriptionParameters{
+		Interval: interval,
+	}, notifyCh)
+	if err != nil {
+		cancel()
+		d.stopGroupSubscription(groupID)
+		return fmt.Errorf("opcua subscribe group %s: %w", groupID, err)
+	}
+
+	items := make([]*ua.MonitoredItemCreateRequest, 0, len(entry.tags))
+	handleToTag := make(map[uint32]core.Tag, len(entry.tags))
+	for idx, t := range entry.tags {
+		nodeID, _, err := resolveTagNodeID(t)
+		if err != nil {
+			continue
+		}
+		handle := uint32(idx + 1)
+		handleToTag[handle] = t
+		items = append(items, opcua.NewMonitoredItemCreateRequestWithDefaults(nodeID, ua.AttributeIDValue, handle))
+	}
+	if len(items) == 0 {
+		cancel()
+		_ = sub.Cancel(context.Background())
+		return nil
+	}
+	if _, err := sub.Monitor(subCtx, ua.TimestampsToReturnBoth, items...); err != nil {
+		cancel()
+		_ = sub.Cancel(context.Background())
+		d.stopGroupSubscription(groupID)
+		return fmt.Errorf("opcua monitor group %s: %w", groupID, err)
+	}
+
+	d.subWG.Add(1)
+	go func() {
+		defer d.subWG.Done()
+		defer func() {
+			cancelCtx, cfn := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = sub.Cancel(cancelCtx)
+			cfn()
+		}()
+		for {
+			select {
+			case <-subCtx.Done():
+				return
+			case res, ok := <-notifyCh:
+				if !ok {
+					return
+				}
+				if res == nil || res.Error != nil {
+					continue
+				}
+				dcn, ok := res.Value.(*ua.DataChangeNotification)
+				if !ok || dcn == nil {
+					continue
+				}
+				if vals := notificationsToTagValues(dcn, handleToTag); len(vals) > 0 {
+					d.emitPush(groupID, vals)
+				}
+			}
+		}
+	}()
+	return nil
+}
+
+func notificationsToTagValues(dcn *ua.DataChangeNotification, handleToTag map[uint32]core.Tag) []core.TagValue {
+	if dcn == nil || len(dcn.MonitoredItems) == 0 {
+		return nil
+	}
+	out := make([]core.TagValue, 0, len(dcn.MonitoredItems))
+	for _, item := range dcn.MonitoredItems {
+		if item == nil {
+			continue
+		}
+		tag, ok := handleToTag[item.ClientHandle]
+		if !ok {
+			continue
+		}
+		out = append(out, dataValueToTagValue(tag, item.Value))
+	}
+	return out
+}
+
+// Disconnect 优雅释放 Session 连接及订阅协程。
 func (d *driverImpl) Disconnect() error {
+	d.stopAllSubscriptions()
+
 	d.mu.Lock()
 	defer d.mu.Unlock()
 

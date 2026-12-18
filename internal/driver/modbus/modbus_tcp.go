@@ -34,17 +34,31 @@ const DriverName = "modbus-tcp"
 
 // driverImpl Modbus TCP 驱动实例。
 type driverImpl struct {
-	name   string
-	cfg    ModbusConfig
-	mu     sync.Mutex
-	client *modbuslib.TCPClient
-	stats  map[string]int64
+	name           string
+	cfg            ModbusConfig
+	mu             sync.Mutex
+	client         *modbuslib.TCPClient
+	stats          map[string]int64
+	traceHook      func(direction string, frame []byte, note string)
+	compiledGroups map[string]compiledModbusGroup
 
 	reconnectDelay time.Duration
 	nextConnect    time.Time
 	lastError      string
 	lastTime       time.Time
 }
+
+type compiledModbusGroup struct {
+	tags      []core.Tag
+	addresses map[string]modbuslib.Address
+}
+
+var (
+	_ core.TagValidator   = (*driverImpl)(nil)
+	_ core.GroupSyncer    = (*driverImpl)(nil)
+	_ core.BatchTagWriter = (*driverImpl)(nil)
+	_ core.PacketTracer   = (*driverImpl)(nil)
+)
 
 // ModbusConfig Modbus TCP 连接配置。
 type ModbusConfig struct {
@@ -72,6 +86,7 @@ func NewDriver(ctx context.Context, name string, cfg core.DriverConfig) (core.So
 		name:           name,
 		cfg:            mc,
 		stats:          map[string]int64{},
+		compiledGroups: map[string]compiledModbusGroup{},
 		reconnectDelay: reconnectDelay,
 	}, nil
 }
@@ -88,7 +103,7 @@ func Descriptor() core.ExtensionDescriptor {
 		Name:         "Modbus TCP",
 		Description:  "通过 Modbus TCP 周期采集和写入设备点位",
 		Version:      "1.0.0",
-		Capabilities: []string{"polling", "read", "write"},
+		Capabilities: []string{"polling", "read", "write", "batch-write", "validate-tag", "packet-trace"},
 		ConnectionSchema: []core.ConfigField{
 			{Key: "host", Label: "主机", Type: core.ConfigFieldText, Required: true, Placeholder: "127.0.0.1"},
 			{Key: "port", Label: "端口", Type: core.ConfigFieldNumber, Required: true, DefaultValue: 502, Min: numberPointer(1), Max: numberPointer(65535)},
@@ -206,7 +221,14 @@ func (d *driverImpl) Connect(ctx context.Context) error {
 		return fmt.Errorf("modbus reconnect delayed until %s", next.Format(time.RFC3339))
 	}
 	if d.client == nil {
-		d.client = modbuslib.NewTCPClient(d.cfg.Host, d.cfg.Port, d.cfg.UnitID, d.cfg.Timeout, d.cfg.IdleTimeout)
+		c := modbuslib.NewTCPClient(d.cfg.Host, d.cfg.Port, d.cfg.UnitID, d.cfg.Timeout, d.cfg.IdleTimeout)
+		if d.traceHook != nil {
+			hook := d.traceHook
+			c.SetTraceHook(func(dir string, frame []byte) {
+				hook(dir, frame, d.name)
+			})
+		}
+		d.client = c
 	}
 	client := d.client
 	d.mu.Unlock()
@@ -231,6 +253,23 @@ func (d *driverImpl) Connect(ctx context.Context) error {
 		zap.Int("port", d.cfg.Port),
 		zap.Int("unitId", int(d.cfg.UnitID)))
 	return nil
+}
+
+// SetTraceHook 实现 core.PacketTracer，实时监听底层 Modbus TCP 发送和接收原始报文。
+func (d *driverImpl) SetTraceHook(fn func(direction string, frame []byte, note string)) {
+	d.mu.Lock()
+	d.traceHook = fn
+	c := d.client
+	d.mu.Unlock()
+	if c != nil {
+		if fn == nil {
+			c.SetTraceHook(nil)
+		} else {
+			c.SetTraceHook(func(dir string, frame []byte) {
+				fn(dir, frame, d.name)
+			})
+		}
+	}
 }
 
 // Disconnect 断开连接。
@@ -450,78 +489,9 @@ func decodeOne(t core.Tag, area modbuslib.Area, raw []byte, startInSpan, length 
 			out.Error = err.Error()
 			return out
 		}
-		if t.Decimal != 0 && t.Decimal != 1 {
-			out.Value = applyDecimal(v, t.Decimal)
-		} else {
-			out.Value = v
-		}
+		out.Value = v
 	}
 	return out
-}
-
-func applyDecimal(v interface{}, decimal float64) interface{} {
-	switch x := v.(type) {
-	case int16:
-		return float64(x) * decimal
-	case uint16:
-		return float64(x) * decimal
-	case int32:
-		return float64(x) * decimal
-	case uint32:
-		return float64(x) * decimal
-	case int64:
-		return float64(x) * decimal
-	case uint64:
-		return float64(x) * decimal
-	case float32:
-		return float64(x) * decimal
-	case float64:
-		return x * decimal
-	}
-	return v
-}
-
-func invertDecimal(v interface{}, decimal float64) interface{} {
-	if decimal == 0 || decimal == 1 {
-		return v
-	}
-	if f, ok := toFloat64Local(v); ok {
-		return f / decimal
-	}
-	return v
-}
-
-func toFloat64Local(v interface{}) (float64, bool) {
-	switch x := v.(type) {
-	case int:
-		return float64(x), true
-	case int8:
-		return float64(x), true
-	case int16:
-		return float64(x), true
-	case int32:
-		return float64(x), true
-	case int64:
-		return float64(x), true
-	case uint:
-		return float64(x), true
-	case uint8:
-		return float64(x), true
-	case uint16:
-		return float64(x), true
-	case uint32:
-		return float64(x), true
-	case uint64:
-		return float64(x), true
-	case float32:
-		return float64(x), true
-	case float64:
-		return x, true
-	case string:
-		f, err := strconv.ParseFloat(strings.TrimSpace(x), 64)
-		return f, err == nil
-	}
-	return 0, false
 }
 
 func decodeByType(typ core.DataType, data []byte, order string) (interface{}, error) {
@@ -590,6 +560,310 @@ func resolveTagBit(t core.Tag) (int, bool, error) {
 		return t.Bit, true, nil
 	}
 	return 0, false, nil
+}
+
+// ValidateTag 实现 core.TagValidator，在写入配置或批量导入时预先校验 Modbus 点位参数。
+func (d *driverImpl) ValidateTag(tag core.Tag) error {
+	t := tag
+	t.ApplyConfig()
+	if strings.TrimSpace(string(t.Address)) == "" {
+		return errors.New("modbus: tag address is required")
+	}
+	addr, err := modbuslib.ParseAddress(strings.TrimSpace(string(t.Address)))
+	if err != nil {
+		return err
+	}
+	if _, err := d.tagUnitID(t); err != nil {
+		return err
+	}
+	if _, _, err := resolveTagBit(t); err != nil {
+		return err
+	}
+	if bo := strings.ToUpper(strings.TrimSpace(t.ByteOrder)); bo != "" {
+		switch bo {
+		case "AB", "BA", "ABCD", "BADC", "CDAB", "DCBA", "ABCDEFGH", "HGFEDCBA", "GHEFCDAB", "BADCFEHG":
+		default:
+			return fmt.Errorf("modbus: unsupported byteOrder %q", t.ByteOrder)
+		}
+	}
+	if !addr.IsWrite() && (t.Access == core.AccessWO || t.Access == core.AccessRW) {
+		return fmt.Errorf("modbus: address %s is read-only", t.Address)
+	}
+	if addr.Area == modbuslib.AreaCoil || addr.Area == modbuslib.AreaDiscreteInput {
+		if t.Type != "" && t.Type != core.TypeBool {
+			return fmt.Errorf("modbus: coil/discrete address %s requires bool type, got %s", t.Address, t.Type)
+		}
+		return nil
+	}
+	if t.Type != "" {
+		if _, _, _, err := typeMeta(t.Type); err != nil {
+			return err
+		}
+	}
+	if (t.Type == core.TypeString || t.Type == core.TypeBytes) && t.Config != nil {
+		if rawLen, ok := t.Config["length"]; ok && rawLen != nil {
+			lenVal, ok := asInt(rawLen)
+			if !ok || lenVal < 1 || lenVal > 123 {
+				return fmt.Errorf("modbus: invalid register length %v (must be 1..123)", rawLen)
+			}
+		}
+	}
+	return nil
+}
+
+// SyncGroup 实现 core.GroupSyncer，预编译采集组内各点位地址索引。
+func (d *driverImpl) SyncGroup(_ context.Context, group *core.Group, tags []*core.Tag) error {
+	if group == nil || group.ID == "" {
+		return nil
+	}
+	compiled := compiledModbusGroup{
+		tags:      make([]core.Tag, 0, len(tags)),
+		addresses: make(map[string]modbuslib.Address, len(tags)),
+	}
+	for _, t := range tags {
+		if t == nil {
+			continue
+		}
+		cp := *t
+		cp.ApplyConfig()
+		compiled.tags = append(compiled.tags, cp)
+		if addr, err := modbuslib.ParseAddress(strings.TrimSpace(string(cp.Address))); err == nil {
+			compiled.addresses[cp.ID] = addr
+		}
+	}
+	d.mu.Lock()
+	if d.compiledGroups == nil {
+		d.compiledGroups = map[string]compiledModbusGroup{}
+	}
+	d.compiledGroups[group.ID] = compiled
+	d.mu.Unlock()
+	return nil
+}
+
+// RemoveGroup 实现 core.GroupSyncer，移除已停止采集组的预编译缓存。
+func (d *driverImpl) RemoveGroup(_ context.Context, groupID string) error {
+	d.mu.Lock()
+	delete(d.compiledGroups, groupID)
+	d.mu.Unlock()
+	return nil
+}
+
+type preparedRegWrite struct {
+	origIdx int
+	unitID  byte
+	offset  uint16
+	words   []uint16
+}
+
+type preparedFallbackWrite struct {
+	origIdx int
+	unitID  byte
+	addr    modbuslib.Address
+	tag     core.Tag
+	value   interface{}
+}
+
+// WriteTags 实现 core.BatchTagWriter，对同从站且严格连续的保持寄存器写入合并为 FC16 请求。
+func (d *driverImpl) WriteTags(ctx context.Context, writes []core.TagWrite) []core.TagWriteResult {
+	results := make([]core.TagWriteResult, len(writes))
+	if len(writes) == 0 {
+		return results
+	}
+
+	var regItems []preparedRegWrite
+	var fallback []preparedFallbackWrite
+
+	for i, w := range writes {
+		t := w.Tag
+		t.ApplyConfig()
+		results[i] = core.TagWriteResult{TagID: t.ID}
+		if t.Access == core.AccessRO {
+			results[i].Error = core.ErrTagReadOnly
+			continue
+		}
+		addr, err := modbuslib.ParseAddress(strings.TrimSpace(string(t.Address)))
+		if err != nil {
+			results[i].Error = err
+			continue
+		}
+		if !addr.IsWrite() {
+			results[i].Error = fmt.Errorf("address %s is read-only", t.Address)
+			continue
+		}
+		unitID, err := d.tagUnitID(t)
+		if err != nil {
+			results[i].Error = err
+			continue
+		}
+		if addr.Area == modbuslib.AreaHolding {
+			hasBit := false
+			if t.Type == core.TypeBool {
+				var bitErr error
+				_, hasBit, bitErr = resolveTagBit(t)
+				if bitErr != nil {
+					results[i].Error = bitErr
+					continue
+				}
+			}
+			if !hasBit {
+				words, err := encodeHoldingWords(t, w.Value)
+				if err != nil {
+					results[i].Error = err
+					continue
+				}
+				regItems = append(regItems, preparedRegWrite{
+					origIdx: i,
+					unitID:  unitID,
+					offset:  addr.Offset,
+					words:   words,
+				})
+				continue
+			}
+		}
+		fallback = append(fallback, preparedFallbackWrite{
+			origIdx: i,
+			unitID:  unitID,
+			addr:    addr,
+			tag:     t,
+			value:   w.Value,
+		})
+	}
+
+	if len(regItems) == 0 && len(fallback) == 0 {
+		return results
+	}
+
+	d.mu.Lock()
+	c := d.client
+	d.mu.Unlock()
+	if c == nil || !c.Connected() {
+		if err := d.Connect(ctx); err != nil {
+			for _, it := range regItems {
+				results[it.origIdx].Error = err
+			}
+			for _, fb := range fallback {
+				results[fb.origIdx].Error = err
+			}
+			return results
+		}
+		d.mu.Lock()
+		c = d.client
+		d.mu.Unlock()
+	}
+	if c == nil {
+		connErr := errors.New("modbus: not connected")
+		for _, it := range regItems {
+			results[it.origIdx].Error = connErr
+		}
+		for _, fb := range fallback {
+			results[fb.origIdx].Error = connErr
+		}
+		return results
+	}
+
+	sort.Slice(regItems, func(i, j int) bool {
+		if regItems[i].unitID != regItems[j].unitID {
+			return regItems[i].unitID < regItems[j].unitID
+		}
+		if regItems[i].offset != regItems[j].offset {
+			return regItems[i].offset < regItems[j].offset
+		}
+		return regItems[i].origIdx < regItems[j].origIdx
+	})
+
+	const maxWriteBatchRegs = 123
+	for start := 0; start < len(regItems); {
+		batchUnit := regItems[start].unitID
+		batchOffset := regItems[start].offset
+		var batchWords []uint16
+		batchWords = append(batchWords, regItems[start].words...)
+		end := start + 1
+		curEnd := batchOffset + uint16(len(regItems[start].words))
+
+		for end < len(regItems) {
+			next := regItems[end]
+			if next.unitID != batchUnit || next.offset != curEnd {
+				break
+			}
+			if len(batchWords)+len(next.words) > maxWriteBatchRegs {
+				break
+			}
+			batchWords = append(batchWords, next.words...)
+			curEnd += uint16(len(next.words))
+			end++
+		}
+
+		var writeErr error
+		if len(batchWords) == 1 {
+			writeErr = c.WriteSingleRegisterWithSlaveIDContext(ctx, batchUnit, batchOffset, batchWords[0])
+		} else {
+			writeErr = c.WriteMultipleRegistersWithSlaveIDContext(ctx, batchUnit, batchOffset, batchWords)
+		}
+		if writeErr != nil {
+			d.recordIOError(ctx, c, writeErr)
+			for k := start; k < end; k++ {
+				results[regItems[k].origIdx].Error = writeErr
+			}
+		} else {
+			d.incOK(modbuslib.AreaHolding)
+		}
+		start = end
+	}
+
+	for _, fb := range fallback {
+		if err := d.writeOne(ctx, c, fb.unitID, fb.addr, fb.tag, fb.value); err != nil {
+			results[fb.origIdx].Error = err
+		}
+	}
+	return results
+}
+
+func encodeHoldingWords(t core.Tag, value interface{}) ([]uint16, error) {
+	order := effectiveByteOrder(t.Type, t.ByteOrder)
+	switch t.Type {
+	case core.TypeBool:
+		b, ok := toBool(value)
+		if !ok {
+			return nil, fmt.Errorf("cannot convert %T to bool", value)
+		}
+		var regVal uint16
+		if b {
+			regVal = 1
+		}
+		bs, err := modbuslib.EncodeBytes(regVal, order, true, false, 2)
+		if err != nil {
+			return nil, err
+		}
+		return []uint16{binaryBigEndianU16(bs)}, nil
+	case core.TypeString:
+		s, ok := value.(string)
+		if !ok {
+			s = fmt.Sprintf("%v", value)
+		}
+		nBytes := int(registerCount(t)) * 2
+		buf := make([]byte, nBytes)
+		copy(buf, []byte(s))
+		return bytesToU16(buf), nil
+	case core.TypeBytes:
+		rawBytes, err := toBytes(value)
+		if err != nil {
+			return nil, err
+		}
+		nBytes := int(registerCount(t)) * 2
+		buf := make([]byte, nBytes)
+		copy(buf, rawBytes)
+		return bytesToU16(buf), nil
+	default:
+		size, isFloat, isUnsigned, err := typeMeta(t.Type)
+		if err != nil {
+			return nil, err
+		}
+		bs, err := modbuslib.EncodeBytes(value, order, isUnsigned, isFloat, size)
+		if err != nil {
+			return nil, err
+		}
+		return bytesToU16(bs), nil
+	}
 }
 
 // WriteTag 写单个点位。
@@ -727,8 +1001,7 @@ func (d *driverImpl) writeOne(ctx context.Context, c *modbuslib.TCPClient, unitI
 			if err != nil {
 				return err
 			}
-			writeVal := invertDecimal(value, t.Decimal)
-			bs, err := modbuslib.EncodeBytes(writeVal, order, isUnsigned, isFloat, size)
+			bs, err := modbuslib.EncodeBytes(value, order, isUnsigned, isFloat, size)
 			if err != nil {
 				return err
 			}

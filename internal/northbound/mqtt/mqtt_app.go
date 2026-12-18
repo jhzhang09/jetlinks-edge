@@ -44,6 +44,7 @@ type app struct {
 	cfg             AppConfig
 	client          mqtt.Client
 	groups          map[string]*core.Group
+	bindings        map[string]core.GroupNorthAppBinding
 	commandExecutor core.NorthCommandExecutor
 	statusProvider  core.GroupStatusProvider
 	ctx             context.Context
@@ -85,6 +86,7 @@ func NewApp(ctx context.Context, appID string, cfg core.NorthAppConfig) (core.No
 		appID:           appID,
 		cfg:             ac,
 		groups:          map[string]*core.Group{},
+		bindings:        map[string]core.GroupNorthAppBinding{},
 		commandExecutor: cfg.CommandExecutor,
 		statusProvider:  cfg.GroupStatusProvider,
 		ctx:             appCtx,
@@ -124,6 +126,12 @@ func Descriptor() core.ExtensionDescriptor {
 			{Key: "writeTopic", Label: "指令下发订阅主题", Type: core.ConfigFieldText, Required: false, Placeholder: "可选，如 /edge/{appId}/{groupId}/write"},
 			{Key: "payloadFormat", Label: "上送载荷格式", Type: core.ConfigFieldSelect, DefaultValue: "values", Options: []core.ConfigOption{{Label: "values (键值对象)", Value: "values"}, {Label: "tags (点位列表)", Value: "tags"}}},
 			{Key: "qos", Label: "QoS", Type: core.ConfigFieldSelect, DefaultValue: 0, Options: []core.ConfigOption{{Label: "0 - 最多一次", Value: 0}, {Label: "1 - 至少一次", Value: 1}}},
+		},
+		BindingSchema: []core.ConfigField{
+			{Key: "uploadTopic", Label: "覆盖上送主题", Type: core.ConfigFieldText, Required: false, Placeholder: "留空则使用应用默认上送主题，支持 {appId}/{groupId}/{deviceId}"},
+			{Key: "writeTopic", Label: "覆盖下行控制主题", Type: core.ConfigFieldText, Required: false, Placeholder: "可选，如 /edge/{appId}/{groupId}/write"},
+			{Key: "payloadFormat", Label: "覆盖载荷格式", Type: core.ConfigFieldSelect, Options: []core.ConfigOption{{Label: "values (键值对象)", Value: "values"}, {Label: "tags (点位列表)", Value: "tags"}}},
+			{Key: "qos", Label: "覆盖 QoS", Type: core.ConfigFieldSelect, Options: []core.ConfigOption{{Label: "0 - 最多一次", Value: 0}, {Label: "1 - 至少一次", Value: 1}}},
 		},
 	}
 }
@@ -260,16 +268,55 @@ func (a *app) startReconnectLoop() {
 
 // onConnect 成功连接后的处理（例如自动订阅下行控制主题）。
 func (a *app) onConnect(c mqtt.Client) {
-	if a.cfg.WriteTopic == "" {
-		return
+	if a.cfg.WriteTopic != "" {
+		topic := resolveWriteSubscribeTopic(a.cfg.WriteTopic, a.appID)
+		if err := waitMQTTToken(a.ctx, c.Subscribe(topic, a.cfg.QoS, a.onMessageReceived)); err != nil {
+			zap.L().Error("generic-mqtt: failed to subscribe to write topic", zap.String("topic", topic), zap.Error(err))
+		} else {
+			zap.L().Info("generic-mqtt: subscribed to write topic", zap.String("topic", topic))
+		}
 	}
-	topic := resolveWriteSubscribeTopic(a.cfg.WriteTopic, a.appID)
-	// 订阅命令下发主题
-	if err := waitMQTTToken(a.ctx, c.Subscribe(topic, a.cfg.QoS, a.onMessageReceived)); err != nil {
-		zap.L().Error("generic-mqtt: failed to subscribe to write topic", zap.String("topic", topic), zap.Error(err))
+
+	a.mu.RLock()
+	type subTarget struct {
+		topic string
+		qos   byte
+	}
+	var targets []subTarget
+	for groupID, binding := range a.bindings {
+		wt := strings.TrimSpace(mqttBindingString(binding.Config["writeTopic"]))
+		if wt == "" {
+			continue
+		}
+		deviceID := ""
+		if g := a.groups[groupID]; g != nil {
+			deviceID = g.Device.DeviceID
+		}
+		resolved := resolveBindingWriteSubscribeTopic(wt, a.appID, groupID, deviceID)
+		targets = append(targets, subTarget{topic: resolved, qos: a.resolveQoS(binding.Config)})
+	}
+	a.mu.RUnlock()
+
+	for _, tgt := range targets {
+		if err := waitMQTTToken(a.ctx, c.Subscribe(tgt.topic, tgt.qos, a.onMessageReceived)); err != nil {
+			zap.L().Error("generic-mqtt: failed to subscribe binding write topic", zap.String("topic", tgt.topic), zap.Error(err))
+		}
+	}
+}
+
+func resolveBindingWriteSubscribeTopic(template, appID, groupID, deviceID string) string {
+	topic := strings.ReplaceAll(template, "{appId}", appID)
+	if groupID != "" {
+		topic = strings.ReplaceAll(topic, "{groupId}", groupID)
 	} else {
-		zap.L().Info("generic-mqtt: subscribed to write topic", zap.String("topic", topic))
+		topic = strings.ReplaceAll(topic, "{groupId}", "+")
 	}
+	if deviceID != "" {
+		topic = strings.ReplaceAll(topic, "{deviceId}", deviceID)
+	} else {
+		topic = strings.ReplaceAll(topic, "{deviceId}", "+")
+	}
+	return topic
 }
 
 func resolveWriteSubscribeTopic(template, appID string) string {
@@ -409,7 +456,8 @@ func parseInboundCommand(template, appID, incomingTopic string, raw []byte, reso
 
 // onMessageReceived 处理接收到的下行 MQTT 消息。
 func (a *app) onMessageReceived(c mqtt.Client, m mqtt.Message) {
-	cmd, err := parseInboundCommand(a.cfg.WriteTopic, a.appID, m.Topic(), m.Payload(), a.findGroupIDByDevice)
+	template := a.matchWriteTemplate(m.Topic())
+	cmd, err := parseInboundCommand(template, a.appID, m.Topic(), m.Payload(), a.findGroupIDByDevice)
 	if err != nil {
 		zap.L().Warn("generic-mqtt: ignore inbound command", zap.String("payload", string(m.Payload())), zap.Error(err))
 		return
@@ -442,7 +490,7 @@ func (a *app) onMessageReceived(c mqtt.Client, m mqtt.Message) {
 				zap.L().Error("generic-mqtt: encode command reply failed", zap.Error(err))
 				return
 			}
-			if err := waitMQTTToken(a.ctx, c.Publish(replyTopic, a.cfg.QoS, false, replyPayload)); err != nil {
+			if err := waitMQTTToken(a.ctx, c.Publish(replyTopic, a.resolveBindingQoSForGroup(cmd.GroupID), false, replyPayload)); err != nil {
 				a.publishFailed.Add(1)
 				zap.L().Error("generic-mqtt: publish command reply failed", zap.Error(err))
 			}
@@ -453,6 +501,92 @@ func (a *app) onMessageReceived(c mqtt.Client, m mqtt.Message) {
 	}
 }
 
+func (a *app) matchWriteTemplate(actualTopic string) string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	for groupID, binding := range a.bindings {
+		wt := strings.TrimSpace(mqttBindingString(binding.Config["writeTopic"]))
+		if wt == "" {
+			continue
+		}
+		deviceID := ""
+		if g := a.groups[groupID]; g != nil {
+			deviceID = g.Device.DeviceID
+		}
+		if resolveBindingWriteSubscribeTopic(wt, a.appID, groupID, deviceID) == actualTopic {
+			return wt
+		}
+		if gid, _ := extractTopicTokens(wt, a.appID, actualTopic); gid != "" && gid == groupID {
+			return wt
+		}
+	}
+	return a.cfg.WriteTopic
+}
+
+func (a *app) resolveBindingQoSForGroup(groupID string) byte {
+	if groupID == "" {
+		return a.cfg.QoS
+	}
+	a.mu.RLock()
+	binding, ok := a.bindings[groupID]
+	a.mu.RUnlock()
+	if !ok {
+		return a.cfg.QoS
+	}
+	return a.resolveQoS(binding.Config)
+}
+
+func mqttBindingString(v interface{}) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return ""
+}
+
+func (a *app) resolveUploadTopic(msg core.NorthMessage) string {
+	topic := a.cfg.UploadTopic
+	if v := strings.TrimSpace(mqttBindingString(msg.BindingConfig["uploadTopic"])); v != "" {
+		topic = v
+	}
+	topic = strings.ReplaceAll(topic, "{appId}", a.appID)
+	topic = strings.ReplaceAll(topic, "{groupId}", msg.GroupID)
+	topic = strings.ReplaceAll(topic, "{deviceId}", msg.DeviceID)
+	topic = strings.ReplaceAll(topic, "{productId}", msg.ProductID)
+	return topic
+}
+
+func (a *app) resolvePayloadFormat(bindingCfg map[string]interface{}) string {
+	pf := strings.TrimSpace(mqttBindingString(bindingCfg["payloadFormat"]))
+	if pf == "values" || pf == "tags" {
+		return pf
+	}
+	return a.cfg.PayloadFormat
+}
+
+func (a *app) resolveQoS(bindingCfg map[string]interface{}) byte {
+	if bindingCfg != nil {
+		switch v := bindingCfg["qos"].(type) {
+		case byte:
+			if v == 0 || v == 1 {
+				return v
+			}
+		case int:
+			if v == 0 || v == 1 {
+				return byte(v)
+			}
+		case int64:
+			if v == 0 || v == 1 {
+				return byte(v)
+			}
+		case float64:
+			if v == 0 || v == 1 {
+				return byte(v)
+			}
+		}
+	}
+	return a.cfg.QoS
+}
+
 func (a *app) buildUploadPayload(msg core.NorthMessage) ([]byte, error) {
 	body := map[string]interface{}{
 		"appId":     a.appID,
@@ -460,7 +594,7 @@ func (a *app) buildUploadPayload(msg core.NorthMessage) ([]byte, error) {
 		"deviceId":  msg.DeviceID,
 		"timestamp": msg.Timestamp.UnixMilli(),
 	}
-	if a.cfg.PayloadFormat == "tags" {
+	if a.resolvePayloadFormat(msg.BindingConfig) == "tags" {
 		if rawTags, exists := msg.Payload["tags"]; exists && rawTags != nil {
 			body["tags"] = rawTags
 		} else {
@@ -493,11 +627,7 @@ func (a *app) OnMessage(ctx context.Context, msg core.NorthMessage) error {
 		return errors.New("generic-mqtt: broker is not connected; report dropped")
 	}
 
-	// 动态替换占位符
-	topic := a.cfg.UploadTopic
-	topic = strings.ReplaceAll(topic, "{appId}", a.appID)
-	topic = strings.ReplaceAll(topic, "{groupId}", msg.GroupID)
-	topic = strings.ReplaceAll(topic, "{deviceId}", msg.DeviceID)
+	topic := a.resolveUploadTopic(msg)
 
 	payload, err := a.buildUploadPayload(msg)
 	if err != nil {
@@ -505,7 +635,7 @@ func (a *app) OnMessage(ctx context.Context, msg core.NorthMessage) error {
 		return fmt.Errorf("generic-mqtt encode report: %w", err)
 	}
 
-	if err := waitMQTTToken(ctx, c.Publish(topic, a.cfg.QoS, false, payload)); err != nil {
+	if err := waitMQTTToken(ctx, c.Publish(topic, a.resolveQoS(msg.BindingConfig), false, payload)); err != nil {
 		a.publishFailed.Add(1)
 		return fmt.Errorf("generic-mqtt publish failed: %w", err)
 	}
@@ -521,6 +651,52 @@ func (a *app) OnCommand(ctx context.Context, cmd core.NorthCommand) (core.NorthC
 	return a.commandExecutor(ctx, cmd)
 }
 
+var _ core.BindingAwareNorth = (*app)(nil)
+
+// RegisterBinding 实现 core.BindingAwareNorth，记录每绑定自定义配置并订阅自定义 writeTopic。
+func (a *app) RegisterBinding(g *core.Group, binding core.GroupNorthAppBinding) bool {
+	if g == nil {
+		return false
+	}
+	a.mu.Lock()
+	a.groups[g.ID] = g
+	a.bindings[g.ID] = binding
+	c := a.client
+	a.mu.Unlock()
+
+	if wt := strings.TrimSpace(mqttBindingString(binding.Config["writeTopic"])); wt != "" && c != nil && c.IsConnected() {
+		topic := resolveBindingWriteSubscribeTopic(wt, a.appID, g.ID, g.Device.DeviceID)
+		if err := waitMQTTToken(a.ctx, c.Subscribe(topic, a.resolveQoS(binding.Config), a.onMessageReceived)); err != nil {
+			zap.L().Warn("generic-mqtt: subscribe binding write topic failed", zap.String("topic", topic), zap.Error(err))
+		}
+	}
+	zap.L().Info("generic-mqtt: registered binding to northbound app", zap.String("groupId", g.ID), zap.String("appId", a.appID))
+	return true
+}
+
+// DeregisterBinding 实现 core.BindingAwareNorth。
+func (a *app) DeregisterBinding(g *core.Group, binding core.GroupNorthAppBinding) {
+	if g == nil {
+		return
+	}
+	a.mu.Lock()
+	prev, had := a.bindings[g.ID]
+	delete(a.bindings, g.ID)
+	delete(a.groups, g.ID)
+	c := a.client
+	a.mu.Unlock()
+
+	wt := strings.TrimSpace(mqttBindingString(binding.Config["writeTopic"]))
+	if wt == "" && had {
+		wt = strings.TrimSpace(mqttBindingString(prev.Config["writeTopic"]))
+	}
+	if wt != "" && c != nil && c.IsConnected() {
+		topic := resolveBindingWriteSubscribeTopic(wt, a.appID, g.ID, g.Device.DeviceID)
+		_ = waitMQTTToken(a.ctx, c.Unsubscribe(topic))
+	}
+	zap.L().Info("generic-mqtt: deregistered binding from northbound app", zap.String("groupId", g.ID), zap.String("appId", a.appID))
+}
+
 // RegisterGroup 实现 northRegister 接口，支持被多个 Group 关联共享。
 func (a *app) RegisterGroup(g *core.Group) bool {
 	a.mu.Lock()
@@ -534,6 +710,7 @@ func (a *app) RegisterGroup(g *core.Group) bool {
 func (a *app) DeregisterGroup(g *core.Group) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	delete(a.bindings, g.ID)
 	delete(a.groups, g.ID)
 	zap.L().Info("generic-mqtt: deregistered group from northbound app", zap.String("groupId", g.ID), zap.String("appId", a.appID))
 }

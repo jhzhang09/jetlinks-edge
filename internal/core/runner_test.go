@@ -954,3 +954,85 @@ func (m *memStore) DeleteConnection(ctx context.Context, id string) error {
 	delete(m.connections, id)
 	return nil
 }
+
+func TestRunnerDelayedNorthAppStartsReceivingSamples(t *testing.T) {
+	drivers := NewDriverRegistry()
+	north := NewNorthRegistry()
+
+	drivers.Register("test-driver", func(ctx context.Context, name string, cfg DriverConfig) (SouthDriver, error) {
+		return &collectDriver{values: []TagValue{{Value: 55, Quality: QualityGood}}}, nil
+	})
+	northHandler := &recordingNorth{}
+	north.Register("test-north", func(ctx context.Context, appID string, cfg NorthAppConfig) (NorthHandler, error) {
+		return northHandler, nil
+	})
+
+	store := &memStore{
+		groups: map[string]*Group{
+			"group-1": {ID: "group-1", Enabled: true, ConnectionID: "conn-1", IntervalMs: 10, NorthAppID: "north-1"},
+		},
+		tags: map[string][]*Tag{
+			"group-1": {{ID: "tag-1", Name: "tag-1", Access: AccessRO}},
+		},
+		connections: map[string]*Connection{
+			"conn-1": {ID: "conn-1", Driver: "test-driver", Enabled: true},
+		},
+		northApps: map[string]*NorthApp{
+			"north-1": {ID: "north-1", Type: "test-north", Enabled: false},
+		},
+	}
+
+	runner := NewRunner(drivers, north, store)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := runner.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer runner.Stop()
+
+	time.Sleep(30 * time.Millisecond)
+	if len(northHandler.snapshot()) != 0 {
+		t.Fatal("disabled north app should not receive messages")
+	}
+
+	store.northApps["north-1"].Enabled = true
+	if err := runner.ReloadNorthApp(ctx, "north-1"); err != nil {
+		t.Fatalf("ReloadNorthApp: %v", err)
+	}
+
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(northHandler.snapshot()) > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(northHandler.snapshot()) == 0 {
+		t.Fatal("delayed north app did not receive samples after ReloadNorthApp")
+	}
+}
+
+func TestRunnerWriteTagAppliesPipelineInverseTransform(t *testing.T) {
+	driver := &commandDriver{}
+	runner := NewRunner(NewDriverRegistry(), NewNorthRegistry(), nil)
+	runner.groups["g1"] = &groupRuntime{
+		group: &Group{
+			ID: "g1",
+			Tags: []Tag{{
+				ID:      "t1",
+				Name:    "temp",
+				Access:  AccessRW,
+				Decimal: 0.1,
+				Bias:    -10,
+			}},
+		},
+		connRt: &connectionRuntime{conn: &Connection{ID: "c1"}, driver: driver},
+	}
+	if err := runner.WriteTag(context.Background(), "g1", "t1", 25.0); err != nil {
+		t.Fatalf("WriteTag: %v", err)
+	}
+	got, ok := driver.writeValue.(float64)
+	if !ok || got < 349.999 || got > 350.001 {
+		t.Fatalf("driver received writeValue = %#v (%T), want ~350", driver.writeValue, driver.writeValue)
+	}
+}

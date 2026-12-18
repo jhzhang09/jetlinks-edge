@@ -54,6 +54,7 @@ type ExtensionDescriptor struct {
 	ConnectionSchema []ConfigField `json:"connectionSchema,omitempty"`
 	TagSchema        []ConfigField `json:"tagSchema,omitempty"`
 	ConfigSchema     []ConfigField `json:"configSchema,omitempty"`
+	BindingSchema    []ConfigField `json:"bindingSchema,omitempty"`
 }
 
 // ApplyConfigDefaults 使用 Schema 默认值补齐未配置字段，保留 Schema 未声明的兼容字段。

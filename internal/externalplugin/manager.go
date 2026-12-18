@@ -42,6 +42,7 @@ type Manager struct {
 	reloadMu   sync.Mutex
 	plugins    map[string]Manifest
 	loadErrors map[string]string
+	pools      map[string]*v2ProcessPool
 }
 
 // NewManager 创建外部插件管理器。
@@ -55,13 +56,24 @@ func NewManager(directory string, drivers *core.DriverRegistry, north *core.Nort
 		cancel:     cancel,
 		plugins:    make(map[string]Manifest),
 		loadErrors: make(map[string]string),
+		pools:      make(map[string]*v2ProcessPool),
 	}
 }
 
-// Close 释放管理器持有的后台插件生命周期上下文。
+// Close 释放管理器持有的后台插件生命周期上下文及所有共享进程池。
 func (m *Manager) Close() {
 	if m.cancel != nil {
 		m.cancel()
+	}
+	m.mu.Lock()
+	pools := make([]*v2ProcessPool, 0, len(m.pools))
+	for key, pool := range m.pools {
+		pools = append(pools, pool)
+		delete(m.pools, key)
+	}
+	m.mu.Unlock()
+	for _, pool := range pools {
+		pool.closeAll()
 	}
 }
 
@@ -145,7 +157,40 @@ func (m *Manager) Reload() (ChangeSet, error) {
 	return changes, nil
 }
 
+func (m *Manager) getOrResetPoolLocked(manifest Manifest) *v2ProcessPool {
+	key := manifestKey(manifest.Kind, manifest.Descriptor.Type)
+	if old := m.pools[key]; old != nil {
+		old.closeAll()
+	}
+	pool := newV2ProcessPool(m.ctx, manifest)
+	m.pools[key] = pool
+	return pool
+}
+
+func (m *Manager) closePoolLocked(manifest Manifest) {
+	key := manifestKey(manifest.Kind, manifest.Descriptor.Type)
+	if old := m.pools[key]; old != nil {
+		delete(m.pools, key)
+		old.closeAll()
+	}
+}
+
 func (m *Manager) register(manifest Manifest) {
+	if manifest.ProtocolMajor() == 2 {
+		pool := m.getOrResetPoolLocked(manifest)
+		if manifest.Kind == KindDriver {
+			m.drivers.RegisterLifecycleExtension(manifest.Descriptor, func(_ context.Context, name string, config core.DriverConfig) (core.DriverLifecycle, error) {
+				return newDriverAdapterV2(pool, name, config), nil
+			})
+			return
+		}
+		m.north.RegisterMessageExtension(manifest.Descriptor, func(ctx context.Context, appID string, config core.NorthAppConfig) (core.NorthMessageHandler, error) {
+			return newNorthAdapterV2(ctx, pool, appID, config)
+		})
+		return
+	}
+
+	m.closePoolLocked(manifest)
 	if manifest.Kind == KindDriver {
 		m.drivers.RegisterLifecycleExtension(manifest.Descriptor, func(_ context.Context, name string, config core.DriverConfig) (core.DriverLifecycle, error) {
 			return newDriverAdapter(m.ctx, manifest, name, config), nil
@@ -158,6 +203,7 @@ func (m *Manager) register(manifest Manifest) {
 }
 
 func (m *Manager) unregister(manifest Manifest) {
+	m.closePoolLocked(manifest)
 	if manifest.Kind == KindDriver {
 		m.drivers.Unregister(manifest.Descriptor.Type)
 		return

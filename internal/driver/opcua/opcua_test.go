@@ -365,3 +365,74 @@ func TestConnectSignAndEncryptRequiresCertAndKeyFiles(t *testing.T) {
 		t.Fatalf("expected ErrTagReadOnly, got %v", err)
 	}
 }
+
+func TestValidateTagWriteTagsAndDataPushMapping(t *testing.T) {
+	drv, err := NewDriver(context.Background(), "opc-phase2", core.DriverConfig{
+		Config: map[string]interface{}{"endpoint": "opc.tcp://127.0.0.1:4840"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = drv.Disconnect() }()
+
+	v := drv.(core.TagValidator)
+	if err := v.ValidateTag(core.Tag{ID: "ok1", Address: "ns=2;s=Demo.Temp", Type: core.TypeFloat32}); err != nil {
+		t.Fatalf("expected valid address nodeId, got %v", err)
+	}
+	if err := v.ValidateTag(core.Tag{ID: "ok2", Type: core.TypeInt32, Config: map[string]interface{}{"nodeId": "i=85"}}); err != nil {
+		t.Fatalf("expected valid config.nodeId, got %v", err)
+	}
+	if err := v.ValidateTag(core.Tag{ID: "bad1", Address: ""}); err == nil {
+		t.Fatal("expected empty nodeId error")
+	}
+	if err := v.ValidateTag(core.Tag{ID: "bad1b", Address: "ns=bad;i=abc"}); err == nil {
+		t.Fatal("expected invalid nodeId syntax error")
+	}
+	if err := v.ValidateTag(core.Tag{ID: "bad2", Address: "i=85", Type: core.DataType("matrix")}); err == nil {
+		t.Fatal("expected unsupported type error")
+	}
+
+	// WriteTags validates per-item before attempting network connect
+	bw := drv.(core.BatchTagWriter)
+	results := bw.WriteTags(context.Background(), []core.TagWrite{
+		{Tag: core.Tag{ID: "w1", Name: "ro", Address: "i=1", Access: core.AccessRO}, Value: 1},
+		{Tag: core.Tag{ID: "w2", Name: "badNode", Address: "ns=bad;i=abc", Access: core.AccessRW, Type: core.TypeInt16}, Value: 1},
+		{Tag: core.Tag{ID: "w3", Name: "overflow", Address: "i=2", Access: core.AccessRW, Type: core.TypeInt16}, Value: 70000},
+	})
+	if len(results) != 3 || results[0].Error == nil || results[1].Error == nil || results[2].Error == nil {
+		t.Fatalf("expected all invalid writes to fail individually, got %+v", results)
+	}
+
+	// SyncGroup + DataPusher notification mapping
+	var pushedGroup string
+	var pushedVals []core.TagValue
+	drv.(core.DataPusher).SetPushHandler(func(gid string, vals []core.TagValue) {
+		pushedGroup = gid
+		pushedVals = vals
+	})
+	gs := drv.(core.GroupSyncer)
+	t1 := &core.Tag{ID: "t1", Name: "pressure", Address: "ns=2;s=Pressure", Type: core.TypeFloat64}
+	if err := gs.SyncGroup(context.Background(), &core.Group{ID: "g-sub", Mode: core.GroupModeSubscribe, IntervalMs: 250}, []*core.Tag{t1}); err != nil {
+		t.Fatalf("SyncGroup failed: %v", err)
+	}
+	valVar, _ := ua.NewVariant(float64(9.81))
+	dcn := &ua.DataChangeNotification{
+		MonitoredItems: []*ua.MonitoredItemNotification{
+			{
+				ClientHandle: 1,
+				Value:        &ua.DataValue{Status: ua.StatusOK, Value: valVar},
+			},
+		},
+	}
+	mapped := notificationsToTagValues(dcn, map[uint32]core.Tag{1: *t1})
+	if len(mapped) != 1 || mapped[0].Quality != core.QualityGood || mapped[0].Value != float64(9.81) {
+		t.Fatalf("unexpected mapped values: %+v", mapped)
+	}
+	drv.(*driverImpl).emitPush("g-sub", mapped)
+	if pushedGroup != "g-sub" || len(pushedVals) != 1 || pushedVals[0].Value != float64(9.81) {
+		t.Fatalf("unexpected push callback output: group=%s vals=%+v", pushedGroup, pushedVals)
+	}
+	if err := gs.RemoveGroup(context.Background(), "g-sub"); err != nil {
+		t.Fatalf("RemoveGroup failed: %v", err)
+	}
+}

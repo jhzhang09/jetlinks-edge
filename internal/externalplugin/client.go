@@ -18,22 +18,25 @@ import (
 )
 
 type rpcRequest struct {
-	ID       uint64      `json:"id"`
-	HostCall bool        `json:"hostCall,omitempty"`
-	Method   string      `json:"method"`
-	Payload  interface{} `json:"payload,omitempty"`
+	ID         uint64      `json:"id"`
+	InstanceID string      `json:"instanceId,omitempty"`
+	HostCall   bool        `json:"hostCall,omitempty"`
+	Method     string      `json:"method"`
+	Payload    interface{} `json:"payload,omitempty"`
 }
 
 type rpcResponse struct {
-	ID       uint64          `json:"id"`
-	HostCall bool            `json:"hostCall,omitempty"`
-	Method   string          `json:"method,omitempty"`
-	Payload  json.RawMessage `json:"payload,omitempty"`
-	Result   json.RawMessage `json:"result,omitempty"`
-	Error    string          `json:"error,omitempty"`
+	ID         uint64          `json:"id"`
+	InstanceID string          `json:"instanceId,omitempty"`
+	HostCall   bool            `json:"hostCall,omitempty"`
+	Method     string          `json:"method,omitempty"`
+	Payload    json.RawMessage `json:"payload,omitempty"`
+	Result     json.RawMessage `json:"result,omitempty"`
+	Error      string          `json:"error,omitempty"`
 }
 
 type hostCallHandler func(context.Context, string, json.RawMessage) (interface{}, error)
+type hostCallV2Handler func(context.Context, string, string, json.RawMessage) (interface{}, error)
 
 type processClient struct {
 	cancel      context.CancelFunc
@@ -41,23 +44,33 @@ type processClient struct {
 	stdin       io.WriteCloser
 	hostCallSem chan struct{}
 
-	writeMu  sync.Mutex
-	mu       sync.Mutex
-	pending  map[uint64]chan rpcResponse
-	done     chan struct{}
-	exited   chan struct{}
-	nextID   atomic.Uint64
-	once     sync.Once
-	err      error
-	ctx      context.Context
-	hostCall hostCallHandler
+	writeMu    sync.Mutex
+	mu         sync.Mutex
+	pending    map[uint64]chan rpcResponse
+	done       chan struct{}
+	exited     chan struct{}
+	nextID     atomic.Uint64
+	once       sync.Once
+	err        error
+	ctx        context.Context
+	hostCall   hostCallHandler
+	hostCallV2 hostCallV2Handler
 }
 
 func startProcess(ctx context.Context, manifest Manifest, hostCall hostCallHandler) (*processClient, error) {
+	return startProcessV2(ctx, manifest, func(callCtx context.Context, _ string, method string, payload json.RawMessage) (interface{}, error) {
+		if hostCall == nil {
+			return nil, errors.New("host calls are not supported by this plugin kind")
+		}
+		return hostCall(callCtx, method, payload)
+	})
+}
+
+func startProcessV2(ctx context.Context, manifest Manifest, hostCall hostCallV2Handler) (*processClient, error) {
 	processCtx, cancel := context.WithCancel(ctx)
 	cmd := exec.CommandContext(processCtx, manifest.commandPath, manifest.Args...)
 	cmd.Dir = filepath.Dir(manifest.commandPath)
-	cmd.Env = pluginEnvironment()
+	cmd.Env = pluginEnvironment(manifest.APIVersion)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		cancel()
@@ -86,7 +99,7 @@ func startProcess(ctx context.Context, manifest Manifest, hostCall hostCallHandl
 		done:        make(chan struct{}),
 		exited:      make(chan struct{}),
 		ctx:         processCtx,
-		hostCall:    hostCall,
+		hostCallV2:  hostCall,
 	}
 
 	var stderrWG sync.WaitGroup
@@ -114,6 +127,13 @@ func startProcess(ctx context.Context, manifest Manifest, hostCall hostCallHandl
 	return client, nil
 }
 
+func (c *processClient) pid() int {
+	if c != nil && c.cmd != nil && c.cmd.Process != nil {
+		return c.cmd.Process.Pid
+	}
+	return 0
+}
+
 func logPluginStderr(pluginType string, r io.Reader) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 16*1024), 1024*1024)
@@ -125,7 +145,10 @@ func logPluginStderr(pluginType string, r io.Reader) {
 	}
 }
 
-func pluginEnvironment() []string {
+func pluginEnvironment(apiVersion string) []string {
+	if apiVersion == "" {
+		apiVersion = ProtocolVersion
+	}
 	keys := []string{"PATH", "LANG", "LC_ALL", "TZ", "SYSTEMROOT", "WINDIR"}
 	environment := make([]string, 0, len(keys)+1)
 	for _, key := range keys {
@@ -133,10 +156,14 @@ func pluginEnvironment() []string {
 			environment = append(environment, key+"="+value)
 		}
 	}
-	return append(environment, "JETLINKS_EDGE_PLUGIN_PROTOCOL="+ProtocolVersion)
+	return append(environment, "JETLINKS_EDGE_PLUGIN_PROTOCOL="+apiVersion)
 }
 
 func (c *processClient) call(ctx context.Context, method string, payload, result interface{}) error {
+	return c.callInstance(ctx, "", method, payload, result)
+}
+
+func (c *processClient) callInstance(ctx context.Context, instanceID, method string, payload, result interface{}) error {
 	id := c.nextID.Add(1)
 	responseCh := make(chan rpcResponse, 1)
 	c.mu.Lock()
@@ -154,7 +181,7 @@ func (c *processClient) call(ctx context.Context, method string, payload, result
 	c.mu.Unlock()
 
 	c.writeMu.Lock()
-	err := json.NewEncoder(c.stdin).Encode(rpcRequest{ID: id, Method: method, Payload: payload})
+	err := json.NewEncoder(c.stdin).Encode(rpcRequest{ID: id, InstanceID: instanceID, Method: method, Payload: payload})
 	c.writeMu.Unlock()
 	if err != nil {
 		c.removePending(id)
@@ -231,11 +258,11 @@ func (c *processClient) readLoop(stdout io.Reader) error {
 }
 
 func (c *processClient) handleHostCall(request rpcResponse) {
-	response := rpcResponse{ID: request.ID, HostCall: true}
-	if c.hostCall == nil {
+	response := rpcResponse{ID: request.ID, InstanceID: request.InstanceID, HostCall: true}
+	if c.hostCallV2 == nil {
 		response.Error = "host calls are not supported by this plugin kind"
 	} else {
-		result, err := c.hostCall(c.ctx, request.Method, request.Payload)
+		result, err := c.hostCallV2(c.ctx, request.InstanceID, request.Method, request.Payload)
 		if err != nil {
 			response.Error = err.Error()
 		} else if result != nil {

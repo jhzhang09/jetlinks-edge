@@ -209,6 +209,10 @@ func Descriptor() core.ExtensionDescriptor {
 			{Key: "timestampDelta", Label: "时间戳容差（秒）", Type: core.ConfigFieldNumber, DefaultValue: 300, Min: jetlinksNumberPointer(60), Max: jetlinksNumberPointer(600)},
 			{Key: "qos", Label: "QoS", Type: core.ConfigFieldSelect, DefaultValue: 0, Options: []core.ConfigOption{{Label: "0 - 最多一次", Value: 0}, {Label: "1 - 至少一次", Value: 1}}},
 		},
+		BindingSchema: []core.ConfigField{
+			{Key: "productId", Label: "子设备产品 ID", Type: core.ConfigFieldText, Required: true, Placeholder: "JetLinks 平台中的子设备产品 ID"},
+			{Key: "deviceId", Label: "子设备 ID", Type: core.ConfigFieldText, Required: true, Placeholder: "JetLinks 平台中的子设备 ID"},
+		},
 	}
 }
 
@@ -828,14 +832,59 @@ func buildReplyBody(cmd core.NorthCommand, reply core.NorthCommandReply) map[str
 	return body
 }
 
+var _ core.BindingAwareNorth = (*app)(nil)
+
+func resolveJetLinksBindingGroup(g *core.Group, binding core.GroupNorthAppBinding) *core.Group {
+	if g == nil {
+		return nil
+	}
+	copied := *g
+	if pid := strings.TrimSpace(jetlinksBindingString(binding.Config["productId"])); pid != "" {
+		copied.Device.ProductID = pid
+	}
+	if did := strings.TrimSpace(jetlinksBindingString(binding.Config["deviceId"])); did != "" {
+		copied.Device.DeviceID = did
+	}
+	return &copied
+}
+
+func jetlinksBindingString(v interface{}) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return ""
+}
+
+// RegisterBinding 实现 core.BindingAwareNorth，按绑定中的子设备身份注册到 JetLinks 网关。
+func (a *app) RegisterBinding(g *core.Group, binding core.GroupNorthAppBinding) bool {
+	resolved := resolveJetLinksBindingGroup(g, binding)
+	if resolved == nil {
+		return false
+	}
+	return a.RegisterGroup(resolved)
+}
+
+// DeregisterBinding 实现 core.BindingAwareNorth，移除对应子设备绑定。
+func (a *app) DeregisterBinding(g *core.Group, binding core.GroupNorthAppBinding) {
+	resolved := resolveJetLinksBindingGroup(g, binding)
+	if resolved == nil {
+		return
+	}
+	a.DeregisterGroup(resolved)
+}
+
 // OnMessage 处理上行消息（属性上报）。
-// msg.ProductID 和 msg.DeviceID 由 runner 填入（子设备的身份）。
+// msg.ProductID 和 msg.DeviceID 由 runner 填入（子设备的身份），支持由 bindingConfig 覆盖。
 func (a *app) OnMessage(ctx context.Context, msg core.NorthMessage) error {
-	if a.cfg.ProductID == "" || a.cfg.DeviceID == "" || msg.DeviceID == "" {
+	deviceID := msg.DeviceID
+	if v := strings.TrimSpace(jetlinksBindingString(msg.BindingConfig["deviceId"])); v != "" {
+		deviceID = v
+	}
+	if a.cfg.ProductID == "" || a.cfg.DeviceID == "" || deviceID == "" {
 		return fmt.Errorf("jetlinks: missing gw productId/deviceId or child deviceId")
 	}
 	// 网关+子设备模式：用子设备 topic
-	topic := topicChildPropertiesReport(a.cfg.ProductID, a.cfg.DeviceID, msg.DeviceID)
+	topic := topicChildPropertiesReport(a.cfg.ProductID, a.cfg.DeviceID, deviceID)
 	payload, err := json.Marshal(map[string]interface{}{
 		"messageId":  uuid.NewString(),
 		"properties": msg.Payload["properties"],

@@ -113,10 +113,13 @@ func main() {
 	}
 
 	runner := core.NewRunner(driverRegistry, northRegistry, st, core.RunnerOptions{
-		MaxConcurrency: cfg.Collector.MaxConcurrency,
-		ReadTimeout:    cfg.Collector.ReadTimeout,
-		WriteTimeout:   cfg.Collector.WriteTimeout,
-		ReconnectDelay: cfg.Collector.ReconnectDelay,
+		MaxConcurrency:  cfg.Collector.MaxConcurrency,
+		ReadTimeout:     cfg.Collector.ReadTimeout,
+		WriteTimeout:    cfg.Collector.WriteTimeout,
+		ReconnectDelay:  cfg.Collector.ReconnectDelay,
+		QueueDir:        cfg.Storage.QueueDir,
+		MaxQueueBytes:   cfg.Storage.MaxQueueBytes,
+		PacketTraceSize: cfg.Collector.PacketTraceSize,
 	})
 
 	// 5. 启动核心：加载北向应用、南向连接和采集组

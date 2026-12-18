@@ -264,24 +264,24 @@ func TestWriteTagStringBoolBitAndInvertDecimal(t *testing.T) {
 		t.Fatalf("WriteTag string: %v", err)
 	}
 
-	// Invert decimal write & read back
-	decTag := core.Tag{ID: "dec", Name: "dec", Address: "40007", Type: core.TypeInt16, Access: core.AccessRW, Decimal: 0.1}
-	if err := drv.WriteTag(context.Background(), decTag, 23.5); err != nil {
-		t.Fatalf("WriteTag decimal: %v", err)
+	// Numeric raw register write & read back (scaling is applied centrally by core.Pipeline)
+	intTag := core.Tag{ID: "dec", Name: "dec", Address: "40007", Type: core.TypeInt16, Access: core.AccessRW, Decimal: 0.1}
+	if err := drv.WriteTag(context.Background(), intTag, 235); err != nil {
+		t.Fatalf("WriteTag numeric: %v", err)
 	}
 	if plc.regs[keyU32(1, 6)] != 235 {
 		t.Fatalf("reg[6] = %d, want 235", plc.regs[keyU32(1, 6)])
 	}
 
-	vals, err := drv.ReadTags(context.Background(), []core.Tag{strTag, decTag})
+	vals, err := drv.ReadTags(context.Background(), []core.Tag{strTag, intTag})
 	if err != nil {
 		t.Fatalf("ReadTags: %v", err)
 	}
 	if vals[0].Value != "Edge" {
 		t.Fatalf("string read back = %#v, want %q", vals[0].Value, "Edge")
 	}
-	if vals[1].Value != 23.5 {
-		t.Fatalf("decimal read back = %#v, want 23.5", vals[1].Value)
+	if vals[1].Value != int16(235) {
+		t.Fatalf("raw numeric read back = %#v (%T), want int16(235)", vals[1].Value, vals[1].Value)
 	}
 }
 
@@ -326,5 +326,110 @@ func TestReadTagsExceptionIsolationKeepsConnectionHealthy(t *testing.T) {
 	vals2, err := drv.ReadTags(context.Background(), []core.Tag{goodTag})
 	if err != nil || vals2[0].Quality != core.QualityGood || vals2[0].Value != int16(42) {
 		t.Fatalf("expected immediate subsequent read to succeed, got (%+v, %v)", vals2, err)
+	}
+}
+
+func TestValidateTagAndGroupSyncer(t *testing.T) {
+	drv, err := NewDriver(context.Background(), "m-val", core.DriverConfig{
+		Config: map[string]interface{}{"host": "127.0.0.1", "port": 502, "unitId": 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := drv.(core.TagValidator)
+	gs := drv.(core.GroupSyncer)
+
+	validTags := []core.Tag{
+		{ID: "t1", Name: "reg", Address: "40001", Type: core.TypeInt16, Access: core.AccessRW, ByteOrder: "AB"},
+		{ID: "t2", Name: "coil", Address: "00001", Type: core.TypeBool, Access: core.AccessRW},
+		{ID: "t3", Name: "str", Address: "40010", Type: core.TypeString, Access: core.AccessRO, Config: map[string]interface{}{"length": 4}},
+	}
+	for _, tag := range validTags {
+		if err := v.ValidateTag(tag); err != nil {
+			t.Fatalf("expected tag %s valid, got %v", tag.Name, err)
+		}
+	}
+
+	invalidTags := []core.Tag{
+		{ID: "bad1", Name: "empty", Address: ""},
+		{ID: "bad2", Name: "addr", Address: "99999"},
+		{ID: "bad3", Name: "order", Address: "40001", Type: core.TypeFloat32, ByteOrder: "WXYZ"},
+		{ID: "bad4", Name: "unit", Address: "40001", Type: core.TypeInt16, Config: map[string]interface{}{"unitId": 999}},
+		{ID: "bad5", Name: "coil-type", Address: "00001", Type: core.TypeInt16},
+		{ID: "bad6", Name: "ro-write", Address: "30001", Type: core.TypeInt16, Access: core.AccessWO},
+	}
+	for _, tag := range invalidTags {
+		if err := v.ValidateTag(tag); err == nil {
+			t.Fatalf("expected invalid tag %s to fail validation", tag.Name)
+		}
+	}
+
+	ptrs := []*core.Tag{&validTags[0], &validTags[1]}
+	if err := gs.SyncGroup(context.Background(), &core.Group{ID: "g1"}, ptrs); err != nil {
+		t.Fatalf("SyncGroup failed: %v", err)
+	}
+	impl := drv.(*driverImpl)
+	if len(impl.compiledGroups["g1"].addresses) != 2 {
+		t.Fatalf("expected 2 compiled addresses for g1, got %v", impl.compiledGroups["g1"].addresses)
+	}
+	if err := gs.RemoveGroup(context.Background(), "g1"); err != nil {
+		t.Fatalf("RemoveGroup failed: %v", err)
+	}
+	if _, ok := impl.compiledGroups["g1"]; ok {
+		t.Fatal("expected g1 removed from compiledGroups")
+	}
+}
+
+func TestBatchWriteTagsCoalescesContiguousRegistersAndTracesFrames(t *testing.T) {
+	plc := newMockModbusPLC()
+	host, port := plc.start(t)
+
+	drv, err := NewDriver(context.Background(), "m-batch", core.DriverConfig{
+		Config: map[string]interface{}{"host": host, "port": port, "unitId": 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = drv.Disconnect() }()
+
+	var traceMu sync.Mutex
+	var txFrames, rxFrames [][]byte
+	drv.(core.PacketTracer).SetTraceHook(func(dir string, frame []byte, _ string) {
+		traceMu.Lock()
+		defer traceMu.Unlock()
+		cp := append([]byte(nil), frame...)
+		if dir == "tx" {
+			txFrames = append(txFrames, cp)
+		} else if dir == "rx" {
+			rxFrames = append(rxFrames, cp)
+		}
+	})
+
+	writes := []core.TagWrite{
+		{Tag: core.Tag{ID: "w1", Name: "r0", Address: "40001", Type: core.TypeUInt16, Access: core.AccessRW}, Value: 111},
+		{Tag: core.Tag{ID: "w2", Name: "r1", Address: "40002", Type: core.TypeUInt16, Access: core.AccessRW}, Value: 222},
+		{Tag: core.Tag{ID: "w3", Name: "ro", Address: "40005", Type: core.TypeUInt16, Access: core.AccessRO}, Value: 333},
+		{Tag: core.Tag{ID: "w4", Name: "u2", Address: "40001", Type: core.TypeUInt16, Access: core.AccessRW, Config: map[string]interface{}{"unitId": 2}}, Value: 444},
+	}
+
+	res := drv.(core.BatchTagWriter).WriteTags(context.Background(), writes)
+	if len(res) != 4 {
+		t.Fatalf("expected 4 results, got %d", len(res))
+	}
+	if res[0].Error != nil || res[1].Error != nil || res[2].Error == nil || res[3].Error != nil {
+		t.Fatalf("unexpected batch write results: %+v", res)
+	}
+	if plc.regs[keyU32(1, 0)] != 111 || plc.regs[keyU32(1, 1)] != 222 || plc.regs[keyU32(2, 0)] != 444 {
+		t.Fatalf("unexpected PLC registers after batch write: %v", plc.regs)
+	}
+
+	// Verify r0+r1 merged into a single FC16 frame (PDU byte 7 == 0x10) and u2 sent separately (FC06 == 0x06)
+	traceMu.Lock()
+	defer traceMu.Unlock()
+	if len(txFrames) != 2 || len(rxFrames) != 2 {
+		t.Fatalf("expected 2 merged TX + 2 RX frames, got tx=%d rx=%d", len(txFrames), len(rxFrames))
+	}
+	if txFrames[0][7] != 0x10 || txFrames[1][7] != 0x06 {
+		t.Fatalf("expected FC16 then FC06, got 0x%02x then 0x%02x", txFrames[0][7], txFrames[1][7])
 	}
 }

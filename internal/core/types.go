@@ -53,19 +53,24 @@ const (
 
 // Tag 点位定义。
 type Tag struct {
-	ID          string                 `json:"id" gorm:"primaryKey;type:varchar(64)"`
-	GroupID     string                 `json:"groupId" gorm:"index;type:varchar(64)"`
-	Name        string                 `json:"name" gorm:"type:varchar(128)"`
-	Address     Address                `json:"address" gorm:"type:varchar(256)"`
-	Type        DataType               `json:"type" gorm:"type:varchar(32)"`
-	ByteOrder   string                 `json:"byteOrder" gorm:"type:varchar(16)"` // AB / BA / ABCD / BADC ...
-	Bit         int                    `json:"bit"`                               // bit 位（用于 bool 寄存器位提取）
-	Decimal     float64                `json:"decimal"`                           // 缩放系数：value * Decimal
-	Precision   int                    `json:"precision"`                         // 保留小数位
-	Access      Access                 `json:"access" gorm:"type:varchar(8)"`
-	Description string                 `json:"description" gorm:"type:varchar(256)"`
-	Config      map[string]interface{} `json:"config" gorm:"-"`
-	ConfigJSON  string                 `json:"-" gorm:"column:config;type:text"`
+	ID                  string                 `json:"id" gorm:"primaryKey;type:varchar(64)"`
+	GroupID             string                 `json:"groupId" gorm:"index;type:varchar(64)"`
+	Name                string                 `json:"name" gorm:"type:varchar(128)"`
+	Address             Address                `json:"address" gorm:"type:varchar(256)"`
+	Type                DataType               `json:"type" gorm:"type:varchar(32)"`
+	ByteOrder           string                 `json:"byteOrder" gorm:"type:varchar(16)"` // AB / BA / ABCD / BADC ...
+	Bit                 int                    `json:"bit"`                               // bit 位（用于 bool 寄存器位提取）
+	Decimal             float64                `json:"decimal"`                           // 缩放系数：value * Decimal
+	Bias                float64                `json:"bias,omitempty"`                    // 线性偏置：value * Decimal + Bias
+	Precision           int                    `json:"precision"`                         // 保留小数位
+	Deadband            float64                `json:"deadband,omitempty"`                // 死区阈值
+	ReportOnChange      bool                   `json:"reportOnChange,omitempty"`          // 仅变化上送
+	MinReportIntervalMs int                    `json:"minReportIntervalMs,omitempty"`     // 心跳最小上报周期(ms)
+	ValueMap            map[string]string      `json:"valueMap,omitempty" gorm:"serializer:json"`
+	Access              Access                 `json:"access" gorm:"type:varchar(8)"`
+	Description         string                 `json:"description" gorm:"type:varchar(256)"`
+	Config              map[string]interface{} `json:"config" gorm:"-"`
+	ConfigJSON          string                 `json:"-" gorm:"column:config;type:text"`
 }
 
 // MarshalConfig 把 Tag.Config 序列化为 JSON，并同步当前 Modbus 兼容字段。
@@ -155,19 +160,26 @@ const (
 )
 
 // Group 采集组 = 一台逻辑设备。
+const (
+	GroupModePoll      = "poll"
+	GroupModeSubscribe = "subscribe"
+)
+
 type Group struct {
 	ID           string                 `json:"id" gorm:"primaryKey;type:varchar(64)"`
 	Name         string                 `json:"name" gorm:"type:varchar(128)"`
 	Description  string                 `json:"description" gorm:"type:varchar(256)"`
 	ConnectionID string                 `json:"connectionId" gorm:"type:varchar(64);index"` // 关联的南向连接外键
 	Driver       string                 `json:"driver" gorm:"-"`                            // 驱动类型，从关联物理连接动态填充
+	Mode         string                 `json:"mode,omitempty" gorm:"size:16;default:poll"` // poll / subscribe
 	Interval     time.Duration          `json:"interval" gorm:"-"`                          // 采集周期（不存 DB，启动时由 IntervalMs 转换）
 	IntervalMs   int                    `json:"intervalMs" gorm:"column:interval_ms"`
 	Config       map[string]interface{} `json:"config" gorm:"-"` // 逻辑协议组配置（如 Modbus 组下的从站号 "unitId"）
 	ConfigJSON   string                 `json:"-" gorm:"column:config;type:text"`
 	Enabled      bool                   `json:"enabled" gorm:"default:true"`
 	// 与北向应用的关联：可空（纯本地采集）、可改（切换上送目标不影响采集）
-	NorthAppID string `json:"northAppId" gorm:"-"`
+	NorthAppID string                 `json:"northAppId" gorm:"-"`
+	Bindings   []GroupNorthAppBinding `json:"bindings,omitempty" gorm:"-"`
 	// 设备身份：每台设备一份，定义本 Group 对应 JetLinks 平台哪个 productId/deviceId
 	Device DeviceConfig `json:"device" gorm:"embedded;embeddedPrefix:device_"`
 	Tags   []Tag        `json:"tags" gorm:"foreignKey:GroupID;references:ID"`
@@ -281,12 +293,27 @@ type DriverConfig struct {
 
 // NorthMessage 北向消息。
 type NorthMessage struct {
-	GroupID   string                 `json:"groupId"`
-	ProductID string                 `json:"productId"`
-	DeviceID  string                 `json:"deviceId"`
-	Type      string                 `json:"type"` // property/event/register/log
-	Timestamp time.Time              `json:"timestamp"`
-	Payload   map[string]interface{} `json:"payload"`
+	GroupID       string                 `json:"groupId"`
+	ProductID     string                 `json:"productId"`
+	DeviceID      string                 `json:"deviceId"`
+	Type          string                 `json:"type"` // property/event/register/log
+	Timestamp     time.Time              `json:"timestamp"`
+	Payload       map[string]interface{} `json:"payload"`
+	BindingConfig map[string]interface{} `json:"bindingConfig,omitempty"`
+}
+
+// SampleBatch 采集引擎产生的一批标准化点位样本，发布至 EventBus group.data.<groupId>。
+type SampleBatch struct {
+	GroupID      string                 `json:"groupId"`
+	ConnectionID string                 `json:"connectionId"`
+	Driver       string                 `json:"driver"`
+	GroupName    string                 `json:"groupName"`
+	Device       DeviceConfig           `json:"device"`
+	Bindings     []GroupNorthAppBinding `json:"bindings,omitempty"`
+	Values       []TagValue             `json:"values"`
+	ReportValues []TagValue             `json:"reportValues,omitempty"`
+	Changes      []TagValue             `json:"changes,omitempty"`
+	Timestamp    time.Time              `json:"timestamp"`
 }
 
 // NorthMessageHandler 是北向插件必须实现的最小上行消息接口。
@@ -344,9 +371,10 @@ type NorthCommand struct {
 // GroupNorthAppBinding 是采集组与北向应用唯一的持久化关系。
 // Group.NorthAppID 只作为 API 兼容视图，由 Store 从本关系表派生。
 type GroupNorthAppBinding struct {
-	GroupID    string    `json:"groupId" gorm:"primaryKey;type:varchar(64)"`
-	NorthAppID string    `json:"northAppId" gorm:"primaryKey;type:varchar(64);index"`
-	CreatedAt  time.Time `json:"createdAt"`
+	GroupID    string                 `json:"groupId" gorm:"primaryKey;type:varchar(64)"`
+	NorthAppID string                 `json:"northAppId" gorm:"primaryKey;type:varchar(64);index"`
+	Config     map[string]interface{} `json:"config,omitempty" gorm:"column:config_json;serializer:json"`
+	CreatedAt  time.Time              `json:"createdAt"`
 }
 
 // NorthCommandReply 北向指令响应。

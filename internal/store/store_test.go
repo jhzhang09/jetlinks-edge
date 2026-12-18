@@ -382,3 +382,74 @@ func TestSaveTagRejectsDuplicateNameInSameGroup(t *testing.T) {
 		t.Fatalf("same tag name in different group should succeed, got %v", err)
 	}
 }
+
+func TestStoreBindingCRUDAndConfigPreservation(t *testing.T) {
+	s, err := New(config.StorageConfig{Driver: "sqlite", DSN: "file:binding-crud-test?mode=memory&cache=shared"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	if err := s.SaveNorthApp(ctx, &core.NorthApp{ID: "app-1", Name: "App 1", Type: "mqtt", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveNorthApp(ctx, &core.NorthApp{ID: "app-2", Name: "App 2", Type: "jetlinks-mqtt", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveGroup(ctx, &core.Group{ID: "g1", Name: "G1", Enabled: true, IntervalMs: 1000}); err != nil {
+		t.Fatal(err)
+	}
+
+	b1 := &core.GroupNorthAppBinding{
+		GroupID:    "g1",
+		NorthAppID: "app-1",
+		Config:     map[string]interface{}{"uploadTopic": "/custom/g1", "qos": float64(1)},
+	}
+	if err := s.SaveBinding(ctx, b1); err != nil {
+		t.Fatalf("SaveBinding b1 failed: %v", err)
+	}
+	b2 := &core.GroupNorthAppBinding{
+		GroupID:    "g1",
+		NorthAppID: "app-2",
+		Config:     map[string]interface{}{"productId": "p1", "deviceId": "d1"},
+	}
+	if err := s.SaveBinding(ctx, b2); err != nil {
+		t.Fatalf("SaveBinding b2 failed: %v", err)
+	}
+
+	list, err := s.ListBindings(ctx, "g1", "")
+	if err != nil || len(list) != 2 {
+		t.Fatalf("expected 2 bindings for g1, got %v (err=%v)", list, err)
+	}
+
+	g, err := s.GetGroup(ctx, "g1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(g.Bindings) != 2 {
+		t.Fatalf("expected GetGroup to populate Bindings, got %+v", g.Bindings)
+	}
+
+	// Updating group metadata with legacy NorthAppID only must preserve existing binding configs.
+	g.Name = "G1-Updated"
+	g.Bindings = nil
+	if err := s.SaveGroup(ctx, g); err != nil {
+		t.Fatal(err)
+	}
+	gotB1, err := s.GetBinding(ctx, "g1", "app-1")
+	if err != nil || gotB1 == nil || gotB1.Config["uploadTopic"] != "/custom/g1" {
+		t.Fatalf("expected binding config preserved across SaveGroup, got %+v (err=%v)", gotB1, err)
+	}
+
+	if err := s.DeleteBinding(ctx, "g1", "app-2"); err != nil {
+		t.Fatal(err)
+	}
+	listAfter, err := s.ListBindings(ctx, "g1", "")
+	if err != nil || len(listAfter) != 1 || listAfter[0].NorthAppID != "app-1" {
+		t.Fatalf("expected only app-1 binding remaining, got %+v (err=%v)", listAfter, err)
+	}
+}
