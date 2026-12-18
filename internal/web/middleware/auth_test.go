@@ -3,6 +3,8 @@ package middleware
 import (
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -74,6 +76,39 @@ func TestLoginRateLimitCountsFailuresAndClearsOnSuccess(t *testing.T) {
 	engine.ServeHTTP(response, other)
 	if response.Code != http.StatusOK {
 		t.Fatalf("other client status = %d, want %d", response.Code, http.StatusOK)
+	}
+}
+
+func TestLoginRateLimitConcurrentRequestsDoNotLoseCounts(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	engine.POST("/login", LoginRateLimit(5, time.Minute), func(c *gin.Context) {
+		c.Status(http.StatusUnauthorized)
+	})
+
+	var wg sync.WaitGroup
+	var unauthorized atomic.Int32
+	for range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodPost, "/login", nil)
+			req.RemoteAddr = "198.51.100.10:1234"
+			resp := httptest.NewRecorder()
+			engine.ServeHTTP(resp, req)
+			if resp.Code == http.StatusUnauthorized {
+				unauthorized.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+
+	req := httptest.NewRequest(http.MethodPost, "/login", nil)
+	req.RemoteAddr = "198.51.100.10:1234"
+	resp := httptest.NewRecorder()
+	engine.ServeHTTP(resp, req)
+	if resp.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after 20 concurrent failed attempts (unauthorized=%d), got %d", unauthorized.Load(), resp.Code)
 	}
 }
 

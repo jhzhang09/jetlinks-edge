@@ -340,4 +340,45 @@ func TestMigrateLegacyNorthAppColumnToBindings(t *testing.T) {
 	if count != 2 {
 		t.Fatalf("binding count = %d, want 2", count)
 	}
+	// 解绑后再次执行 Migrate 不应从旧 north_app_id 列复活已删除的绑定。
+	if err := s.DeleteNorthApp(context.Background(), "north-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	group, err = s.GetGroup(context.Background(), "legacy-group")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if group.NorthAppID != "north-2" {
+		t.Fatalf("unbound legacy north app resurrected after Migrate: got %q, want %q", group.NorthAppID, "north-2")
+	}
+}
+
+func TestSaveTagRejectsDuplicateNameInSameGroup(t *testing.T) {
+	s, err := New(config.StorageConfig{Driver: "sqlite", DSN: "file:dup-tag-test?mode=memory&cache=shared"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := s.SaveGroup(ctx, &core.Group{ID: "g1", Name: "G1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveGroup(ctx, &core.Group{ID: "g2", Name: "G2"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveTag(ctx, &core.Tag{ID: "t1", GroupID: "g1", Name: "temp"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveTag(ctx, &core.Tag{ID: "t2", GroupID: "g1", Name: "temp"}); err != ErrDuplicateTagName {
+		t.Fatalf("expected ErrDuplicateTagName, got %v", err)
+	}
+	if err := s.SaveTag(ctx, &core.Tag{ID: "t3", GroupID: "g2", Name: "temp"}); err != nil {
+		t.Fatalf("same tag name in different group should succeed, got %v", err)
+	}
 }

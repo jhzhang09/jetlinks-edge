@@ -35,20 +35,51 @@ type Manager struct {
 	drivers   *core.DriverRegistry
 	north     *core.NorthRegistry
 
-	mu       sync.RWMutex
-	reloadMu sync.Mutex
-	plugins  map[string]Manifest
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	mu         sync.RWMutex
+	reloadMu   sync.Mutex
+	plugins    map[string]Manifest
+	loadErrors map[string]string
 }
 
 // NewManager 创建外部插件管理器。
 func NewManager(directory string, drivers *core.DriverRegistry, north *core.NorthRegistry) *Manager {
-	return &Manager{directory: directory, drivers: drivers, north: north, plugins: make(map[string]Manifest)}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Manager{
+		directory:  directory,
+		drivers:    drivers,
+		north:      north,
+		ctx:        ctx,
+		cancel:     cancel,
+		plugins:    make(map[string]Manifest),
+		loadErrors: make(map[string]string),
+	}
+}
+
+// Close 释放管理器持有的后台插件生命周期上下文。
+func (m *Manager) Close() {
+	if m.cancel != nil {
+		m.cancel()
+	}
 }
 
 // Directory 返回当前插件扫描目录。
 func (m *Manager) Directory() string { return m.directory }
 
-// Reload 重新扫描清单；新增、替换和移除的工厂立即对新实例生效。
+// Errors 返回最近一次加载失败的外部插件清单错误信息（按文件名索引）。
+func (m *Manager) Errors() map[string]string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make(map[string]string, len(m.loadErrors))
+	for k, v := range m.loadErrors {
+		out[k] = v
+	}
+	return out
+}
+
+// Reload 重新扫描清单；新增、替换和移除的工厂立即对新实例生效，单个损坏清单不会阻塞其他插件加载。
 func (m *Manager) Reload() (ChangeSet, error) {
 	m.reloadMu.Lock()
 	defer m.reloadMu.Unlock()
@@ -59,15 +90,21 @@ func (m *Manager) Reload() (ChangeSet, error) {
 	if err != nil {
 		return ChangeSet{}, err
 	}
+	sort.Strings(paths)
+
 	next := make(map[string]Manifest, len(paths))
+	loadErrors := make(map[string]string)
 	for _, path := range paths {
+		baseName := filepath.Base(path)
 		manifest, err := loadManifest(m.directory, path)
 		if err != nil {
-			return ChangeSet{}, err
+			loadErrors[baseName] = err.Error()
+			continue
 		}
 		key := manifestKey(manifest.Kind, manifest.Descriptor.Type)
 		if _, exists := next[key]; exists {
-			return ChangeSet{}, fmt.Errorf("duplicate external plugin type: %s", manifest.Descriptor.Type)
+			loadErrors[baseName] = fmt.Sprintf("duplicate external plugin type: %s", manifest.Descriptor.Type)
+			continue
 		}
 		next[key] = manifest
 	}
@@ -80,10 +117,12 @@ func (m *Manager) Reload() (ChangeSet, error) {
 		}
 		if manifest.Kind == KindDriver {
 			if _, exists := m.drivers.Descriptor(manifest.Descriptor.Type); exists {
-				return ChangeSet{}, fmt.Errorf("external driver conflicts with registered type: %s", manifest.Descriptor.Type)
+				loadErrors[filepath.Base(manifest.manifestPath)] = fmt.Sprintf("external driver conflicts with registered type: %s", manifest.Descriptor.Type)
+				delete(next, key)
 			}
 		} else if _, exists := m.north.Descriptor(manifest.Descriptor.Type); exists {
-			return ChangeSet{}, fmt.Errorf("external north plugin conflicts with registered type: %s", manifest.Descriptor.Type)
+			loadErrors[filepath.Base(manifest.manifestPath)] = fmt.Sprintf("external north plugin conflicts with registered type: %s", manifest.Descriptor.Type)
+			delete(next, key)
 		}
 	}
 
@@ -102,13 +141,14 @@ func (m *Manager) Reload() (ChangeSet, error) {
 		m.register(manifest)
 	}
 	m.plugins = next
+	m.loadErrors = loadErrors
 	return changes, nil
 }
 
 func (m *Manager) register(manifest Manifest) {
 	if manifest.Kind == KindDriver {
 		m.drivers.RegisterLifecycleExtension(manifest.Descriptor, func(_ context.Context, name string, config core.DriverConfig) (core.DriverLifecycle, error) {
-			return newDriverAdapter(manifest, name, config), nil
+			return newDriverAdapter(m.ctx, manifest, name, config), nil
 		})
 		return
 	}

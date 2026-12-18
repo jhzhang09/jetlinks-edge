@@ -97,6 +97,7 @@ func NewApp(ctx context.Context, appID string, cfg core.NorthAppConfig) (core.No
 		appID:           appID,
 		cfg:             ac,
 		groups:          map[string]*core.Group{},
+		groupsByID:      map[string]*core.Group{},
 		deviceSubs:      map[string]int{},
 		pendCh:          make(chan pending, 256),
 		commandExecutor: cfg.CommandExecutor,
@@ -118,13 +119,6 @@ func NewApp(ctx context.Context, appID string, cfg core.NorthAppConfig) (core.No
 	go func() {
 		defer a.lifecycleWG.Done()
 		a.gatewayPropertiesReportLoop(appCtx)
-	}()
-	a.lifecycleMu.Lock()
-	a.lifecycleWG.Add(1)
-	a.lifecycleMu.Unlock()
-	go func() {
-		defer a.lifecycleWG.Done()
-		a.authRefreshLoop(appCtx)
 	}()
 	return a, nil
 }
@@ -312,10 +306,11 @@ type app struct {
 	lifecycleWG  sync.WaitGroup
 	closing      bool
 
-	// groups: deviceKey (productId+"/"+deviceId) -> *core.Group
-	// 注：Group 不属于 NorthApp 生命周期，仅用于下行消息路由。
+	// groups: deviceKey (productId+"/"+deviceId) -> *core.Group (代表子设备元信息)
+	// groupsByID: groupId -> *core.Group (支持多个 Group 绑定同一 childDevice)
 	mu         sync.RWMutex
 	groups     map[string]*core.Group
+	groupsByID map[string]*core.Group
 	deviceSubs map[string]int // deviceKey -> 引用计数
 	subMu      sync.Mutex     // 串行化订阅副作用，避免并发 reload 时旧退订覆盖新订阅
 
@@ -333,9 +328,6 @@ type app struct {
 
 type pending struct {
 	cmd core.NorthCommand
-	// 注：早期版本预留 rep 字段用于同步等待 reply，2026-06 升级
-	// golangci-lint v2 后被 unused 规则标红。当前所有调用方走 pendCh
-	// 异步收 reply，不需要此字段。删除以通过 lint。
 }
 
 type NorthReply = core.NorthCommandReply
@@ -346,41 +338,90 @@ func deviceKey(productID, deviceID string) string {
 }
 
 // RegisterGroup 注册一个 Group 到本 NorthApp（多对一共享）。
-// 内部维护 device 引用计数，refCount 0→1 时自动 Subscribe 该设备主题。
+// 内部维护 device 引用计数，refCount 0→1 时自动 Subscribe 该设备主题并在已连接时上报 register + online。
 // 返回：true=成功注册；false=设备身份缺失。
 func (a *app) RegisterGroup(g *core.Group) bool {
-	if g.Device.ProductID == "" || g.Device.DeviceID == "" {
+	if g == nil || g.Device.ProductID == "" || g.Device.DeviceID == "" {
 		return false
 	}
 	key := deviceKey(g.Device.ProductID, g.Device.DeviceID)
 	a.mu.Lock()
-	old, exists := a.groups[key]
-	if exists && old.ID == g.ID {
-		a.groups[key] = g
-		a.mu.Unlock()
-		return true // 更新运行时快照，不重复增加订阅引用计数
+	if a.groups == nil {
+		a.groups = map[string]*core.Group{}
 	}
+	if a.groupsByID == nil {
+		a.groupsByID = map[string]*core.Group{}
+	}
+	if a.deviceSubs == nil {
+		a.deviceSubs = map[string]int{}
+	}
+
+	var oldToUnsub *core.Group
+	if prev, hasPrev := a.groupsByID[g.ID]; hasPrev {
+		oldKey := deviceKey(prev.Device.ProductID, prev.Device.DeviceID)
+		if oldKey == key {
+			a.groupsByID[g.ID] = g
+			a.groups[key] = g
+			a.mu.Unlock()
+			return true
+		}
+		if a.deviceSubs[oldKey] > 0 {
+			a.deviceSubs[oldKey]--
+			if a.deviceSubs[oldKey] == 0 {
+				delete(a.deviceSubs, oldKey)
+				delete(a.groups, oldKey)
+				oldToUnsub = prev
+			} else if cur := a.groups[oldKey]; cur != nil && cur.ID == g.ID {
+				a.refreshGroupForKeyLocked(oldKey, g.ID)
+			}
+		}
+	}
+
+	a.groupsByID[g.ID] = g
 	a.groups[key] = g
 	a.deviceSubs[key]++
-
 	needSub := a.deviceSubs[key] == 1
-	a.mu.Unlock() // 提前释放锁
+	client := a.client
+	a.mu.Unlock()
 
-	// refCount 0→1 时在临界区外订阅该设备主题，避免锁内网络操作引起死锁/卡顿
+	if oldToUnsub != nil {
+		a.publishChildOfflineWithClient(client, oldToUnsub.Device.DeviceID)
+		a.unsubscribeDevice(oldToUnsub.Device.ProductID, oldToUnsub.Device.DeviceID)
+	}
+
+	// refCount 0→1 时在临界区外订阅并注册上线，避免锁内网络操作引起死锁/卡顿
 	if needSub {
-		a.subscribeDevice(g.Device.ProductID, g.Device.DeviceID)
+		a.subscribeDeviceWithClient(g.Device.ProductID, g.Device.DeviceID, client)
+		a.publishChildRegisterAndOnlineWithClient(client, g)
 	}
 	return true
 }
 
+func (a *app) refreshGroupForKeyLocked(key, excludeID string) {
+	for id, grp := range a.groupsByID {
+		if id == excludeID {
+			continue
+		}
+		if deviceKey(grp.Device.ProductID, grp.Device.DeviceID) == key {
+			a.groups[key] = grp
+			return
+		}
+	}
+	delete(a.groups, key)
+}
+
 // DeregisterGroup 注销一个 Group。
-// refCount 1→0 时自动 Unsubscribe。
+// refCount 1→0 时自动发布 offline 并 Unsubscribe。
 func (a *app) DeregisterGroup(g *core.Group) {
-	if g.Device.ProductID == "" || g.Device.DeviceID == "" {
+	if g == nil || g.Device.ProductID == "" || g.Device.DeviceID == "" {
 		return
 	}
 	key := deviceKey(g.Device.ProductID, g.Device.DeviceID)
 	a.mu.Lock()
+	if prev, ok := a.groupsByID[g.ID]; ok {
+		key = deviceKey(prev.Device.ProductID, prev.Device.DeviceID)
+		delete(a.groupsByID, g.ID)
+	}
 	if a.deviceSubs[key] <= 0 {
 		a.mu.Unlock()
 		return
@@ -391,11 +432,14 @@ func (a *app) DeregisterGroup(g *core.Group) {
 		delete(a.deviceSubs, key)
 		delete(a.groups, key)
 		needUnsub = true
+	} else if cur := a.groups[key]; cur != nil && cur.ID == g.ID {
+		a.refreshGroupForKeyLocked(key, g.ID)
 	}
-	a.mu.Unlock() // 提前释放锁
+	client := a.client
+	a.mu.Unlock()
 
-	// 临界区外部执行注销操作，规避网络 I/O 阻塞造成的死锁风险
 	if needUnsub {
+		a.publishChildOfflineWithClient(client, g.Device.DeviceID)
 		a.unsubscribeDevice(g.Device.ProductID, g.Device.DeviceID)
 	}
 }
@@ -467,15 +511,17 @@ func (a *app) unsubscribeDevice(productID, deviceID string) {
 }
 
 func (a *app) buildOptions() *mqtt.ClientOptions {
-	clientID, username, password := a.buildAuth()
+	clientID, _, _ := a.buildAuth()
 	opts := mqtt.NewClientOptions().
 		AddBroker(a.cfg.Broker).
 		SetClientID(clientID).
-		SetUsername(username).
-		SetPassword(password).
+		SetCredentialsProvider(func() (string, string) {
+			_, username, password := a.buildAuth()
+			return username, password
+		}).
 		SetCleanSession(a.cfg.CleanSession).
 		SetKeepAlive(time.Duration(a.cfg.KeepAlive) * time.Second).
-		SetAutoReconnect(false). // ！！！关闭 paho 自身的自动重连，改由 reconnectLoop 托管，实现重连时刷新时间戳
+		SetAutoReconnect(false). // 断线重连由 reconnectLoop 托管，确保每次重连使用最新签名时间戳
 		SetConnectTimeout(10 * time.Second)
 
 	opts.OnConnect = a.onConnect
@@ -522,12 +568,6 @@ func (a *app) connectWithTimeout(timeout time.Duration) bool {
 }
 
 // onConnect 连接建立/重连后回调：重新订阅并为每个子设备 publish register/online。
-//
-// 按官方协议，**子设备**（不是网关）需要 publish：
-//   - /{gw_pid}/{gw_did}/child/{child_did}/register  ← 让平台知道这个子设备属于本网关
-//   - /{gw_pid}/{gw_did}/child/{child_did}/online     ← 标记子设备在线
-//
-// 网关本身**不需要** register（它已是平台上一台真实设备，由人工在平台创建）。
 func (a *app) onConnect(c mqtt.Client) {
 	a.mu.Lock()
 	groups := make([]*core.Group, 0, len(a.groups))
@@ -536,83 +576,84 @@ func (a *app) onConnect(c mqtt.Client) {
 	}
 	a.mu.Unlock()
 
-	// 重新订阅所有已注册子设备
 	for _, g := range groups {
 		a.subscribeDeviceWithClient(g.Device.ProductID, g.Device.DeviceID, c)
 	}
-	// 为每个子设备 publish register + online
-	if a.cfg.ProductID != "" && a.cfg.DeviceID != "" {
-		now := time.Now().UnixMilli()
-		for _, g := range groups {
-			if g.Device.ProductID == "" || g.Device.DeviceID == "" {
-				continue
-			}
-			// register
-			regTopic := topicChildRegister(a.cfg.ProductID, a.cfg.DeviceID, g.Device.DeviceID)
-			regPayload, err := json.Marshal(map[string]interface{}{
-				"timestamp": now,
-				"messageId": uuid.NewString(),
-				"deviceId":  g.Device.DeviceID,
-				"headers": map[string]interface{}{
-					"productId":  g.Device.ProductID,
-					"deviceName": g.Name,
-					"configuration": map[string]interface{}{
-						"selfManageState": false,
-					},
-				},
-			})
-			if err != nil {
-				a.publishFailed.Add(1)
-				zap.L().Warn("jetlinks encode child register failed", zap.Error(err))
-				continue
-			}
-			if err := waitMQTTToken(a.ctx, c.Publish(regTopic, a.cfg.QoS, false, regPayload)); err != nil {
-				a.publishFailed.Add(1)
-				zap.L().Warn("jetlinks publish child register failed", zap.Error(err))
-			}
-			// online
-			onlineTopic := topicChildOnline(a.cfg.ProductID, a.cfg.DeviceID, g.Device.DeviceID)
-			onlinePayload, err := json.Marshal(map[string]interface{}{
-				"timestamp": now,
-				"messageId": uuid.NewString(),
-				"deviceId":  g.Device.DeviceID,
-			})
-			if err != nil {
-				a.publishFailed.Add(1)
-				zap.L().Warn("jetlinks encode child online failed", zap.Error(err))
-				continue
-			}
-			if err := waitMQTTToken(a.ctx, c.Publish(onlineTopic, a.cfg.QoS, false, onlinePayload)); err != nil {
-				a.publishFailed.Add(1)
-				zap.L().Warn("jetlinks publish child online failed", zap.Error(err))
-			}
-			zap.L().Info("jetlinks child registered & online",
-				zap.String("gwProductId", a.cfg.ProductID),
-				zap.String("gwDeviceId", a.cfg.DeviceID),
-				zap.String("childProductId", g.Device.ProductID),
-				zap.String("childDeviceId", g.Device.DeviceID))
-		}
+	for _, g := range groups {
+		a.publishChildRegisterAndOnlineWithClient(c, g)
 	}
 }
 
-// authRefreshLoop 在认证时间戳达到一半有效期时平滑建立新连接，
-// 成功后才替换旧客户端，避免长连接在下一次断线时携带过期认证信息。
-func (a *app) authRefreshLoop(ctx context.Context) {
-	interval := time.Duration(a.cfg.TimestampDelta) * time.Second / 2
-	if interval < 30*time.Second {
-		interval = 30 * time.Second
+func (a *app) publishChildRegisterAndOnlineWithClient(c mqtt.Client, g *core.Group) {
+	if c == nil || !c.IsConnected() || a.cfg.ProductID == "" || a.cfg.DeviceID == "" {
+		return
 	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if !a.connectWithTimeout(12 * time.Second) {
-				a.startReconnectLoop()
-			}
-		}
+	if g == nil || g.Device.ProductID == "" || g.Device.DeviceID == "" {
+		return
+	}
+	now := time.Now().UnixMilli()
+	regTopic := topicChildRegister(a.cfg.ProductID, a.cfg.DeviceID, g.Device.DeviceID)
+	regPayload, err := json.Marshal(map[string]interface{}{
+		"timestamp": now,
+		"messageId": uuid.NewString(),
+		"deviceId":  g.Device.DeviceID,
+		"headers": map[string]interface{}{
+			"productId":  g.Device.ProductID,
+			"deviceName": g.Name,
+			"configuration": map[string]interface{}{
+				"selfManageState": false,
+			},
+		},
+	})
+	if err != nil {
+		a.publishFailed.Add(1)
+		zap.L().Warn("jetlinks encode child register failed", zap.Error(err))
+		return
+	}
+	if err := waitMQTTToken(a.ctx, c.Publish(regTopic, a.cfg.QoS, false, regPayload)); err != nil {
+		a.publishFailed.Add(1)
+		zap.L().Warn("jetlinks publish child register failed", zap.Error(err))
+	}
+
+	onlineTopic := topicChildOnline(a.cfg.ProductID, a.cfg.DeviceID, g.Device.DeviceID)
+	onlinePayload, err := json.Marshal(map[string]interface{}{
+		"timestamp": now,
+		"messageId": uuid.NewString(),
+		"deviceId":  g.Device.DeviceID,
+	})
+	if err != nil {
+		a.publishFailed.Add(1)
+		zap.L().Warn("jetlinks encode child online failed", zap.Error(err))
+		return
+	}
+	if err := waitMQTTToken(a.ctx, c.Publish(onlineTopic, a.cfg.QoS, false, onlinePayload)); err != nil {
+		a.publishFailed.Add(1)
+		zap.L().Warn("jetlinks publish child online failed", zap.Error(err))
+	}
+	zap.L().Info("jetlinks child registered & online",
+		zap.String("gwProductId", a.cfg.ProductID),
+		zap.String("gwDeviceId", a.cfg.DeviceID),
+		zap.String("childProductId", g.Device.ProductID),
+		zap.String("childDeviceId", g.Device.DeviceID))
+}
+
+func (a *app) publishChildOfflineWithClient(c mqtt.Client, childDeviceID string) {
+	if c == nil || !c.IsConnected() || a.cfg.ProductID == "" || a.cfg.DeviceID == "" || childDeviceID == "" {
+		return
+	}
+	topic := fmt.Sprintf("/%s/%s/child/%s/offline", a.cfg.ProductID, a.cfg.DeviceID, childDeviceID)
+	payload, err := json.Marshal(map[string]interface{}{
+		"timestamp": time.Now().UnixMilli(),
+		"messageId": uuid.NewString(),
+		"deviceId":  childDeviceID,
+	})
+	if err != nil {
+		a.publishFailed.Add(1)
+		return
+	}
+	if err := waitMQTTToken(a.ctx, c.Publish(topic, a.cfg.QoS, false, payload)); err != nil {
+		a.publishFailed.Add(1)
+		zap.L().Warn("jetlinks publish child offline failed", zap.String("childDeviceId", childDeviceID), zap.Error(err))
 	}
 }
 

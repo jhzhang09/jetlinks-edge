@@ -2,8 +2,10 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -43,6 +45,11 @@ func (h *TagHandler) Create(c *gin.Context) {
 		errResp(c, http.StatusBadRequest, err)
 		return
 	}
+	if strings.TrimSpace(t.Name) == "" {
+		errResp(c, http.StatusBadRequest, errMissingField("name"))
+		return
+	}
+	t.Name = strings.TrimSpace(t.Name)
 	if t.ID == "" {
 		t.ID = uuid.NewString()
 	}
@@ -71,6 +78,10 @@ func (h *TagHandler) Create(c *gin.Context) {
 		return
 	}
 	if err := h.store.SaveTag(c.Request.Context(), &t); err != nil {
+		if errors.Is(err, store.ErrDuplicateTagName) {
+			errResp(c, http.StatusConflict, err)
+			return
+		}
 		errResp(c, http.StatusInternalServerError, err)
 		return
 	}
@@ -96,6 +107,11 @@ func (h *TagHandler) Update(c *gin.Context) {
 		errResp(c, http.StatusBadRequest, err)
 		return
 	}
+	if strings.TrimSpace(t.Name) == "" {
+		errResp(c, http.StatusBadRequest, errMissingField("name"))
+		return
+	}
+	t.Name = strings.TrimSpace(t.Name)
 	t.ID = id
 	t.SyncLegacyToConfig()
 	existing, err := h.store.GetTag(c.Request.Context(), id)
@@ -128,6 +144,10 @@ func (h *TagHandler) Update(c *gin.Context) {
 		return
 	}
 	if err := h.store.SaveTag(c.Request.Context(), &t); err != nil {
+		if errors.Is(err, store.ErrDuplicateTagName) {
+			errResp(c, http.StatusConflict, err)
+			return
+		}
 		errResp(c, http.StatusInternalServerError, err)
 		return
 	}

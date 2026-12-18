@@ -24,6 +24,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jhzhang09/jetlinks-edge/internal/auth"
 	"github.com/jhzhang09/jetlinks-edge/internal/config"
 	"github.com/jhzhang09/jetlinks-edge/internal/core"
 	"github.com/jhzhang09/jetlinks-edge/internal/driver/modbus"
@@ -41,10 +42,6 @@ import (
 // 本地开发时默认 "dev"，CI/Release 构建时自动从 git tag 取值。
 var version = "dev"
 
-// @title           JetLinks Edge API
-// @version         0.5.0
-// @description     JetLinks 边缘网关管理 API
-// @BasePath        /api
 func main() {
 	cfgFile := flag.String("c", "config.yaml", "配置文件路径")
 	showVersion := flag.Bool("v", false, "打印版本号并退出")
@@ -83,7 +80,7 @@ func main() {
 		zap.L().Warn("default web credentials are enabled; change them before production use")
 	}
 
-	// 3. 初始化存储
+	// 3. 初始化存储与鉴权服务
 	st, err := store.New(cfg.Storage)
 	if err != nil {
 		zap.L().Fatal("init store failed", zap.Error(err))
@@ -94,6 +91,7 @@ func main() {
 	if err := st.SeedDefaultUser(cfg.Web.DefaultUser, cfg.Web.DefaultPassword); err != nil {
 		zap.L().Fatal("seed default user failed", zap.Error(err))
 	}
+	authSvc := auth.NewService(st, cfg.Web.JWTSecret, cfg.Web.TokenTTL, cfg.Web.Production)
 
 	// 4. 构建核心调度器
 	driverRegistry := core.NewDriverRegistry()
@@ -110,7 +108,7 @@ func main() {
 	if cfg.Plugins.Enabled {
 		pluginManager = externalplugin.NewManager(cfg.Plugins.Directory, driverRegistry, northRegistry)
 		if _, err := pluginManager.Reload(); err != nil {
-			zap.L().Fatal("load external plugins failed", zap.Error(err))
+			zap.L().Error("some external plugins failed to load", zap.Error(err))
 		}
 	}
 
@@ -140,12 +138,12 @@ func main() {
 			zap.L().Error("external plugin hot reload failed", zap.Error(err))
 		})
 		if err != nil {
-			zap.L().Fatal("watch external plugins failed", zap.Error(err))
+			zap.L().Error("watch external plugins failed", zap.Error(err))
 		}
 	}
 
 	// 6. 启动 Web 管理服务
-	webServer := web.New(cfg, st, runner, pluginManager)
+	webServer := web.New(cfg, st, runner, pluginManager, authSvc)
 	go func() {
 		if err := webServer.Start(cfg.Web.Addr); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			zap.L().Fatal("web server failed", zap.Error(err))
@@ -154,7 +152,6 @@ func main() {
 
 	zap.L().Info("jetlinks-edge started",
 		zap.String("web", "http://"+cfg.Web.Addr),
-		zap.String("docs", "http://"+cfg.Web.Addr+"/swagger/index.html"),
 	)
 
 	// 7. 等待退出信号
@@ -168,4 +165,7 @@ func main() {
 	defer cancel()
 	webServer.Shutdown(ctx)
 	runner.Stop()
+	if err := st.Close(); err != nil {
+		zap.L().Warn("close store failed", zap.Error(err))
+	}
 }

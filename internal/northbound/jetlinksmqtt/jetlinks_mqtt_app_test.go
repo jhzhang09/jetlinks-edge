@@ -3,8 +3,12 @@ package jetlinksmqtt
 import (
 	"context"
 	"encoding/json"
+	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	mqtt "github.com/eclipse/paho.mqtt.golang"
 
 	"github.com/jhzhang09/jetlinks-edge/internal/core"
 )
@@ -130,5 +134,119 @@ func TestBoundDevicesSnapshotIncludesSouthDeviceStatus(t *testing.T) {
 	}
 	if encoded["status"] != southDeviceStatusOnline {
 		t.Fatalf("encoded status = %#v, want %q", encoded["status"], southDeviceStatusOnline)
+	}
+}
+
+type doneToken struct {
+	mqtt.Token
+	ch chan struct{}
+}
+
+func newDoneToken() *doneToken {
+	ch := make(chan struct{})
+	close(ch)
+	return &doneToken{ch: ch}
+}
+
+func (t *doneToken) Done() <-chan struct{} { return t.ch }
+func (t *doneToken) Error() error          { return nil }
+
+type fakeMQTTClient struct {
+	mqtt.Client
+	mu          sync.Mutex
+	connected   bool
+	subscribed  []string
+	unsubcribed []string
+	published   []string
+}
+
+func (f *fakeMQTTClient) IsConnected() bool { return f.connected }
+
+func (f *fakeMQTTClient) Subscribe(topic string, _ byte, _ mqtt.MessageHandler) mqtt.Token {
+	f.mu.Lock()
+	f.subscribed = append(f.subscribed, topic)
+	f.mu.Unlock()
+	return newDoneToken()
+}
+
+func (f *fakeMQTTClient) Unsubscribe(topics ...string) mqtt.Token {
+	f.mu.Lock()
+	f.unsubcribed = append(f.unsubcribed, topics...)
+	f.mu.Unlock()
+	return newDoneToken()
+}
+
+func (f *fakeMQTTClient) Publish(topic string, _ byte, _ bool, _ interface{}) mqtt.Token {
+	f.mu.Lock()
+	f.published = append(f.published, topic)
+	f.mu.Unlock()
+	return newDoneToken()
+}
+
+func TestDynamicCredentialsProviderAndGroupLifecycle(t *testing.T) {
+	a := &app{
+		appID: "gw-app",
+		cfg: AppConfig{
+			Broker:    "tcp://127.0.0.1:1883",
+			ProductID: "gw-prod",
+			DeviceID:  "gw-dev",
+			SecureID:  "sec-id",
+			SecureKey: "sec-key",
+			KeepAlive: 30,
+		},
+		ctx:        context.Background(),
+		groups:     map[string]*core.Group{},
+		groupsByID: map[string]*core.Group{},
+		deviceSubs: map[string]int{},
+	}
+
+	opts := a.buildOptions()
+	if opts.CredentialsProvider == nil {
+		t.Fatal("expected dynamic CredentialsProvider to be configured")
+	}
+	u, p := opts.CredentialsProvider()
+	if !strings.HasPrefix(u, "sec-id|") || len(p) != 32 {
+		t.Fatalf("unexpected dynamic credentials: user=%q passLen=%d", u, len(p))
+	}
+
+	fc := &fakeMQTTClient{connected: true}
+	a.client = fc
+
+	g1 := &core.Group{ID: "g1", Name: "G1", Device: core.DeviceConfig{ProductID: "cp1", DeviceID: "cd1"}}
+	g2 := &core.Group{ID: "g2", Name: "G2", Device: core.DeviceConfig{ProductID: "cp1", DeviceID: "cd1"}}
+
+	if !a.RegisterGroup(g1) {
+		t.Fatal("RegisterGroup g1 failed")
+	}
+	if len(fc.subscribed) != 3 {
+		t.Fatalf("expected 3 child topic subscriptions on 0->1, got %v", fc.subscribed)
+	}
+	if len(fc.published) != 2 ||
+		!strings.HasSuffix(fc.published[0], "/child/cd1/register") ||
+		!strings.HasSuffix(fc.published[1], "/child/cd1/online") {
+		t.Fatalf("expected register & online publishes on 0->1, got %v", fc.published)
+	}
+
+	// Second group sharing same child device must NOT re-register or re-subscribe
+	if !a.RegisterGroup(g2) {
+		t.Fatal("RegisterGroup g2 failed")
+	}
+	if len(fc.subscribed) != 3 || len(fc.published) != 2 {
+		t.Fatalf("unexpected duplicate subscribe/publish on 1->2: sub=%v pub=%v", fc.subscribed, fc.published)
+	}
+
+	// Deregister g1 (2->1): must NOT offline or unsubscribe
+	a.DeregisterGroup(g1)
+	if len(fc.unsubcribed) != 0 || len(fc.published) != 2 {
+		t.Fatalf("unexpected offline/unsubscribe while g2 still active: unsub=%v pub=%v", fc.unsubcribed, fc.published)
+	}
+
+	// Deregister g2 (1->0): MUST publish offline and unsubscribe 3 topics
+	a.DeregisterGroup(g2)
+	if len(fc.unsubcribed) != 3 {
+		t.Fatalf("expected 3 unsubscribes on 1->0, got %v", fc.unsubcribed)
+	}
+	if len(fc.published) != 3 || !strings.HasSuffix(fc.published[2], "/child/cd1/offline") {
+		t.Fatalf("expected offline publish on 1->0, got %v", fc.published)
 	}
 }

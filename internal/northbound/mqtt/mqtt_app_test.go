@@ -105,3 +105,91 @@ func replacePlaceholders(topic, appId, groupId, deviceId string) string {
 	topic = strings.ReplaceAll(topic, "{deviceId}", deviceId)
 	return topic
 }
+
+func TestWriteTopicWildcardAndInboundCommands(t *testing.T) {
+	tpl := "/edge/{appId}/{deviceId}/{groupId}/cmd"
+	sub := resolveWriteSubscribeTopic(tpl, "app-1")
+	if sub != "/edge/app-1/+/+/cmd" {
+		t.Fatalf("resolveWriteSubscribeTopic = %q, want /edge/app-1/+/+/cmd", sub)
+	}
+
+	gID, dID := extractTopicTokens(tpl, "app-1", "/edge/app-1/dev-9/grp-2/cmd")
+	if gID != "grp-2" || dID != "dev-9" {
+		t.Fatalf("extractTopicTokens = (%q, %q), want (grp-2, dev-9)", gID, dID)
+	}
+
+	a := &app{
+		appID: "app-1",
+		cfg:   AppConfig{WriteTopic: "/edge/{appId}/{deviceId}/cmd"},
+		groups: map[string]*core.Group{
+			"grp-9": {ID: "grp-9", Device: core.DeviceConfig{DeviceID: "dev-9"}},
+		},
+	}
+
+	// read-property via array properties + groupId resolved from deviceId in topic
+	readCmd, err := parseInboundCommand(a.cfg.WriteTopic, a.appID, "/edge/app-1/dev-9/cmd",
+		[]byte(`{"messageId":"m-read","type":"read-property","properties":["temp","hum"]}`), a.findGroupIDByDevice)
+	if err != nil {
+		t.Fatalf("parseInboundCommand read: %v", err)
+	}
+	if readCmd.Type != "read-property" || readCmd.GroupID != "grp-9" || readCmd.ID != "m-read" {
+		t.Fatalf("unexpected read command: %+v", readCmd)
+	}
+	props, ok := readCmd.Payload["properties"].([]string)
+	if !ok || len(props) != 2 || props[0] != "temp" {
+		t.Fatalf("unexpected read properties: %#v", readCmd.Payload["properties"])
+	}
+
+	// write-property via map properties
+	writeCmd, err := parseInboundCommand("/edge/{appId}/{groupId}/write", "app-1", "/edge/app-1/grp-3/write",
+		[]byte(`{"properties":{"setpoint":42}}`), a.findGroupIDByDevice)
+	if err != nil {
+		t.Fatalf("parseInboundCommand write: %v", err)
+	}
+	if writeCmd.Type != "write-property" || writeCmd.GroupID != "grp-3" {
+		t.Fatalf("unexpected write command: %+v", writeCmd)
+	}
+}
+
+func TestBuildUploadPayloadValuesAndTagsFormats(t *testing.T) {
+	if _, err := parseAppConfig(map[string]interface{}{"broker": "tcp://127.0.0.1:1883", "payloadFormat": "xml"}); err == nil {
+		t.Fatal("expected unsupported payloadFormat error")
+	}
+
+	msg := core.NorthMessage{
+		GroupID:   "g1",
+		DeviceID:  "d1",
+		Timestamp: time.UnixMilli(1700000000000),
+		Payload: map[string]interface{}{
+			"properties": map[string]interface{}{"temp": 22.5},
+		},
+	}
+
+	aValues := &app{appID: "app-1", cfg: AppConfig{PayloadFormat: "values"}}
+	rawValues, err := aValues.buildUploadPayload(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var outV map[string]interface{}
+	if err := json.Unmarshal(rawValues, &outV); err != nil {
+		t.Fatal(err)
+	}
+	vals, _ := outV["values"].(map[string]interface{})
+	if vals["temp"] != 22.5 || outV["deviceId"] != "d1" {
+		t.Fatalf("unexpected values payload: %s", rawValues)
+	}
+
+	aTags := &app{appID: "app-1", cfg: AppConfig{PayloadFormat: "tags"}}
+	rawTags, err := aTags.buildUploadPayload(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var outT map[string]interface{}
+	if err := json.Unmarshal(rawTags, &outT); err != nil {
+		t.Fatal(err)
+	}
+	tagList, _ := outT["tags"].([]interface{})
+	if len(tagList) != 1 {
+		t.Fatalf("unexpected tags payload: %s", rawTags)
+	}
+}

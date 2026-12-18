@@ -28,6 +28,7 @@ func (h *PluginHandler) List(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"directory": h.manager.Directory(),
 		"items":     h.manager.List(),
+		"errors":    h.manager.Errors(),
 	})
 }
 
@@ -48,5 +49,9 @@ func (h *PluginHandler) Reload(c *gin.Context) {
 		errResp(c, http.StatusInternalServerError, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"changes": changes, "items": h.manager.List()})
+	c.JSON(http.StatusOK, gin.H{
+		"changes": changes,
+		"items":   h.manager.List(),
+		"errors":  h.manager.Errors(),
+	})
 }

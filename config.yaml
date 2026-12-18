@@ -17,6 +17,8 @@ web:
   static_dir: ""
   # 反向代理部署时填写明确的代理 IP/CIDR；留空可防止伪造 X-Forwarded-For 绕过登录限流。
   trusted_proxies: []
+  # 生产模式下允许跨域访问的源站列表；留空时仅允许同源访问。
+  allowed_origins: []
 
 log:
   level: info
@@ -28,12 +30,16 @@ storage:
   # 绝对路径直接使用（以 / 开头）。
   # 例子：./bin/jetlinks-edge -c config.example.yaml  →  ./bin/data/jetlinks-edge.db
   dsn: data/jetlinks-edge.db
+  # 北向断网续传本地队列目录及单应用磁盘配额（字节，默认 64MiB）。
+  queue_dir: data/queue
+  max_queue_bytes: 67108864
 
 collector:
   max_concurrency: 100
   read_timeout: 3s
   write_timeout: 3s
   reconnect_delay: 5s
+  packet_trace_size: 200
 
 plugins:
   enabled: true

@@ -36,14 +36,16 @@ type rpcResponse struct {
 type hostCallHandler func(context.Context, string, json.RawMessage) (interface{}, error)
 
 type processClient struct {
-	cancel context.CancelFunc
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
+	cancel      context.CancelFunc
+	cmd         *exec.Cmd
+	stdin       io.WriteCloser
+	hostCallSem chan struct{}
 
 	writeMu  sync.Mutex
 	mu       sync.Mutex
 	pending  map[uint64]chan rpcResponse
 	done     chan struct{}
+	exited   chan struct{}
 	nextID   atomic.Uint64
 	once     sync.Once
 	err      error
@@ -66,26 +68,61 @@ func startProcess(ctx context.Context, manifest Manifest, hostCall hostCallHandl
 		cancel()
 		return nil, err
 	}
-	cmd.Stderr = pluginLogWriter{pluginType: manifest.Descriptor.Type}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		cancel()
+		return nil, err
+	}
 	if err := cmd.Start(); err != nil {
 		cancel()
 		return nil, err
 	}
 	client := &processClient{
-		cancel:   cancel,
-		cmd:      cmd,
-		stdin:    stdin,
-		pending:  make(map[uint64]chan rpcResponse),
-		done:     make(chan struct{}),
-		ctx:      processCtx,
-		hostCall: hostCall,
+		cancel:      cancel,
+		cmd:         cmd,
+		stdin:       stdin,
+		hostCallSem: make(chan struct{}, 16),
+		pending:     make(map[uint64]chan rpcResponse),
+		done:        make(chan struct{}),
+		exited:      make(chan struct{}),
+		ctx:         processCtx,
+		hostCall:    hostCall,
 	}
-	go client.readLoop(stdout)
+
+	var stderrWG sync.WaitGroup
+	stderrWG.Add(1)
 	go func() {
-		err := cmd.Wait()
-		client.finish(err)
+		defer stderrWG.Done()
+		logPluginStderr(manifest.Descriptor.Type, stderr)
+	}()
+
+	go func() {
+		defer close(client.exited)
+		readErr := client.readLoop(stdout)
+		if readErr != nil {
+			cancel()
+			_, _ = io.Copy(io.Discard, stdout)
+		}
+		stderrWG.Wait()
+		waitErr := cmd.Wait()
+		if readErr != nil {
+			client.finish(readErr)
+			return
+		}
+		client.finish(waitErr)
 	}()
 	return client, nil
+}
+
+func logPluginStderr(pluginType string, r io.Reader) {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 16*1024), 1024*1024)
+	for scanner.Scan() {
+		message := strings.TrimSpace(scanner.Text())
+		if message != "" {
+			zap.L().Info("external plugin", zap.String("pluginType", pluginType), zap.String("message", message))
+		}
+	}
 }
 
 func pluginEnvironment() []string {
@@ -134,8 +171,11 @@ func (c *processClient) call(ctx context.Context, method string, payload, result
 			return decodeRPCResponse(method, response, result)
 		default:
 			c.removePending(id)
-			if c.err != nil {
-				return c.err
+			c.mu.Lock()
+			doneErr := c.err
+			c.mu.Unlock()
+			if doneErr != nil {
+				return doneErr
 			}
 			return errors.New("plugin process stopped")
 		}
@@ -157,17 +197,26 @@ func decodeRPCResponse(method string, response rpcResponse, result interface{}) 
 	return nil
 }
 
-func (c *processClient) readLoop(stdout io.Reader) {
+func (c *processClient) readLoop(stdout io.Reader) error {
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for scanner.Scan() {
 		var response rpcResponse
 		if err := json.Unmarshal(scanner.Bytes(), &response); err != nil {
-			c.finish(err)
-			return
+			return err
 		}
 		if response.HostCall {
-			go c.handleHostCall(response)
+			select {
+			case c.hostCallSem <- struct{}{}:
+				go func(req rpcResponse) {
+					defer func() { <-c.hostCallSem }()
+					c.handleHostCall(req)
+				}(response)
+			case <-c.done:
+				return nil
+			case <-c.ctx.Done():
+				return c.ctx.Err()
+			}
 			continue
 		}
 		c.mu.Lock()
@@ -178,7 +227,7 @@ func (c *processClient) readLoop(stdout io.Reader) {
 			responseCh <- response
 		}
 	}
-	c.finish(scanner.Err())
+	return scanner.Err()
 }
 
 func (c *processClient) handleHostCall(request rpcResponse) {
@@ -202,7 +251,7 @@ func (c *processClient) handleHostCall(request rpcResponse) {
 	err := json.NewEncoder(c.stdin).Encode(response)
 	c.writeMu.Unlock()
 	if err != nil {
-		c.finish(err)
+		c.cancel()
 	}
 }
 
@@ -228,6 +277,7 @@ func (c *processClient) close() {
 	if c.cmd.Process != nil {
 		_ = c.cmd.Process.Kill()
 	}
+	<-c.exited
 }
 
 func (c *processClient) running() bool {
@@ -237,14 +287,4 @@ func (c *processClient) running() bool {
 	default:
 		return true
 	}
-}
-
-type pluginLogWriter struct{ pluginType string }
-
-func (w pluginLogWriter) Write(data []byte) (int, error) {
-	message := strings.TrimSpace(string(data))
-	if message != "" {
-		zap.L().Info("external plugin", zap.String("pluginType", w.pluginType), zap.String("message", message))
-	}
-	return len(data), nil
 }

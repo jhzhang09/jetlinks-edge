@@ -41,8 +41,12 @@ func TestValidateRejectsDefaultCredentialsInProduction(t *testing.T) {
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("expected production mode to reject default credentials")
 	}
-	cfg.Web.JWTSecret = "production-secret"
+	cfg.Web.JWTSecret = "short"
 	cfg.Web.DefaultPassword = "changed-password"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected production mode to reject short jwt secret")
+	}
+	cfg.Web.JWTSecret = "production-secret-at-least-16"
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("unexpected production config error: %v", err)
 	}
@@ -60,5 +64,26 @@ func TestValidateTrustedProxies(t *testing.T) {
 	cfg.Web.TrustedProxies = []string{"127.0.0.1", "10.0.0.0/8"}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("valid trusted proxies rejected: %v", err)
+	}
+}
+
+func TestLoadUsesDefaultsWhenFileDoesNotExist(t *testing.T) {
+	cfg, err := Load("/nonexistent/path/jetlinks-edge-does-not-exist.yaml")
+	if err != nil {
+		t.Fatalf("Load missing file failed: %v", err)
+	}
+	if cfg.Web.Addr != "0.0.0.0:7001" || cfg.Storage.Driver != "sqlite" || cfg.Collector.PacketTraceSize != 200 {
+		t.Fatalf("unexpected default config: %+v", cfg)
+	}
+}
+
+func TestValidateRejectsUnsupportedStorageDriver(t *testing.T) {
+	cfg := &Config{
+		Web:       WebConfig{Addr: ":7001", JWTSecret: "secret", TokenTTL: time.Hour},
+		Storage:   StorageConfig{Driver: "mysql", DSN: "edge.db"},
+		Collector: CollectorConfig{MaxConcurrency: 1, ReadTimeout: time.Second, WriteTimeout: time.Second, ReconnectDelay: time.Second},
+	}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected unsupported storage driver to be rejected")
 	}
 }

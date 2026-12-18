@@ -3,6 +3,7 @@ package core
 import (
 	"fmt"
 	"sort"
+	"strings"
 )
 
 // ConfigFieldType 描述前端可动态渲染的配置字段类型。
@@ -94,6 +95,25 @@ func RedactSensitiveConfig(schema []ConfigField, config map[string]interface{}) 
 		if field.Type == ConfigFieldPassword {
 			if value, exists := out[field.Key]; exists && !isEmptyString(value) {
 				out[field.Key] = MaskedSecret
+			}
+		}
+	}
+	return out
+}
+
+// RedactUnknownConfig 当插件描述符缺失（如外部插件已被卸载）时，按键名特征对潜在敏感凭据脱敏。
+func RedactUnknownConfig(config map[string]interface{}) map[string]interface{} {
+	out := ApplyConfigDefaults(nil, config)
+	for key, value := range out {
+		lower := strings.ToLower(key)
+		if lower == "key" ||
+			strings.HasSuffix(lower, "key") ||
+			strings.Contains(lower, "password") ||
+			strings.Contains(lower, "secret") ||
+			strings.Contains(lower, "token") ||
+			strings.Contains(lower, "credential") {
+			if text, ok := value.(string); ok && text != "" {
+				out[key] = MaskedSecret
 			}
 		}
 	}

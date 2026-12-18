@@ -10,21 +10,21 @@ import (
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 
-	"github.com/jhzhang09/jetlinks-edge/internal/store"
+	"github.com/jhzhang09/jetlinks-edge/internal/auth"
 )
 
-// JWTAuth 校验请求头中的 JWT。
-func JWTAuth(s *store.Store) gin.HandlerFunc {
+// JWTAuth 校验请求头中的 JWT，并核验服务端 TokenVersion。
+func JWTAuth(authSvc *auth.Service) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		auth := c.GetHeader("Authorization")
-		if !strings.HasPrefix(auth, "Bearer ") {
-			c.AbortWithStatusJSON(401, gin.H{"error": "missing bearer token"})
+		header := c.GetHeader("Authorization")
+		if !strings.HasPrefix(header, "Bearer ") {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing bearer token"})
 			return
 		}
-		tk := strings.TrimPrefix(auth, "Bearer ")
-		claims, err := s.ParseToken(tk)
+		tk := strings.TrimPrefix(header, "Bearer ")
+		claims, err := authSvc.Authenticate(c.Request.Context(), tk)
 		if err != nil {
-			c.AbortWithStatusJSON(401, gin.H{"error": "invalid token"})
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid token"})
 			return
 		}
 		c.Set("claims", claims)
@@ -50,44 +50,61 @@ func RequireRole(roles ...string) gin.HandlerFunc {
 	}
 }
 
-// LoginRateLimit 按客户端地址限制登录尝试，降低默认入口遭受暴力破解的风险。
+// LoginRateLimit 按客户端地址限制登录尝试，避免并发请求绕过计数及缓存打满导致全局拒绝服务。
 func LoginRateLimit(maxAttempts int, window time.Duration) gin.HandlerFunc {
 	type attempt struct {
 		count int
 		reset time.Time
 	}
+	const maxTrackedClients = 4096
 	var mu sync.Mutex
 	attempts := make(map[string]attempt)
 	return func(c *gin.Context) {
 		now := time.Now()
 		key := c.ClientIP()
 		mu.Lock()
-		if len(attempts) >= 4096 {
-			for client, current := range attempts {
-				if !now.Before(current.reset) {
-					delete(attempts, client)
-				}
-			}
-		}
 		entry := attempts[key]
-		if entry.reset.IsZero() || !now.Before(entry.reset) {
-			entry = attempt{reset: now.Add(window)}
-		}
-		_, knownClient := attempts[key]
-		blocked := entry.count >= maxAttempts || !knownClient && len(attempts) >= 4096
+		blocked := !entry.reset.IsZero() && now.Before(entry.reset) && entry.count >= maxAttempts
 		mu.Unlock()
 		if blocked {
 			c.Header("Retry-After", "60")
 			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "too many login attempts"})
 			return
 		}
+
 		c.Next()
+
+		status := c.Writer.Status()
 		mu.Lock()
 		defer mu.Unlock()
-		if c.Writer.Status() == http.StatusUnauthorized {
-			entry.count++
-			attempts[key] = entry
-		} else if c.Writer.Status() < http.StatusBadRequest {
+		if status == http.StatusUnauthorized {
+			cur := attempts[key]
+			if cur.reset.IsZero() || !now.Before(cur.reset) {
+				cur = attempt{reset: now.Add(window)}
+			}
+			cur.count++
+			if _, exists := attempts[key]; !exists && len(attempts) >= maxTrackedClients {
+				for client, item := range attempts {
+					if !now.Before(item.reset) {
+						delete(attempts, client)
+					}
+				}
+				if len(attempts) >= maxTrackedClients {
+					var oldestClient string
+					var oldestReset time.Time
+					for client, item := range attempts {
+						if oldestClient == "" || item.reset.Before(oldestReset) {
+							oldestClient = client
+							oldestReset = item.reset
+						}
+					}
+					if oldestClient != "" {
+						delete(attempts, oldestClient)
+					}
+				}
+			}
+			attempts[key] = cur
+		} else if status < http.StatusBadRequest {
 			delete(attempts, key)
 		}
 	}
@@ -108,17 +125,22 @@ func SecurityHeaders() gin.HandlerFunc {
 // ZapLogger 简易访问日志。
 func ZapLogger(l *zap.Logger) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		start := zap.L()
+		log := l
+		if log == nil {
+			log = zap.L()
+		}
 		path := c.Request.URL.Path
 		if strings.HasPrefix(path, "/healthz") {
 			c.Next()
 			return
 		}
+		startedAt := time.Now()
 		c.Next()
-		start.Info("http",
+		log.Info("http",
 			zap.String("method", c.Request.Method),
 			zap.String("path", path),
 			zap.Int("status", c.Writer.Status()),
+			zap.Duration("latency", time.Since(startedAt)),
 			zap.String("client", c.ClientIP()),
 		)
 	}

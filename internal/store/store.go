@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	// SQLite 驱动使用 glebarez/sqlite（纯 Go 实现）。
@@ -20,15 +21,18 @@ import (
 	// 切换为 glebarez/sqlite 后可在 CGO_ENABLED=0 下完成交叉编译，
 	// 符合 scripts/build-bundle.sh 的零依赖打包要求。
 	"github.com/glebarez/sqlite"
-	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/bcrypt"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 
+	"github.com/jhzhang09/jetlinks-edge/internal/auth"
 	"github.com/jhzhang09/jetlinks-edge/internal/config"
 	"github.com/jhzhang09/jetlinks-edge/internal/core"
 )
+
+// ErrDuplicateTagName 表示同采集组下存在重名点位。
+var ErrDuplicateTagName = errors.New("tag name already exists in group")
 
 // User 用户表。
 type User struct {
@@ -36,6 +40,7 @@ type User struct {
 	Username     string    `gorm:"uniqueIndex;type:varchar(64)" json:"username"`
 	PasswordHash string    `gorm:"type:varchar(256)" json:"-"`
 	Role         string    `gorm:"type:varchar(32);default:'user'" json:"role"`
+	TokenVersion int       `gorm:"default:1" json:"-"`
 	CreatedAt    time.Time `json:"createdAt"`
 	UpdatedAt    time.Time `json:"updatedAt"`
 }
@@ -43,8 +48,10 @@ type User struct {
 // Store 是存储实现，对外暴露 gorm 风格的接口 + core.Store 接口。
 type Store struct {
 	db        *gorm.DB
+	mu        sync.Mutex
 	jwtSecret string
 	tokenTTL  time.Duration
+	authSvc   *auth.Service
 }
 
 // New 创建存储实例。
@@ -63,12 +70,28 @@ func New(cfg config.StorageConfig) (*Store, error) {
 	)
 	switch strings.ToLower(cfg.Driver) {
 	case "sqlite", "":
-		// 自动创建父目录
+		// 自动创建父目录（排除内存库 URI）
 		dir := filepath.Dir(cfg.DSN)
-		if dir != "" && dir != "." {
+		if dir != "" && dir != "." && !strings.HasPrefix(cfg.DSN, ":memory:") && !strings.HasPrefix(cfg.DSN, "file:") {
 			_ = os.MkdirAll(dir, 0755)
 		}
 		db, err = gorm.Open(sqlite.Open(cfg.DSN), gormCfg)
+		if err == nil {
+			if sqlDB, dbErr := db.DB(); dbErr == nil {
+				sqlDB.SetMaxOpenConns(1)
+				sqlDB.SetConnMaxLifetime(0)
+			}
+			for _, pragma := range []string{
+				"PRAGMA journal_mode=WAL;",
+				"PRAGMA busy_timeout=5000;",
+				"PRAGMA foreign_keys=ON;",
+				"PRAGMA synchronous=NORMAL;",
+			} {
+				if pErr := db.Exec(pragma).Error; pErr != nil {
+					return nil, fmt.Errorf("apply sqlite pragma %q: %w", pragma, pErr)
+				}
+			}
+		}
 	case "postgres", "postgresql":
 		db, err = gorm.Open(postgres.Open(cfg.DSN), gormCfg)
 	default:
@@ -80,10 +103,34 @@ func New(cfg config.StorageConfig) (*Store, error) {
 	return &Store{db: db}, nil
 }
 
+// Close 关闭底层数据库连接池。
+func (s *Store) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	sqlDB, err := s.db.DB()
+	if err != nil {
+		return err
+	}
+	return sqlDB.Close()
+}
+
 // SetAuthConfig 注入 JWT 签名密钥与有效期。
 func (s *Store) SetAuthConfig(secret string, tokenTTL time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.jwtSecret = secret
 	s.tokenTTL = tokenTTL
+	s.authSvc = auth.NewService(s, secret, tokenTTL, false)
+}
+
+func (s *Store) getAuthService() *auth.Service {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.authSvc == nil {
+		s.authSvc = auth.NewService(s, s.jwtSecret, s.tokenTTL, false)
+	}
+	return s.authSvc
 }
 
 // DB 暴露底层 gorm（用于 Web handler 直接查询）。
@@ -110,8 +157,8 @@ func (s *Store) Migrate() error {
 	return s.migrateNorthAppBindings()
 }
 
-// migrateNorthAppBindings 将旧 north_app_id 逗号列表幂等迁移到权威关系表。
-// 新数据库不再创建该旧列；已有列只读迁移，不再作为事实来源。
+// migrateNorthAppBindings 将旧 north_app_id 逗号列表幂等迁移到权威关系表并清空旧列。
+// 这样后续通过关系表解绑北向应用后，重启不会再从旧列复活已删除的绑定。
 func (s *Store) migrateNorthAppBindings() error {
 	if !s.db.Migrator().HasColumn("groups", "north_app_id") {
 		return nil
@@ -124,6 +171,9 @@ func (s *Store) migrateNorthAppBindings() error {
 	if err := s.db.Raw("SELECT id, north_app_id FROM groups WHERE north_app_id IS NOT NULL AND north_app_id <> ''").Scan(&groups).Error; err != nil {
 		return err
 	}
+	if len(groups) == 0 {
+		return nil
+	}
 	return s.db.Transaction(func(tx *gorm.DB) error {
 		for _, group := range groups {
 			for _, appID := range splitNorthAppIDs(group.NorthAppID) {
@@ -134,7 +184,7 @@ func (s *Store) migrateNorthAppBindings() error {
 				}
 			}
 		}
-		return nil
+		return tx.Exec("UPDATE groups SET north_app_id = '' WHERE north_app_id IS NOT NULL AND north_app_id <> ''").Error
 	})
 }
 
@@ -204,13 +254,15 @@ func (s *Store) runDataMigration() error {
 	return nil
 }
 
-// SeedDefaultUser 创建默认账号（若不存在）。
+// SeedDefaultUser 仅在用户表为空时创建默认账号。
 func (s *Store) SeedDefaultUser(username, password string) error {
 	if username == "" {
 		return nil
 	}
 	var count int64
-	s.db.Model(&User{}).Where("username = ?", username).Count(&count)
+	if err := s.db.Model(&User{}).Count(&count).Error; err != nil {
+		return err
+	}
 	if count > 0 {
 		return nil
 	}
@@ -223,6 +275,7 @@ func (s *Store) SeedDefaultUser(username, password string) error {
 		Username:     username,
 		PasswordHash: string(hash),
 		Role:         "admin",
+		TokenVersion: 1,
 		CreatedAt:    time.Now(),
 		UpdatedAt:    time.Now(),
 	}).Error
@@ -230,14 +283,29 @@ func (s *Store) SeedDefaultUser(username, password string) error {
 
 // ============ core.Store 实现 ============
 
-func (s *Store) PopulateGroupDriver(g *core.Group) {
+// PopulateGroupDriver 按采集组引用的南向连接填充运行时 Driver 字段。
+func (s *Store) PopulateGroupDriver(g *core.Group) error {
 	if g == nil || g.ConnectionID == "" {
-		return
+		return nil
 	}
 	var conn core.Connection
-	if err := s.db.First(&conn, "id = ?", g.ConnectionID).Error; err == nil {
-		g.Driver = conn.Driver
+	if err := s.db.First(&conn, "id = ?", g.ConnectionID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		return err
 	}
+	g.Driver = conn.Driver
+	return nil
+}
+
+// HasGroupsByConnection 返回是否存在依赖指定南向连接的采集组。
+func (s *Store) HasGroupsByConnection(ctx context.Context, connID string) (bool, error) {
+	var count int64
+	if err := s.db.WithContext(ctx).Model(&core.Group{}).Where("connection_id = ?", connID).Count(&count).Error; err != nil {
+		return false, err
+	}
+	return count > 0, nil
 }
 
 func (s *Store) ListGroups(ctx context.Context) ([]*core.Group, error) {
@@ -257,10 +325,11 @@ func (s *Store) ListGroups(ctx context.Context) ([]*core.Group, error) {
 	connMap := make(map[string]string)
 	if len(connIDs) > 0 {
 		var conns []core.Connection
-		if err := s.db.WithContext(ctx).Where("id IN ?", connIDs).Find(&conns).Error; err == nil {
-			for _, c := range conns {
-				connMap[c.ID] = c.Driver
-			}
+		if err := s.db.WithContext(ctx).Where("id IN ?", connIDs).Find(&conns).Error; err != nil {
+			return nil, err
+		}
+		for _, c := range conns {
+			connMap[c.ID] = c.Driver
 		}
 	}
 	out := make([]*core.Group, 0, len(gs))
@@ -294,10 +363,11 @@ func (s *Store) ListEnabledGroups(ctx context.Context) ([]*core.Group, error) {
 	connMap := make(map[string]string)
 	if len(connIDs) > 0 {
 		var conns []core.Connection
-		if err := s.db.WithContext(ctx).Where("id IN ?", connIDs).Find(&conns).Error; err == nil {
-			for _, c := range conns {
-				connMap[c.ID] = c.Driver
-			}
+		if err := s.db.WithContext(ctx).Where("id IN ?", connIDs).Find(&conns).Error; err != nil {
+			return nil, err
+		}
+		for _, c := range conns {
+			connMap[c.ID] = c.Driver
 		}
 	}
 	out := make([]*core.Group, 0, len(gs))
@@ -331,7 +401,9 @@ func (s *Store) GetGroup(ctx context.Context, id string) (*core.Group, error) {
 	}
 	g = groups[0]
 	g.Interval = time.Duration(g.IntervalMs) * time.Millisecond
-	s.PopulateGroupDriver(&g)
+	if err := s.PopulateGroupDriver(&g); err != nil {
+		return nil, err
+	}
 	return &g, nil
 }
 
@@ -396,7 +468,20 @@ func (s *Store) SaveTag(ctx context.Context, t *core.Tag) error {
 	if err := t.MarshalConfig(); err != nil {
 		return err
 	}
-	return s.db.WithContext(ctx).Save(t).Error
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if t.Name != "" {
+			var dup int64
+			if err := tx.Model(&core.Tag{}).
+				Where("group_id = ? AND name = ? AND id <> ?", t.GroupID, t.Name, t.ID).
+				Count(&dup).Error; err != nil {
+				return err
+			}
+			if dup > 0 {
+				return ErrDuplicateTagName
+			}
+		}
+		return tx.Save(t).Error
+	})
 }
 
 func (s *Store) DeleteTag(ctx context.Context, id string) error {
@@ -565,83 +650,101 @@ func (s *Store) populateGroupBindings(ctx context.Context, groups []core.Group) 
 	return nil
 }
 
-// ============ 鉴权 ============
+// ============ 鉴权仓储与兼容封装 ============
 
-// Claims JWT 负载。
-type Claims struct {
-	UserID   string `json:"uid"`
-	Username string `json:"username"`
-	Role     string `json:"role"`
-	jwt.RegisteredClaims
+// Claims 保留类型别名，实际实现已拆分至 internal/auth。
+type Claims = auth.Claims
+
+func toAuthUser(u *User) *auth.User {
+	if u == nil {
+		return nil
+	}
+	return &auth.User{
+		ID:           u.ID,
+		Username:     u.Username,
+		PasswordHash: u.PasswordHash,
+		Role:         u.Role,
+		TokenVersion: u.TokenVersion,
+		CreatedAt:    u.CreatedAt,
+		UpdatedAt:    u.UpdatedAt,
+	}
 }
 
-// Login 登录。
-func (s *Store) Login(username, password string) (string, *User, error) {
+func fromAuthUser(u *auth.User) *User {
+	if u == nil {
+		return nil
+	}
+	return &User{
+		ID:           u.ID,
+		Username:     u.Username,
+		PasswordHash: u.PasswordHash,
+		Role:         u.Role,
+		TokenVersion: u.TokenVersion,
+		CreatedAt:    u.CreatedAt,
+		UpdatedAt:    u.UpdatedAt,
+	}
+}
+
+// GetUserByUsername 按用户名查询用户（实现 auth.UserStore）。
+func (s *Store) GetUserByUsername(ctx context.Context, username string) (*auth.User, error) {
 	var u User
-	if err := s.db.Where("username = ?", username).First(&u).Error; err != nil {
-		return "", nil, errors.New("invalid username or password")
+	if err := s.db.WithContext(ctx).Where("username = ?", username).First(&u).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
 	}
-	if err := bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(password)); err != nil {
-		return "", nil, errors.New("invalid username or password")
+	return toAuthUser(&u), nil
+}
+
+// GetUserByID 按 ID 查询用户（实现 auth.UserStore）。
+func (s *Store) GetUserByID(ctx context.Context, id string) (*auth.User, error) {
+	var u User
+	if err := s.db.WithContext(ctx).First(&u, "id = ?", id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
 	}
-	ttl := s.tokenTTL
-	if ttl <= 0 {
-		ttl = 24 * time.Hour
-	}
-	claims := Claims{
-		UserID:   u.ID,
-		Username: u.Username,
-		Role:     u.Role,
-		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(ttl)),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
-		},
-	}
-	tk := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	token, err := tk.SignedString([]byte(s.jwtSecret))
+	return toAuthUser(&u), nil
+}
+
+// UpdateUserPassword 更新密码哈希并递增 TokenVersion 使旧令牌失效。
+func (s *Store) UpdateUserPassword(ctx context.Context, userID, passwordHash string) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var u User
+		if err := tx.First(&u, "id = ?", userID).Error; err != nil {
+			return err
+		}
+		nextVersion := u.TokenVersion + 1
+		if nextVersion < 2 {
+			nextVersion = 2
+		}
+		return tx.Model(&User{}).Where("id = ?", userID).Updates(map[string]interface{}{
+			"password_hash": passwordHash,
+			"token_version": nextVersion,
+			"updated_at":    time.Now(),
+		}).Error
+	})
+}
+
+// Login 登录（兼容旧调用方，内部委托 auth.Service）。
+func (s *Store) Login(username, password string) (string, *User, error) {
+	tk, u, err := s.getAuthService().Login(context.Background(), username, password)
 	if err != nil {
 		return "", nil, err
 	}
-	return token, &u, nil
+	return tk, fromAuthUser(u), nil
 }
 
-// ParseToken 解析 JWT。
+// ParseToken 解析 JWT（兼容旧调用方）。
 func (s *Store) ParseToken(tokenStr string) (*Claims, error) {
-	tk, err := jwt.ParseWithClaims(tokenStr, &Claims{}, func(t *jwt.Token) (interface{}, error) {
-		if t.Method.Alg() != jwt.SigningMethodHS256.Alg() {
-			return nil, fmt.Errorf("unexpected signing method: %s", t.Method.Alg())
-		}
-		return []byte(s.jwtSecret), nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	if c, ok := tk.Claims.(*Claims); ok && tk.Valid {
-		return c, nil
-	}
-	return nil, errors.New("invalid token")
+	return s.getAuthService().ParseToken(tokenStr)
 }
 
-// ChangePassword 修改用户密码。
-// @author jhzhang
-// @date 2026-06-13
+// ChangePassword 修改用户密码（兼容旧调用方）。
 func (s *Store) ChangePassword(userID, oldPassword, newPassword string) error {
-	var u User
-	if err := s.db.First(&u, "id = ?", userID).Error; err != nil {
-		return errors.New("user not found")
-	}
-	// 验证旧密码是否匹配
-	if err := bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(oldPassword)); err != nil {
-		return errors.New("invalid old password")
-	}
-	// 生成新密码哈希值
-	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
-	if err != nil {
-		return err
-	}
-	u.PasswordHash = string(hash)
-	u.UpdatedAt = time.Now()
-	return s.db.Save(&u).Error
+	return s.getAuthService().ChangePassword(context.Background(), userID, oldPassword, newPassword)
 }
 
 // ============ Connection 实现 ============

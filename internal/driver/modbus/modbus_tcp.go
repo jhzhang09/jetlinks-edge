@@ -14,9 +14,12 @@ package modbus
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -97,11 +100,12 @@ func Descriptor() core.ExtensionDescriptor {
 		},
 		TagSchema: []core.ConfigField{
 			{Key: "address", Label: "地址", Type: core.ConfigFieldText, Required: true, DefaultValue: "40001", Placeholder: "40001"},
-			{Key: "byteOrder", Label: "字节序", Type: core.ConfigFieldSelect, Required: true, DefaultValue: "AB", Options: []core.ConfigOption{
-				{Label: "AB", Value: "AB"}, {Label: "BA", Value: "BA"}, {Label: "ABCD", Value: "ABCD"},
-				{Label: "BADC", Value: "BADC"}, {Label: "CDAB", Value: "CDAB"}, {Label: "DCBA", Value: "DCBA"},
+			{Key: "byteOrder", Label: "字节序", Type: core.ConfigFieldSelect, Required: false, DefaultValue: "", Options: []core.ConfigOption{
+				{Label: "AB", Value: "AB"}, {Label: "BA", Value: "BA"},
+				{Label: "ABCD", Value: "ABCD"}, {Label: "BADC", Value: "BADC"}, {Label: "CDAB", Value: "CDAB"}, {Label: "DCBA", Value: "DCBA"},
+				{Label: "ABCDEFGH", Value: "ABCDEFGH"}, {Label: "HGFEDCBA", Value: "HGFEDCBA"}, {Label: "GHEFCDAB", Value: "GHEFCDAB"}, {Label: "BADCFEHG", Value: "BADCFEHG"},
 			}},
-			{Key: "bit", Label: "位", Type: core.ConfigFieldNumber, DefaultValue: 0, Min: numberPointer(0), Max: numberPointer(15)},
+			{Key: "bit", Label: "位", Type: core.ConfigFieldNumber, Min: numberPointer(0), Max: numberPointer(15), Placeholder: "0-15 (可选)"},
 			{Key: "length", Label: "长度(寄存器数)", Type: core.ConfigFieldNumber, DefaultValue: 1, Min: numberPointer(1), Max: numberPointer(100), Description: "读取 String/Bytes 类型时的寄存器个数（每个寄存器占2字节）"},
 		},
 	}
@@ -207,9 +211,11 @@ func (d *driverImpl) Connect(ctx context.Context) error {
 	client := d.client
 	d.mu.Unlock()
 
-	if err := client.Connect(); err != nil {
+	if err := client.ConnectContext(ctx); err != nil {
 		d.mu.Lock()
-		d.nextConnect = time.Now().Add(d.reconnectDelay)
+		if ctx == nil || ctx.Err() == nil {
+			d.nextConnect = time.Now().Add(d.reconnectDelay)
+		}
 		d.lastError = err.Error()
 		d.lastTime = time.Now()
 		d.mu.Unlock()
@@ -257,7 +263,7 @@ func (d *driverImpl) Status() core.DriverStatus {
 }
 
 // ReadTags 读取一组点位。
-// 把传入的 tags 按区域分组后合并为若干次批量请求，再把结果映射回原顺序。
+// 把传入的 tags 按 (unitId, area) 分组后合并为若干次批量请求，再把结果映射回原顺序。
 func (d *driverImpl) ReadTags(ctx context.Context, tags []core.Tag) ([]core.TagValue, error) {
 	out := make([]core.TagValue, len(tags))
 	for i, tag := range tags {
@@ -268,17 +274,10 @@ func (d *driverImpl) ReadTags(ctx context.Context, tags []core.Tag) ([]core.TagV
 		}
 	}
 
-	unitID := d.cfg.UnitID
-	if len(tags) > 0 {
-		for _, t := range tags {
-			if uVal, ok := asInt(t.Config["unitId"]); ok {
-				unitID = byte(uVal)
-				break
-			}
-		}
+	groups := d.groupByUnitArea(tags, out)
+	if len(groups) == 0 {
+		return out, nil
 	}
-
-	groups := groupByArea(tags, out)
 
 	d.mu.Lock()
 	c := d.client
@@ -307,26 +306,61 @@ func (d *driverImpl) ReadTags(ctx context.Context, tags []core.Tag) ([]core.TagV
 		return out, nil
 	}
 
-	for _, g := range groups {
-		d.readGroup(ctx, c, unitID, g, tags, out)
+	keys := make([]unitAreaKey, 0, len(groups))
+	for k := range groups {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].unitID != keys[j].unitID {
+			return keys[i].unitID < keys[j].unitID
+		}
+		return keys[i].area < keys[j].area
+	})
+
+	var transportErr error
+	for _, k := range keys {
+		g := groups[k]
+		if transportErr != nil {
+			for _, item := range g.items {
+				out[item.tagIdx].Quality = core.QualityBad
+				out[item.tagIdx].Error = transportErr.Error()
+			}
+			continue
+		}
+		if err := d.readGroup(ctx, c, g, tags, out); err != nil {
+			transportErr = err
+		}
 	}
 	return out, nil
 }
 
-func (d *driverImpl) readGroup(_ context.Context, c *modbuslib.TCPClient, unitID byte, g readGroup, allTags []core.Tag, out []core.TagValue) {
+func (d *driverImpl) readGroup(ctx context.Context, c *modbuslib.TCPClient, g readGroup, allTags []core.Tag, out []core.TagValue) error {
 	items := g.items
 	sortByOffset(items)
-	for _, span := range mergeSpans(items) {
-		if err := d.readSpan(c, unitID, g.area, span, allTags, out); err != nil {
-			for _, item := range span.items {
-				out[item.tagIdx].Quality = core.QualityBad
-				out[item.tagIdx].Error = err.Error()
+	spans := mergeSpans(items)
+	for i, span := range spans {
+		err := d.readSpan(ctx, c, g.unitID, g.area, span, allTags, out)
+		if err == nil {
+			continue
+		}
+		for _, item := range span.items {
+			out[item.tagIdx].Quality = core.QualityBad
+			out[item.tagIdx].Error = err.Error()
+		}
+		if !isProtocolException(err) {
+			for _, rem := range spans[i+1:] {
+				for _, item := range rem.items {
+					out[item.tagIdx].Quality = core.QualityBad
+					out[item.tagIdx].Error = err.Error()
+				}
 			}
+			return err
 		}
 	}
+	return nil
 }
 
-func (d *driverImpl) readSpan(c *modbuslib.TCPClient, unitID byte, area modbuslib.Area, span readSpan, allTags []core.Tag, out []core.TagValue) error {
+func (d *driverImpl) readSpan(ctx context.Context, c *modbuslib.TCPClient, unitID byte, area modbuslib.Area, span readSpan, allTags []core.Tag, out []core.TagValue) error {
 	length := span.end - span.start + 1
 	var (
 		raw []byte
@@ -334,18 +368,18 @@ func (d *driverImpl) readSpan(c *modbuslib.TCPClient, unitID byte, area modbusli
 	)
 	switch area {
 	case modbuslib.AreaCoil:
-		raw, err = c.ReadCoilsWithSlaveID(unitID, span.start, length)
+		raw, err = c.ReadCoilsWithSlaveIDContext(ctx, unitID, span.start, length)
 	case modbuslib.AreaDiscreteInput:
-		raw, err = c.ReadDiscreteInputsWithSlaveID(unitID, span.start, length)
+		raw, err = c.ReadDiscreteInputsWithSlaveIDContext(ctx, unitID, span.start, length)
 	case modbuslib.AreaInputRegister:
-		raw, err = c.ReadInputRegistersWithSlaveID(unitID, span.start, length)
+		raw, err = c.ReadInputRegistersWithSlaveIDContext(ctx, unitID, span.start, length)
 	case modbuslib.AreaHolding:
-		raw, err = c.ReadHoldingRegistersWithSlaveID(unitID, span.start, length)
+		raw, err = c.ReadHoldingRegistersWithSlaveIDContext(ctx, unitID, span.start, length)
 	default:
 		return fmt.Errorf("unsupported area: %d", area)
 	}
 	if err != nil {
-		d.incErr(err)
+		d.recordIOError(ctx, c, err)
 		return err
 	}
 	d.incOK(area)
@@ -366,8 +400,7 @@ func decodeOne(t core.Tag, area modbuslib.Area, raw []byte, startInSpan, length 
 	}
 	switch area {
 	case modbuslib.AreaCoil, modbuslib.AreaDiscreteInput:
-		// 纠正合并读取时的位偏移计算：线圈单位是 bit，直接使用偏移值，绝不能乘以 8
-		bit := uint(startInSpan) + uint(t.Bit)
+		bit := uint(startInSpan)
 		if bit/8 >= uint(len(raw)) {
 			out.Quality = core.QualityBad
 			out.Error = "bit out of range"
@@ -384,7 +417,34 @@ func decodeOne(t core.Tag, area modbuslib.Area, raw []byte, startInSpan, length 
 			return out
 		}
 		slice := raw[off : off+regBytes]
-		v, err := decodeByType(t.Type, slice, t.ByteOrder)
+		order := effectiveByteOrder(t.Type, t.ByteOrder)
+		if t.Type == core.TypeBool {
+			regVal, err := modbuslib.DecodeBytes(slice, order, true, false)
+			if err != nil {
+				out.Quality = core.QualityBad
+				out.Error = err.Error()
+				return out
+			}
+			u16, ok := regVal.(uint16)
+			if !ok {
+				out.Quality = core.QualityBad
+				out.Error = "invalid register bool value"
+				return out
+			}
+			bitIdx, hasBit, err := resolveTagBit(t)
+			if err != nil {
+				out.Quality = core.QualityBad
+				out.Error = err.Error()
+				return out
+			}
+			if hasBit {
+				out.Value = ((u16 >> uint(bitIdx)) & 0x01) == 1
+			} else {
+				out.Value = u16 != 0
+			}
+			return out
+		}
+		v, err := decodeByType(t.Type, slice, order)
 		if err != nil {
 			out.Quality = core.QualityBad
 			out.Error = err.Error()
@@ -421,13 +481,51 @@ func applyDecimal(v interface{}, decimal float64) interface{} {
 	return v
 }
 
+func invertDecimal(v interface{}, decimal float64) interface{} {
+	if decimal == 0 || decimal == 1 {
+		return v
+	}
+	if f, ok := toFloat64Local(v); ok {
+		return f / decimal
+	}
+	return v
+}
+
+func toFloat64Local(v interface{}) (float64, bool) {
+	switch x := v.(type) {
+	case int:
+		return float64(x), true
+	case int8:
+		return float64(x), true
+	case int16:
+		return float64(x), true
+	case int32:
+		return float64(x), true
+	case int64:
+		return float64(x), true
+	case uint:
+		return float64(x), true
+	case uint8:
+		return float64(x), true
+	case uint16:
+		return float64(x), true
+	case uint32:
+		return float64(x), true
+	case uint64:
+		return float64(x), true
+	case float32:
+		return float64(x), true
+	case float64:
+		return x, true
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(x), 64)
+		return f, err == nil
+	}
+	return 0, false
+}
+
 func decodeByType(typ core.DataType, data []byte, order string) (interface{}, error) {
 	switch typ {
-	case core.TypeBool:
-		if len(data) < 2 {
-			return false, nil
-		}
-		return data[1] != 0, nil
 	case core.TypeInt16:
 		return modbuslib.DecodeBytes(data, order, false, false)
 	case core.TypeUInt16:
@@ -445,13 +543,53 @@ func decodeByType(typ core.DataType, data []byte, order string) (interface{}, er
 	case core.TypeFloat64:
 		return modbuslib.DecodeBytes(data, order, false, true)
 	case core.TypeString:
-		return string(data), nil
+		return strings.TrimRight(string(data), "\x00"), nil
 	case core.TypeBytes:
 		out := make([]byte, len(data))
 		copy(out, data)
 		return out, nil
 	}
 	return nil, fmt.Errorf("unsupported type: %s", typ)
+}
+
+func effectiveByteOrder(typ core.DataType, configured string) string {
+	trimmed := strings.ToUpper(strings.TrimSpace(configured))
+	if trimmed != "" {
+		return trimmed
+	}
+	switch typ {
+	case core.TypeBool, core.TypeInt16, core.TypeUInt16:
+		return "AB"
+	case core.TypeInt32, core.TypeUInt32, core.TypeFloat32:
+		return "ABCD"
+	case core.TypeInt64, core.TypeUInt64, core.TypeFloat64:
+		return "ABCDEFGH"
+	default:
+		return ""
+	}
+}
+
+func resolveTagBit(t core.Tag) (int, bool, error) {
+	if t.Config != nil {
+		if raw, exists := t.Config["bit"]; exists && raw != nil {
+			if s, isStr := raw.(string); isStr && strings.TrimSpace(s) == "" {
+				// empty string means unset
+			} else {
+				b, ok := asInt(raw)
+				if !ok || b < 0 || b > 15 {
+					return 0, false, fmt.Errorf("modbus: invalid bit index %v (must be 0..15)", raw)
+				}
+				return b, true, nil
+			}
+		}
+	}
+	if t.Bit != 0 {
+		if t.Bit < 0 || t.Bit > 15 {
+			return 0, false, fmt.Errorf("modbus: invalid bit index %d (must be 0..15)", t.Bit)
+		}
+		return t.Bit, true, nil
+	}
+	return 0, false, nil
 }
 
 // WriteTag 写单个点位。
@@ -470,6 +608,9 @@ func (d *driverImpl) WriteTag(ctx context.Context, t core.Tag, value interface{}
 		c = d.client
 		d.mu.Unlock()
 	}
+	if c == nil {
+		return errors.New("modbus: not connected")
+	}
 	addr, err := modbuslib.ParseAddress(string(t.Address))
 	if err != nil {
 		return err
@@ -478,45 +619,130 @@ func (d *driverImpl) WriteTag(ctx context.Context, t core.Tag, value interface{}
 		return fmt.Errorf("address %s is read-only", t.Address)
 	}
 
-	unitID := d.cfg.UnitID
-	if uVal, ok := asInt(t.Config["unitId"]); ok {
-		unitID = byte(uVal)
+	unitID, err := d.tagUnitID(t)
+	if err != nil {
+		return err
 	}
 
-	return d.writeOne(c, unitID, addr, t, value)
+	return d.writeOne(ctx, c, unitID, addr, t, value)
 }
 
-func (d *driverImpl) writeOne(c *modbuslib.TCPClient, unitID byte, addr modbuslib.Address, t core.Tag, value interface{}) error {
+func (d *driverImpl) writeOne(ctx context.Context, c *modbuslib.TCPClient, unitID byte, addr modbuslib.Address, t core.Tag, value interface{}) error {
 	switch addr.Area {
 	case modbuslib.AreaCoil:
-		b, _ := toBool(value)
+		b, ok := toBool(value)
+		if !ok {
+			return fmt.Errorf("cannot convert %T to coil bool", value)
+		}
 		var u uint16
 		if b {
 			u = 0xFF00
 		}
-		if err := c.WriteSingleCoilWithSlaveID(unitID, addr.Offset, u); err != nil {
-			d.incErr(err)
+		if err := c.WriteSingleCoilWithSlaveIDContext(ctx, unitID, addr.Offset, u); err != nil {
+			d.recordIOError(ctx, c, err)
 			return err
 		}
 	case modbuslib.AreaHolding:
-		size, isFloat, isUnsigned, err := typeMeta(t.Type)
-		if err != nil {
-			return err
-		}
-		bs, err := modbuslib.EncodeBytes(value, t.ByteOrder, isUnsigned, isFloat, size)
-		if err != nil {
-			return err
-		}
-		if size <= 2 {
-			if err := c.WriteSingleRegisterWithSlaveID(unitID, addr.Offset, binaryBigEndianU16(bs)); err != nil {
-				d.incErr(err)
+		order := effectiveByteOrder(t.Type, t.ByteOrder)
+		switch t.Type {
+		case core.TypeBool:
+			b, ok := toBool(value)
+			if !ok {
+				return fmt.Errorf("cannot convert %T to bool", value)
+			}
+			bitIdx, hasBit, err := resolveTagBit(t)
+			if err != nil {
 				return err
 			}
-		} else {
-			regs := bytesToU16(bs)
-			if err := c.WriteMultipleRegistersWithSlaveID(unitID, addr.Offset, regs); err != nil {
-				d.incErr(err)
+			var regVal uint16
+			if hasBit {
+				curRaw, err := c.ReadHoldingRegistersWithSlaveIDContext(ctx, unitID, addr.Offset, 1)
+				if err != nil {
+					d.recordIOError(ctx, c, err)
+					return err
+				}
+				decoded, err := modbuslib.DecodeBytes(curRaw, order, true, false)
+				if err != nil {
+					return err
+				}
+				curU16, _ := decoded.(uint16)
+				if b {
+					regVal = curU16 | (1 << uint(bitIdx))
+				} else {
+					regVal = curU16 &^ (1 << uint(bitIdx))
+				}
+			} else if b {
+				regVal = 1
+			}
+			bs, err := modbuslib.EncodeBytes(regVal, order, true, false, 2)
+			if err != nil {
 				return err
+			}
+			if err := c.WriteSingleRegisterWithSlaveIDContext(ctx, unitID, addr.Offset, binaryBigEndianU16(bs)); err != nil {
+				d.recordIOError(ctx, c, err)
+				return err
+			}
+		case core.TypeString:
+			s, ok := value.(string)
+			if !ok {
+				s = fmt.Sprintf("%v", value)
+			}
+			nBytes := int(registerCount(t)) * 2
+			buf := make([]byte, nBytes)
+			copy(buf, []byte(s))
+			regs := bytesToU16(buf)
+			if len(regs) == 1 {
+				if err := c.WriteSingleRegisterWithSlaveIDContext(ctx, unitID, addr.Offset, regs[0]); err != nil {
+					d.recordIOError(ctx, c, err)
+					return err
+				}
+			} else {
+				if err := c.WriteMultipleRegistersWithSlaveIDContext(ctx, unitID, addr.Offset, regs); err != nil {
+					d.recordIOError(ctx, c, err)
+					return err
+				}
+			}
+		case core.TypeBytes:
+			rawBytes, err := toBytes(value)
+			if err != nil {
+				return err
+			}
+			nBytes := int(registerCount(t)) * 2
+			buf := make([]byte, nBytes)
+			copy(buf, rawBytes)
+			regs := bytesToU16(buf)
+			if len(regs) == 1 {
+				if err := c.WriteSingleRegisterWithSlaveIDContext(ctx, unitID, addr.Offset, regs[0]); err != nil {
+					d.recordIOError(ctx, c, err)
+					return err
+				}
+			} else {
+				if err := c.WriteMultipleRegistersWithSlaveIDContext(ctx, unitID, addr.Offset, regs); err != nil {
+					d.recordIOError(ctx, c, err)
+					return err
+				}
+			}
+		default:
+			size, isFloat, isUnsigned, err := typeMeta(t.Type)
+			if err != nil {
+				return err
+			}
+			writeVal := invertDecimal(value, t.Decimal)
+			bs, err := modbuslib.EncodeBytes(writeVal, order, isUnsigned, isFloat, size)
+			if err != nil {
+				return err
+			}
+			if size <= 2 {
+				if err := c.WriteSingleRegisterWithSlaveIDContext(ctx, unitID, addr.Offset, binaryBigEndianU16(bs)); err != nil {
+					d.recordIOError(ctx, c, err)
+					return err
+				}
+			} else {
+				regs := bytesToU16(bs)
+				if err := c.WriteMultipleRegistersWithSlaveIDContext(ctx, unitID, addr.Offset, regs); err != nil {
+					d.recordIOError(ctx, c, err)
+					return err
+				}
 			}
 		}
 	default:
@@ -532,6 +758,8 @@ func toBool(v interface{}) (bool, bool) {
 		return x, true
 	case int:
 		return x != 0, true
+	case int16:
+		return x != 0, true
 	case int32:
 		return x != 0, true
 	case int64:
@@ -540,12 +768,41 @@ func toBool(v interface{}) (bool, bool) {
 		return x != 0, true
 	case uint32:
 		return x != 0, true
+	case uint64:
+		return x != 0, true
 	case float32:
 		return x != 0, true
 	case float64:
 		return x != 0, true
+	case string:
+		s := strings.ToLower(strings.TrimSpace(x))
+		switch s {
+		case "1", "true", "on", "yes":
+			return true, true
+		case "0", "false", "off", "no":
+			return false, true
+		}
 	}
 	return false, false
+}
+
+func toBytes(v interface{}) ([]byte, error) {
+	switch x := v.(type) {
+	case []byte:
+		out := make([]byte, len(x))
+		copy(out, x)
+		return out, nil
+	case string:
+		clean := strings.ReplaceAll(strings.TrimSpace(x), " ", "")
+		clean = strings.TrimPrefix(clean, "0x")
+		clean = strings.TrimPrefix(clean, "0X")
+		if b, err := hex.DecodeString(clean); err == nil {
+			return b, nil
+		}
+		return []byte(x), nil
+	default:
+		return nil, fmt.Errorf("cannot convert %T to bytes", v)
+	}
 }
 
 func typeMeta(t core.DataType) (int, bool, bool, error) {
@@ -562,9 +819,15 @@ func typeMeta(t core.DataType) (int, bool, bool, error) {
 	return 0, false, false, fmt.Errorf("unsupported write type: %s", t)
 }
 
+type unitAreaKey struct {
+	unitID byte
+	area   modbuslib.Area
+}
+
 type readGroup struct {
-	area  modbuslib.Area
-	items []readItem
+	unitID byte
+	area   modbuslib.Area
+	items  []readItem
 }
 
 type readItem struct {
@@ -580,10 +843,32 @@ type readSpan struct {
 	items []readItem
 }
 
-func groupByArea(tags []core.Tag, out []core.TagValue) map[modbuslib.Area]readGroup {
-	groups := map[modbuslib.Area]readGroup{}
+func (d *driverImpl) tagUnitID(t core.Tag) (byte, error) {
+	if t.Config != nil {
+		if raw, ok := t.Config["unitId"]; ok && raw != nil {
+			if s, isStr := raw.(string); isStr && strings.TrimSpace(s) == "" {
+				return d.cfg.UnitID, nil
+			}
+			uVal, ok := asInt(raw)
+			if !ok || uVal < 0 || uVal > 255 {
+				return 0, fmt.Errorf("modbus: invalid unitId %v (must be 0..255)", raw)
+			}
+			return byte(uVal), nil
+		}
+	}
+	return d.cfg.UnitID, nil
+}
+
+func (d *driverImpl) groupByUnitArea(tags []core.Tag, out []core.TagValue) map[unitAreaKey]readGroup {
+	groups := map[unitAreaKey]readGroup{}
 	for i, t := range tags {
 		if t.Access == core.AccessWO {
+			continue
+		}
+		unitID, err := d.tagUnitID(t)
+		if err != nil {
+			out[i].Quality = core.QualityBad
+			out[i].Error = err.Error()
 			continue
 		}
 		addr, err := modbuslib.ParseAddress(string(t.Address))
@@ -593,14 +878,16 @@ func groupByArea(tags []core.Tag, out []core.TagValue) map[modbuslib.Area]readGr
 			continue
 		}
 		length := registerCount(t)
-		g := groups[addr.Area]
+		key := unitAreaKey{unitID: unitID, area: addr.Area}
+		g := groups[key]
+		g.unitID = unitID
 		g.area = addr.Area
 		g.items = append(g.items, readItem{
 			tagIdx: i,
 			offset: addr.Offset,
 			length: length,
 		})
-		groups[addr.Area] = g
+		groups[key] = g
 	}
 	return groups
 }
@@ -634,7 +921,7 @@ func asInt(v interface{}) (int, bool) {
 	case float64:
 		return int(x), true
 	case string:
-		if i, err := strconv.Atoi(x); err == nil {
+		if i, err := strconv.Atoi(strings.TrimSpace(x)); err == nil {
 			return i, true
 		}
 	}
@@ -682,6 +969,37 @@ func finalizeSpan(s *readSpan) {
 	for i := range s.items {
 		s.items[i].startInSpan = s.items[i].offset - s.start
 	}
+}
+
+func isProtocolException(err error) bool {
+	var exc *modbuslib.ExceptionError
+	return errors.As(err, &exc)
+}
+
+func (d *driverImpl) recordIOError(ctx context.Context, c *modbuslib.TCPClient, err error) {
+	if isProtocolException(err) {
+		d.mu.Lock()
+		d.stats["err.exception"]++
+		d.stats["err"]++
+		d.lastError = err.Error()
+		d.lastTime = time.Now()
+		d.mu.Unlock()
+		return
+	}
+	d.mu.Lock()
+	d.stats["err"]++
+	d.lastError = err.Error()
+	d.lastTime = time.Now()
+	if ctx == nil || ctx.Err() == nil {
+		if c != nil {
+			_ = c.Close()
+		}
+		if d.client == c {
+			d.client = nil
+		}
+		d.nextConnect = time.Now().Add(d.reconnectDelay)
+	}
+	d.mu.Unlock()
 }
 
 func (d *driverImpl) incOK(area modbuslib.Area) {

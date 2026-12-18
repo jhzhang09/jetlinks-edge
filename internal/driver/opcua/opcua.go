@@ -11,8 +11,12 @@ package opcua
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -42,11 +46,13 @@ type driverImpl struct {
 // OPCUAConfig 驱动连接参数配置结构。
 type OPCUAConfig struct {
 	Endpoint string        `json:"endpoint"`
-	Policy   string        `json:"policy"` // None, Basic256Sha256, Basic128Rsa15
-	Mode     string        `json:"mode"`   // None, Sign, SignAndEncrypt
-	Auth     string        `json:"auth"`   // Anonymous, Username
-	Username string        `json:"username"`
-	Password string        `json:"password"`
+	Policy   string        `json:"policy"`   // None, Basic256Sha256, Basic128Rsa15
+	Mode     string        `json:"mode"`     // None, Sign, SignAndEncrypt
+	Auth     string        `json:"auth"`     // Anonymous, Username
+	Username string        `json:"username"` // Username auth user
+	Password string        `json:"password"` // Username auth password
+	CertFile string        `json:"certFile"` // Client X.509 cert PEM/DER path
+	KeyFile  string        `json:"keyFile"`  // Client private key PEM path
 	Timeout  time.Duration `json:"timeout"`
 }
 
@@ -102,6 +108,8 @@ func Descriptor() core.ExtensionDescriptor {
 			}},
 			{Key: "username", Label: "用户名", Type: core.ConfigFieldText, Required: false},
 			{Key: "password", Label: "密码", Type: core.ConfigFieldPassword, Required: false},
+			{Key: "certFile", Label: "客户端证书路径", Type: core.ConfigFieldText, Required: false, Placeholder: "/etc/jetlinks-edge/opcua-cert.pem"},
+			{Key: "keyFile", Label: "客户端私钥路径", Type: core.ConfigFieldText, Required: false, Placeholder: "/etc/jetlinks-edge/opcua-key.pem"},
 			{Key: "timeout", Label: "请求超时", Type: core.ConfigFieldText, DefaultValue: "10s", Placeholder: "10s"},
 		},
 		TagSchema: []core.ConfigField{
@@ -129,6 +137,8 @@ func parseConfig(cfg map[string]interface{}) (OPCUAConfig, error) {
 	}
 	username, _ := cfg["username"].(string)
 	password, _ := cfg["password"].(string)
+	certFile, _ := cfg["certFile"].(string)
+	keyFile, _ := cfg["keyFile"].(string)
 
 	timeout := 10 * time.Second
 	if tStr, ok := cfg["timeout"].(string); ok && tStr != "" {
@@ -141,12 +151,14 @@ func parseConfig(cfg map[string]interface{}) (OPCUAConfig, error) {
 	}
 
 	return OPCUAConfig{
-		Endpoint: endpoint,
+		Endpoint: strings.TrimSpace(endpoint),
 		Policy:   policy,
 		Mode:     mode,
 		Auth:     auth,
 		Username: username,
 		Password: password,
+		CertFile: strings.TrimSpace(certFile),
+		KeyFile:  strings.TrimSpace(keyFile),
 		Timeout:  timeout,
 	}, nil
 }
@@ -173,6 +185,57 @@ func getMessageSecurityMode(mode string) ua.MessageSecurityMode {
 	}
 }
 
+func (d *driverImpl) securityEnabled() bool {
+	return (d.cfg.Policy != "" && !strings.EqualFold(d.cfg.Policy, "None")) ||
+		(d.cfg.Mode != "" && !strings.EqualFold(d.cfg.Mode, "None"))
+}
+
+func (d *driverImpl) buildClientOptions(ctx context.Context) ([]opcua.Option, error) {
+	var opts []opcua.Option
+	if d.cfg.Timeout > 0 {
+		opts = append(opts, opcua.RequestTimeout(d.cfg.Timeout))
+	}
+
+	authType := ua.UserTokenTypeAnonymous
+	if strings.EqualFold(d.cfg.Auth, "Username") {
+		authType = ua.UserTokenTypeFromString("UserName")
+	}
+
+	if d.securityEnabled() {
+		if d.cfg.CertFile == "" || d.cfg.KeyFile == "" {
+			return nil, errors.New("opcua: certFile and keyFile are required when security policy or mode is enabled")
+		}
+		endpoints, err := opcua.GetEndpoints(ctx, d.cfg.Endpoint)
+		if err != nil {
+			return nil, fmt.Errorf("opcua get endpoints: %w", err)
+		}
+		ep, err := opcua.SelectEndpoint(endpoints, getSecurityPolicy(d.cfg.Policy), getMessageSecurityMode(d.cfg.Mode))
+		if err != nil || ep == nil {
+			if err == nil {
+				err = errors.New("no matching endpoint found")
+			}
+			return nil, fmt.Errorf("opcua select endpoint (%s/%s): %w", d.cfg.Policy, d.cfg.Mode, err)
+		}
+		opts = append(opts,
+			opcua.SecurityFromEndpoint(ep, authType),
+			opcua.CertificateFile(d.cfg.CertFile),
+			opcua.PrivateKeyFile(d.cfg.KeyFile),
+		)
+	} else {
+		opts = append(opts,
+			opcua.SecurityPolicy(getSecurityPolicy(d.cfg.Policy)),
+			opcua.SecurityMode(getMessageSecurityMode(d.cfg.Mode)),
+		)
+	}
+
+	if strings.EqualFold(d.cfg.Auth, "Username") {
+		opts = append(opts, opcua.AuthUsername(d.cfg.Username, d.cfg.Password))
+	} else {
+		opts = append(opts, opcua.AuthAnonymous())
+	}
+	return opts, nil
+}
+
 // Name 驱动名称。
 func (d *driverImpl) Name() string {
 	return d.name
@@ -192,35 +255,41 @@ func (d *driverImpl) Connect(ctx context.Context) error {
 	}
 	d.mu.Unlock()
 
-	opts := []opcua.Option{
-		opcua.SecurityPolicy(getSecurityPolicy(d.cfg.Policy)),
-		opcua.SecurityMode(getMessageSecurityMode(d.cfg.Mode)),
+	timeout := d.cfg.Timeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
 	}
-	if d.cfg.Auth == "Username" {
-		opts = append(opts, opcua.AuthUsername(d.cfg.Username, d.cfg.Password))
-	} else {
-		opts = append(opts, opcua.AuthAnonymous())
-	}
-	if d.cfg.Timeout > 0 {
-		opts = append(opts, opcua.RequestTimeout(d.cfg.Timeout))
+	connectCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	opts, err := d.buildClientOptions(connectCtx)
+	if err != nil {
+		d.mu.Lock()
+		d.lastError = err.Error()
+		d.lastTime = time.Now()
+		d.mu.Unlock()
+		return err
 	}
 
 	c, err := opcua.NewClient(d.cfg.Endpoint, opts...)
 	if err != nil {
 		d.mu.Lock()
-		d.nextConnect = time.Now().Add(d.reconnectDelay)
+		if ctx == nil || ctx.Err() == nil {
+			d.nextConnect = time.Now().Add(d.reconnectDelay)
+		}
 		d.lastError = err.Error()
+		d.lastTime = time.Now()
 		d.mu.Unlock()
 		return fmt.Errorf("new opcua client failed: %w", err)
 	}
 
-	connectCtx, cancel := context.WithTimeout(ctx, d.cfg.Timeout)
-	defer cancel()
-
 	if err := c.Connect(connectCtx); err != nil {
 		d.mu.Lock()
-		d.nextConnect = time.Now().Add(d.reconnectDelay)
+		if ctx == nil || ctx.Err() == nil {
+			d.nextConnect = time.Now().Add(d.reconnectDelay)
+		}
 		d.lastError = err.Error()
+		d.lastTime = time.Now()
 		d.mu.Unlock()
 		return fmt.Errorf("opcua client connect failed: %w", err)
 	}
@@ -236,15 +305,53 @@ func (d *driverImpl) Connect(ctx context.Context) error {
 
 // ReadTags 并发批量读取。
 func (d *driverImpl) ReadTags(ctx context.Context, tags []core.Tag) ([]core.TagValue, error) {
+	out := make([]core.TagValue, len(tags))
+	var readNodes []*ua.ReadValueID
+	var indices []int
+
+	for i, t := range tags {
+		if t.Access == core.AccessWO {
+			out[i] = core.TagValue{
+				TagID:   t.ID,
+				Name:    t.Name,
+				Quality: core.QualityBad,
+				Error:   "tag is write-only",
+				Time:    time.Now(),
+			}
+			continue
+		}
+		nodeStr, _ := t.Config["nodeId"].(string)
+		nodeID, err := ua.ParseNodeID(nodeStr)
+		if err != nil {
+			out[i] = core.TagValue{
+				TagID:   t.ID,
+				Name:    t.Name,
+				Quality: core.QualityBad,
+				Error:   "invalid nodeId configuration",
+				Time:    time.Now(),
+			}
+			continue
+		}
+		readNodes = append(readNodes, &ua.ReadValueID{
+			NodeID:      nodeID,
+			AttributeID: ua.AttributeIDValue,
+		})
+		indices = append(indices, i)
+	}
+
+	if len(readNodes) == 0 {
+		return out, nil
+	}
+
 	d.mu.Lock()
 	client := d.client
 	d.mu.Unlock()
 
 	if client == nil {
 		if err := d.Connect(ctx); err != nil {
-			out := make([]core.TagValue, len(tags))
-			for i, t := range tags {
-				out[i] = core.TagValue{
+			for _, idx := range indices {
+				t := tags[idx]
+				out[idx] = core.TagValue{
 					TagID:   t.ID,
 					Name:    t.Name,
 					Quality: core.QualityBad,
@@ -259,42 +366,6 @@ func (d *driverImpl) ReadTags(ctx context.Context, tags []core.Tag) ([]core.TagV
 		d.mu.Unlock()
 	}
 
-	out := make([]core.TagValue, len(tags))
-	var nodesToRead []*ua.ReadValueID
-	for _, t := range tags {
-		nodeStr, _ := t.Config["nodeId"].(string)
-		nodeID, err := ua.ParseNodeID(nodeStr)
-		if err != nil {
-			nodesToRead = append(nodesToRead, nil)
-			continue
-		}
-		nodesToRead = append(nodesToRead, &ua.ReadValueID{
-			NodeID:      nodeID,
-			AttributeID: ua.AttributeIDValue,
-		})
-	}
-
-	var readNodes []*ua.ReadValueID
-	var indices []int
-	for i, rNode := range nodesToRead {
-		if rNode != nil {
-			readNodes = append(readNodes, rNode)
-			indices = append(indices, i)
-		} else {
-			out[i] = core.TagValue{
-				TagID:   tags[i].ID,
-				Name:    tags[i].Name,
-				Quality: core.QualityBad,
-				Error:   "invalid nodeId configuration",
-				Time:    time.Now(),
-			}
-		}
-	}
-
-	if len(readNodes) == 0 {
-		return out, nil
-	}
-
 	req := &ua.ReadRequest{
 		NodesToRead: readNodes,
 	}
@@ -302,13 +373,16 @@ func (d *driverImpl) ReadTags(ctx context.Context, tags []core.Tag) ([]core.TagV
 	resp, err := client.Read(ctx, req)
 	if err != nil {
 		d.mu.Lock()
-		if d.client == client {
-			_ = client.Close(ctx)
-			d.client = nil
+		if !isCallerContextError(ctx, err) {
+			if d.client == client {
+				_ = client.Close(context.Background())
+				d.client = nil
+			}
+			d.nextConnect = time.Now().Add(d.reconnectDelay)
 		}
 		d.lastError = err.Error()
+		d.lastTime = time.Now()
 		d.stats["err"]++
-		d.nextConnect = time.Now().Add(d.reconnectDelay)
 		d.mu.Unlock()
 		return nil, err
 	}
@@ -317,43 +391,76 @@ func (d *driverImpl) ReadTags(ctx context.Context, tags []core.Tag) ([]core.TagV
 		return nil, errors.New("invalid read response from server")
 	}
 
-	d.mu.Lock()
-	d.lastTime = time.Now()
-	d.mu.Unlock()
-
+	var okCount int64
 	for idx, res := range resp.Results {
 		originalIdx := indices[idx]
 		tag := tags[originalIdx]
-
-		if res.Status != ua.StatusOK {
-			out[originalIdx] = core.TagValue{
-				TagID:   tag.ID,
-				Name:    tag.Name,
-				Quality: core.QualityBad,
-				Error:   fmt.Sprintf("status: %v", res.Status),
-				Time:    time.Now(),
-			}
-			continue
+		tv := dataValueToTagValue(tag, res)
+		out[originalIdx] = tv
+		if tv.Quality == core.QualityGood {
+			okCount++
 		}
-
-		val := res.Value.Value()
-		out[originalIdx] = core.TagValue{
-			TagID:   tag.ID,
-			Name:    tag.Name,
-			Value:   val,
-			Quality: core.QualityGood,
-			Time:    time.Now(),
-		}
-		d.mu.Lock()
-		d.stats["ok.4"]++
-		d.mu.Unlock()
 	}
+
+	d.mu.Lock()
+	d.lastError = ""
+	d.lastTime = time.Now()
+	d.stats["ok.read"] += okCount
+	d.mu.Unlock()
 
 	return out, nil
 }
 
+func dataValueToTagValue(tag core.Tag, res *ua.DataValue) core.TagValue {
+	now := time.Now()
+	if res == nil {
+		return core.TagValue{
+			TagID:   tag.ID,
+			Name:    tag.Name,
+			Quality: core.QualityBad,
+			Error:   "nil data value",
+			Time:    now,
+		}
+	}
+	if res.Status != ua.StatusOK {
+		return core.TagValue{
+			TagID:   tag.ID,
+			Name:    tag.Name,
+			Quality: core.QualityBad,
+			Error:   fmt.Sprintf("status: %v", res.Status),
+			Time:    now,
+		}
+	}
+	if res.Value == nil {
+		return core.TagValue{
+			TagID:   tag.ID,
+			Name:    tag.Name,
+			Quality: core.QualityBad,
+			Error:   "nil variant value",
+			Time:    now,
+		}
+	}
+	return core.TagValue{
+		TagID:   tag.ID,
+		Name:    tag.Name,
+		Value:   res.Value.Value(),
+		Quality: core.QualityGood,
+		Time:    now,
+	}
+}
+
+func isCallerContextError(ctx context.Context, err error) bool {
+	if ctx != nil && (errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+		return true
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
 // WriteTag 写入单点位。
 func (d *driverImpl) WriteTag(ctx context.Context, tag core.Tag, value interface{}) error {
+	if tag.Access == core.AccessRO {
+		return core.ErrTagReadOnly
+	}
 	d.mu.Lock()
 	client := d.client
 	d.mu.Unlock()
@@ -373,7 +480,11 @@ func (d *driverImpl) WriteTag(ctx context.Context, tag core.Tag, value interface
 		return fmt.Errorf("invalid nodeId: %w", err)
 	}
 
-	variant, err := ua.NewVariant(value)
+	coerced, err := coerceVariantValue(tag.Type, value)
+	if err != nil {
+		return fmt.Errorf("invalid value for write: %w", err)
+	}
+	variant, err := ua.NewVariant(coerced)
 	if err != nil {
 		return fmt.Errorf("invalid value for write: %w", err)
 	}
@@ -393,12 +504,16 @@ func (d *driverImpl) WriteTag(ctx context.Context, tag core.Tag, value interface
 	resp, err := client.Write(ctx, req)
 	if err != nil {
 		d.mu.Lock()
-		if d.client == client {
-			_ = client.Close(ctx)
-			d.client = nil
+		if !isCallerContextError(ctx, err) {
+			if d.client == client {
+				_ = client.Close(context.Background())
+				d.client = nil
+			}
+			d.nextConnect = time.Now().Add(d.reconnectDelay)
 		}
 		d.lastError = err.Error()
-		d.nextConnect = time.Now().Add(d.reconnectDelay)
+		d.lastTime = time.Now()
+		d.stats["err"]++
 		d.mu.Unlock()
 		return err
 	}
@@ -411,7 +526,265 @@ func (d *driverImpl) WriteTag(ctx context.Context, tag core.Tag, value interface
 		return fmt.Errorf("write failed with status: %v", resp.Results[0])
 	}
 
+	d.mu.Lock()
+	d.stats["ok.write"]++
+	d.lastError = ""
+	d.lastTime = time.Now()
+	d.mu.Unlock()
 	return nil
+}
+
+func coerceVariantValue(typ core.DataType, value interface{}) (interface{}, error) {
+	switch typ {
+	case core.TypeBool:
+		switch x := value.(type) {
+		case bool:
+			return x, nil
+		case string:
+			s := strings.ToLower(strings.TrimSpace(x))
+			switch s {
+			case "true", "1", "on", "yes":
+				return true, nil
+			case "false", "0", "off", "no":
+				return false, nil
+			}
+			return strconv.ParseBool(s)
+		default:
+			f, err := asFloat64(value)
+			if err != nil {
+				return nil, err
+			}
+			return f != 0, nil
+		}
+	case core.TypeInt16:
+		i, err := asInt64(value)
+		if err != nil {
+			return nil, err
+		}
+		if i < math.MinInt16 || i > math.MaxInt16 {
+			return nil, fmt.Errorf("value %d out of int16 range", i)
+		}
+		return int16(i), nil
+	case core.TypeUInt16:
+		u, err := asUint64(value)
+		if err != nil {
+			return nil, err
+		}
+		if u > math.MaxUint16 {
+			return nil, fmt.Errorf("value %d out of uint16 range", u)
+		}
+		return uint16(u), nil
+	case core.TypeInt32:
+		i, err := asInt64(value)
+		if err != nil {
+			return nil, err
+		}
+		if i < math.MinInt32 || i > math.MaxInt32 {
+			return nil, fmt.Errorf("value %d out of int32 range", i)
+		}
+		return int32(i), nil
+	case core.TypeUInt32:
+		u, err := asUint64(value)
+		if err != nil {
+			return nil, err
+		}
+		if u > math.MaxUint32 {
+			return nil, fmt.Errorf("value %d out of uint32 range", u)
+		}
+		return uint32(u), nil
+	case core.TypeInt64:
+		return asInt64(value)
+	case core.TypeUInt64:
+		return asUint64(value)
+	case core.TypeFloat32:
+		f, err := asFloat64(value)
+		if err != nil {
+			return nil, err
+		}
+		return float32(f), nil
+	case core.TypeFloat64:
+		return asFloat64(value)
+	case core.TypeString:
+		if s, ok := value.(string); ok {
+			return s, nil
+		}
+		return fmt.Sprintf("%v", value), nil
+	case core.TypeBytes:
+		switch x := value.(type) {
+		case []byte:
+			out := make([]byte, len(x))
+			copy(out, x)
+			return out, nil
+		case string:
+			clean := strings.ReplaceAll(strings.TrimSpace(x), " ", "")
+			clean = strings.TrimPrefix(clean, "0x")
+			clean = strings.TrimPrefix(clean, "0X")
+			if b, err := hex.DecodeString(clean); err == nil {
+				return b, nil
+			}
+			return []byte(x), nil
+		default:
+			return nil, fmt.Errorf("cannot convert %T to bytes", value)
+		}
+	case "":
+		return value, nil
+	default:
+		return value, nil
+	}
+}
+
+func asInt64(v interface{}) (int64, error) {
+	switch x := v.(type) {
+	case int:
+		return int64(x), nil
+	case int8:
+		return int64(x), nil
+	case int16:
+		return int64(x), nil
+	case int32:
+		return int64(x), nil
+	case int64:
+		return x, nil
+	case uint:
+		return int64(x), nil
+	case uint8:
+		return int64(x), nil
+	case uint16:
+		return int64(x), nil
+	case uint32:
+		return int64(x), nil
+	case uint64:
+		if x > math.MaxInt64 {
+			return 0, fmt.Errorf("uint64 %d overflows int64", x)
+		}
+		return int64(x), nil
+	case float32:
+		return int64(x), nil
+	case float64:
+		return int64(x), nil
+	case bool:
+		if x {
+			return 1, nil
+		}
+		return 0, nil
+	case string:
+		s := strings.TrimSpace(x)
+		if i, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return i, nil
+		}
+		f, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			return 0, err
+		}
+		return int64(f), nil
+	default:
+		return 0, fmt.Errorf("cannot convert %T to int64", v)
+	}
+}
+
+func asUint64(v interface{}) (uint64, error) {
+	switch x := v.(type) {
+	case uint:
+		return uint64(x), nil
+	case uint8:
+		return uint64(x), nil
+	case uint16:
+		return uint64(x), nil
+	case uint32:
+		return uint64(x), nil
+	case uint64:
+		return x, nil
+	case int:
+		if x < 0 {
+			return 0, fmt.Errorf("negative value %d for unsigned type", x)
+		}
+		return uint64(x), nil
+	case int8:
+		if x < 0 {
+			return 0, fmt.Errorf("negative value %d for unsigned type", x)
+		}
+		return uint64(x), nil
+	case int16:
+		if x < 0 {
+			return 0, fmt.Errorf("negative value %d for unsigned type", x)
+		}
+		return uint64(x), nil
+	case int32:
+		if x < 0 {
+			return 0, fmt.Errorf("negative value %d for unsigned type", x)
+		}
+		return uint64(x), nil
+	case int64:
+		if x < 0 {
+			return 0, fmt.Errorf("negative value %d for unsigned type", x)
+		}
+		return uint64(x), nil
+	case float32:
+		if x < 0 {
+			return 0, fmt.Errorf("negative value %v for unsigned type", x)
+		}
+		return uint64(x), nil
+	case float64:
+		if x < 0 {
+			return 0, fmt.Errorf("negative value %v for unsigned type", x)
+		}
+		return uint64(x), nil
+	case bool:
+		if x {
+			return 1, nil
+		}
+		return 0, nil
+	case string:
+		s := strings.TrimSpace(x)
+		if u, err := strconv.ParseUint(s, 10, 64); err == nil {
+			return u, nil
+		}
+		f, err := strconv.ParseFloat(s, 64)
+		if err != nil || f < 0 {
+			return 0, fmt.Errorf("invalid unsigned value %q", x)
+		}
+		return uint64(f), nil
+	default:
+		return 0, fmt.Errorf("cannot convert %T to uint64", v)
+	}
+}
+
+func asFloat64(v interface{}) (float64, error) {
+	switch x := v.(type) {
+	case float32:
+		return float64(x), nil
+	case float64:
+		return x, nil
+	case int:
+		return float64(x), nil
+	case int8:
+		return float64(x), nil
+	case int16:
+		return float64(x), nil
+	case int32:
+		return float64(x), nil
+	case int64:
+		return float64(x), nil
+	case uint:
+		return float64(x), nil
+	case uint8:
+		return float64(x), nil
+	case uint16:
+		return float64(x), nil
+	case uint32:
+		return float64(x), nil
+	case uint64:
+		return float64(x), nil
+	case bool:
+		if x {
+			return 1, nil
+		}
+		return 0, nil
+	case string:
+		return strconv.ParseFloat(strings.TrimSpace(x), 64)
+	default:
+		return 0, fmt.Errorf("cannot convert %T to float64", v)
+	}
 }
 
 // Disconnect 优雅释放 Session 连接。

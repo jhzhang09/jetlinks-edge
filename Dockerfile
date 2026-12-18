@@ -33,13 +33,12 @@ RUN apk add --no-cache ca-certificates tzdata
 WORKDIR /app
 RUN addgroup -g 10001 -S jetlinks && adduser -u 10001 -S -G jetlinks -h /app jetlinks
 COPY --from=go-build /out/jetlinks-edge /app/jetlinks-edge
-COPY --from=web /src/web/dist /app/web/dist
 COPY config.yaml /app/config.yaml
 COPY plugins /app/plugins
 RUN mkdir -p /app/data && chown -R jetlinks:jetlinks /app
 
 ENV JETLINKS_EDGE_WEB_ADDR=0.0.0.0:7001 \
-    JETLINKS_EDGE_WEB_STATIC_DIR=/app/web/dist \
+    JETLINKS_EDGE_WEB_STATIC_DIR="" \
     JETLINKS_EDGE_STORAGE_DSN=/app/data/jetlinks-edge.db
 
 EXPOSE 7001

@@ -5,7 +5,9 @@ package opcua
 
 import (
 	"context"
+	"errors"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -278,5 +280,88 @@ func TestBrowseReal(t *testing.T) {
 	}
 	if typeMap["ns=5;s=Double"] != "float64" {
 		t.Errorf("expected ns=5;s=Double type to be 'float64', got %q", typeMap["ns=5;s=Double"])
+	}
+}
+
+func TestCoerceVariantValue(t *testing.T) {
+	tests := []struct {
+		name    string
+		typ     core.DataType
+		input   interface{}
+		want    interface{}
+		wantErr bool
+	}{
+		{"bool from string", core.TypeBool, "true", true, false},
+		{"bool from float", core.TypeBool, float64(0), false, false},
+		{"int16 from float", core.TypeInt16, float64(-42), int16(-42), false},
+		{"int16 overflow", core.TypeInt16, float64(40000), nil, true},
+		{"uint16 from float", core.TypeUInt16, float64(500), uint16(500), false},
+		{"uint16 negative", core.TypeUInt16, float64(-1), nil, true},
+		{"int32 from float", core.TypeInt32, float64(123456), int32(123456), false},
+		{"uint32 from float", core.TypeUInt32, float64(3000000000), uint32(3000000000), false},
+		{"int64 from string", core.TypeInt64, "9876543210", int64(9876543210), false},
+		{"uint64 from float", core.TypeUInt64, float64(42), uint64(42), false},
+		{"float32 from float64", core.TypeFloat32, float64(12.5), float32(12.5), false},
+		{"float64 from string", core.TypeFloat64, "3.14159", float64(3.14159), false},
+		{"string from int", core.TypeString, 123, "123", false},
+		{"bytes from hex", core.TypeBytes, "0x0a 0b", []byte{0x0a, 0x0b}, false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := coerceVariantValue(tc.typ, tc.input)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("coerceVariantValue() error = %v, wantErr %v", err, tc.wantErr)
+			}
+			if !tc.wantErr && !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("coerceVariantValue() = %#v (%T), want %#v (%T)", got, got, tc.want, tc.want)
+			}
+		})
+	}
+}
+
+func TestDataValueToTagValueHandlesNilValues(t *testing.T) {
+	tag := core.Tag{ID: "t1", Name: "temp"}
+
+	tvNil := dataValueToTagValue(tag, nil)
+	if tvNil.Quality != core.QualityBad || !strings.Contains(tvNil.Error, "nil data") {
+		t.Fatalf("expected bad quality for nil DataValue, got %+v", tvNil)
+	}
+
+	tvNilVariant := dataValueToTagValue(tag, &ua.DataValue{Status: ua.StatusOK, Value: nil})
+	if tvNilVariant.Quality != core.QualityBad || !strings.Contains(tvNilVariant.Error, "nil variant") {
+		t.Fatalf("expected bad quality for nil variant, got %+v", tvNilVariant)
+	}
+
+	tvBadStatus := dataValueToTagValue(tag, &ua.DataValue{Status: ua.StatusBadNodeIDUnknown})
+	if tvBadStatus.Quality != core.QualityBad || !strings.Contains(tvBadStatus.Error, "status:") {
+		t.Fatalf("expected bad quality for non-OK status, got %+v", tvBadStatus)
+	}
+
+	v, _ := ua.NewVariant(int32(77))
+	tvOK := dataValueToTagValue(tag, &ua.DataValue{Status: ua.StatusOK, Value: v})
+	if tvOK.Quality != core.QualityGood || tvOK.Value != int32(77) {
+		t.Fatalf("expected good quality int32(77), got %+v", tvOK)
+	}
+}
+
+func TestConnectSignAndEncryptRequiresCertAndKeyFiles(t *testing.T) {
+	drv, err := NewDriver(context.Background(), "secure-opcua", core.DriverConfig{
+		Config: map[string]interface{}{
+			"endpoint": "opc.tcp://127.0.0.1:4840",
+			"policy":   "Basic256Sha256",
+			"mode":     "SignAndEncrypt",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDriver failed: %v", err)
+	}
+	err = drv.Connect(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "certFile and keyFile are required") {
+		t.Fatalf("expected certFile and keyFile requirement error, got %v", err)
+	}
+
+	if err := drv.WriteTag(context.Background(), core.Tag{ID: "ro", Access: core.AccessRO}, 1); !errors.Is(err, core.ErrTagReadOnly) {
+		t.Fatalf("expected ErrTagReadOnly, got %v", err)
 	}
 }

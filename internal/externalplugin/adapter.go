@@ -11,28 +11,72 @@ import (
 )
 
 type driverAdapter struct {
-	manifest Manifest
-	name     string
-	config   core.DriverConfig
+	lifecycleCtx   context.Context
+	manifest       Manifest
+	name           string
+	config         core.DriverConfig
+	reconnectDelay time.Duration
 
-	mu     sync.RWMutex
-	client *processClient
-	status core.DriverStatus
+	mu          sync.RWMutex
+	client      *processClient
+	status      core.DriverStatus
+	nextConnect time.Time
+	failures    int
 }
 
-func newDriverAdapter(manifest Manifest, name string, config core.DriverConfig) *driverAdapter {
-	return &driverAdapter{manifest: manifest, name: name, config: config, status: core.DriverStatus{Stats: map[string]int64{}}}
+func newDriverAdapter(lifecycleCtx context.Context, manifest Manifest, name string, config core.DriverConfig) *driverAdapter {
+	if lifecycleCtx == nil {
+		lifecycleCtx = context.Background()
+	}
+	delay := config.ReconnectDelay
+	if delay <= 0 {
+		delay = time.Second
+	}
+	return &driverAdapter{
+		lifecycleCtx:   lifecycleCtx,
+		manifest:       manifest,
+		name:           name,
+		config:         config,
+		reconnectDelay: delay,
+		status:         core.DriverStatus{Stats: map[string]int64{}},
+	}
+}
+
+func backoffDuration(base time.Duration, failures int) time.Duration {
+	if base <= 0 {
+		base = time.Second
+	}
+	if failures <= 1 {
+		if base > 30*time.Second {
+			return 30 * time.Second
+		}
+		return base
+	}
+	shift := failures - 1
+	if shift > 5 {
+		shift = 5
+	}
+	d := base * (1 << shift)
+	if d > 30*time.Second {
+		d = 30 * time.Second
+	}
+	return d
 }
 
 func (d *driverAdapter) Name() string { return d.name }
 
 func (d *driverAdapter) Connect(ctx context.Context) error {
 	d.mu.Lock()
+	if !d.nextConnect.IsZero() && time.Now().Before(d.nextConnect) {
+		next := d.nextConnect
+		d.mu.Unlock()
+		return fmt.Errorf("external driver %s reconnect delayed until %s", d.name, next.Format(time.RFC3339))
+	}
 	if d.client != nil {
 		d.client.close()
 		d.client = nil
 	}
-	client, err := startProcess(ctx, d.manifest, nil)
+	client, err := startProcess(d.lifecycleCtx, d.manifest, nil)
 	if err == nil {
 		var result core.DriverStatus
 		err = client.call(ctx, "connect", map[string]interface{}{
@@ -41,8 +85,14 @@ func (d *driverAdapter) Connect(ctx context.Context) error {
 		}, &result)
 		if err == nil {
 			d.client = client
+			d.failures = 0
+			d.nextConnect = time.Time{}
+			if result.Stats == nil {
+				result.Stats = map[string]int64{}
+			}
 			result.Connected = true
 			result.LastTime = time.Now()
+			result.LastError = ""
 			d.status = result
 		}
 	}
@@ -50,6 +100,8 @@ func (d *driverAdapter) Connect(ctx context.Context) error {
 		if client != nil {
 			client.close()
 		}
+		d.failures++
+		d.nextConnect = time.Now().Add(backoffDuration(d.reconnectDelay, d.failures))
 		d.status.Connected = false
 		d.status.LastError = err.Error()
 		d.status.LastTime = time.Now()
@@ -61,6 +113,8 @@ func (d *driverAdapter) Connect(ctx context.Context) error {
 func (d *driverAdapter) Disconnect() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.failures = 0
+	d.nextConnect = time.Time{}
 	if d.client == nil {
 		return nil
 	}
@@ -78,6 +132,10 @@ func (d *driverAdapter) Status() core.DriverStatus {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	status := d.status
+	status.Stats = cloneStats(d.status.Stats)
+	if status.Stats == nil {
+		status.Stats = map[string]int64{}
+	}
 	if d.client != nil && !d.client.running() {
 		status.Connected = false
 		status.LastError = "plugin process stopped"
@@ -92,9 +150,25 @@ func (d *driverAdapter) ReadTags(ctx context.Context, tags []core.Tag) ([]core.T
 	}
 	var values []core.TagValue
 	if err := client.call(ctx, "readTags", map[string]interface{}{"tags": tags}, &values); err != nil {
-		d.recordError(err)
+		d.mu.Lock()
+		if d.status.Stats == nil {
+			d.status.Stats = map[string]int64{}
+		}
+		d.status.Stats["err.read"]++
+		d.status.LastError = err.Error()
+		d.status.LastTime = time.Now()
+		d.mu.Unlock()
 		return nil, err
 	}
+	d.mu.Lock()
+	if d.status.Stats == nil {
+		d.status.Stats = map[string]int64{}
+	}
+	d.status.Connected = true
+	d.status.LastError = ""
+	d.status.LastTime = time.Now()
+	d.status.Stats["ok.read"]++
+	d.mu.Unlock()
 	return values, nil
 }
 
@@ -163,16 +237,18 @@ func (d *driverAdapter) recordError(err error) {
 }
 
 type northAdapter struct {
-	manifest  Manifest
-	appID     string
-	config    core.NorthAppConfig
-	ctx       context.Context
-	client    *processClient
-	cancel    context.CancelFunc
-	mu        sync.RWMutex
-	restartMu sync.Mutex
-	state     core.NorthState
-	closed    bool
+	manifest    Manifest
+	appID       string
+	config      core.NorthAppConfig
+	ctx         context.Context
+	client      *processClient
+	cancel      context.CancelFunc
+	mu          sync.RWMutex
+	restartMu   sync.Mutex
+	state       core.NorthState
+	closed      bool
+	nextConnect time.Time
+	failures    int
 }
 
 func newNorthAdapter(ctx context.Context, manifest Manifest, appID string, config core.NorthAppConfig) (*northAdapter, error) {
@@ -223,16 +299,33 @@ func (a *northAdapter) handleHostCall(callCtx context.Context, method string, pa
 func (a *northAdapter) start() error {
 	client, err := startProcess(a.ctx, a.manifest, a.handleHostCall)
 	if err != nil {
+		a.mu.Lock()
+		a.failures++
+		a.nextConnect = time.Now().Add(backoffDuration(time.Second, a.failures))
+		a.state.Connected = false
+		a.state.LastError = err.Error()
+		a.mu.Unlock()
 		return err
 	}
 	var state core.NorthState
 	if err := client.call(a.ctx, "start", map[string]interface{}{"instanceId": a.appID, "config": a.config.Config}, &state); err != nil {
 		client.close()
+		a.mu.Lock()
+		a.failures++
+		a.nextConnect = time.Now().Add(backoffDuration(time.Second, a.failures))
+		a.state.Connected = false
+		a.state.LastError = err.Error()
+		a.mu.Unlock()
 		return err
 	}
 	a.mu.Lock()
 	old := a.client
 	a.client = client
+	a.failures = 0
+	a.nextConnect = time.Time{}
+	if state.Stats == nil {
+		state.Stats = map[string]int64{}
+	}
 	a.state = state
 	a.mu.Unlock()
 	if old != nil {
@@ -257,12 +350,16 @@ func (a *northAdapter) runningClient() (*processClient, error) {
 	a.mu.RLock()
 	client = a.client
 	closed = a.closed
+	nextConnect := a.nextConnect
 	a.mu.RUnlock()
 	if closed {
 		return nil, fmt.Errorf("external north plugin is stopped")
 	}
 	if client != nil && client.running() {
 		return client, nil
+	}
+	if !nextConnect.IsZero() && time.Now().Before(nextConnect) {
+		return nil, fmt.Errorf("external north plugin reconnect delayed until %s", nextConnect.Format(time.RFC3339))
 	}
 	if err := a.start(); err != nil {
 		return nil, fmt.Errorf("restart external north plugin: %w", err)

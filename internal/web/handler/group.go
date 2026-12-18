@@ -75,6 +75,10 @@ func (h *GroupHandler) Create(c *gin.Context) {
 	if g.IntervalMs == 0 {
 		g.IntervalMs = 1000
 	}
+	if g.IntervalMs < 50 {
+		errResp(c, http.StatusBadRequest, &simpleErr{msg: "intervalMs must be at least 50"})
+		return
+	}
 	if g.ConnectionID == "" {
 		errResp(c, http.StatusBadRequest, errMissingField("connectionId"))
 		return
@@ -98,10 +102,10 @@ func (h *GroupHandler) Create(c *gin.Context) {
 		errResp(c, http.StatusBadRequest, err)
 		return
 	}
-	// 校验：若绑定了 JetLinks 网关北向时，必须填设备身份
-	isRequired, err := h.isJetLinksGatewayRequired(c.Request.Context(), g.NorthAppID)
+	// 校验引用的北向应用存在，并在绑定了 JetLinks 网关北向时校验设备身份。
+	isRequired, err := h.validateNorthBindings(c.Request.Context(), g.NorthAppID)
 	if err != nil {
-		errResp(c, http.StatusInternalServerError, err)
+		errResp(c, http.StatusBadRequest, err)
 		return
 	}
 	if isRequired && (g.Device.ProductID == "" || g.Device.DeviceID == "") {
@@ -112,15 +116,18 @@ func (h *GroupHandler) Create(c *gin.Context) {
 		errResp(c, http.StatusInternalServerError, err)
 		return
 	}
-	// 立即加载运行
-	if g.Enabled {
+	// 若所属连接处于启用状态，立即加载运行；连接被禁用时允许先保存配置。
+	if g.Enabled && conn.Enabled {
 		if err := h.runner.Reload(c.Request.Context(), g.ID); err != nil {
 			_ = h.store.DeleteGroup(c.Request.Context(), g.ID)
 			errResp(c, http.StatusInternalServerError, err)
 			return
 		}
 	}
-	h.store.PopulateGroupDriver(&g)
+	if err := h.store.PopulateGroupDriver(&g); err != nil {
+		errResp(c, http.StatusInternalServerError, err)
+		return
+	}
 	redactGroupSecrets(&g)
 	c.JSON(http.StatusOK, g)
 }
@@ -143,6 +150,13 @@ func (h *GroupHandler) Update(c *gin.Context) {
 		return
 	}
 	g.ID = id
+	if g.IntervalMs == 0 {
+		g.IntervalMs = 1000
+	}
+	if g.IntervalMs < 50 {
+		errResp(c, http.StatusBadRequest, &simpleErr{msg: "intervalMs must be at least 50"})
+		return
+	}
 	if g.Device.SecureKey == core.MaskedSecret {
 		g.Device.SecureKey = existing.Device.SecureKey
 	}
@@ -169,9 +183,9 @@ func (h *GroupHandler) Update(c *gin.Context) {
 		errResp(c, http.StatusBadRequest, err)
 		return
 	}
-	isRequired, err := h.isJetLinksGatewayRequired(c.Request.Context(), g.NorthAppID)
+	isRequired, err := h.validateNorthBindings(c.Request.Context(), g.NorthAppID)
 	if err != nil {
-		errResp(c, http.StatusInternalServerError, err)
+		errResp(c, http.StatusBadRequest, err)
 		return
 	}
 	if isRequired && (g.Device.ProductID == "" || g.Device.DeviceID == "") {
@@ -182,19 +196,24 @@ func (h *GroupHandler) Update(c *gin.Context) {
 		errResp(c, http.StatusInternalServerError, err)
 		return
 	}
-	// 热重启
-	if err := h.runner.Reload(c.Request.Context(), id); err != nil {
-		rollbackErr := h.store.SaveGroup(c.Request.Context(), existing)
-		if rollbackErr == nil {
-			rollbackErr = h.runner.Reload(c.Request.Context(), id)
+	// 仅在禁用组或连接已启用时热重载运行时；若连接禁用则保持已保存配置待命。
+	if !g.Enabled || conn.Enabled {
+		if err := h.runner.Reload(c.Request.Context(), id); err != nil {
+			rollbackErr := h.store.SaveGroup(c.Request.Context(), existing)
+			if rollbackErr == nil {
+				rollbackErr = h.runner.Reload(c.Request.Context(), id)
+			}
+			if rollbackErr != nil {
+				err = fmt.Errorf("apply group update: %w; rollback failed: %v", err, rollbackErr)
+			}
+			errResp(c, http.StatusInternalServerError, err)
+			return
 		}
-		if rollbackErr != nil {
-			err = fmt.Errorf("apply group update: %w; rollback failed: %v", err, rollbackErr)
-		}
+	}
+	if err := h.store.PopulateGroupDriver(&g); err != nil {
 		errResp(c, http.StatusInternalServerError, err)
 		return
 	}
-	h.store.PopulateGroupDriver(&g)
 	redactGroupSecrets(&g)
 	c.JSON(http.StatusOK, g)
 }
@@ -247,10 +266,11 @@ func redactGroupSecrets(group *core.Group) {
 	}
 }
 
-func (h *GroupHandler) isJetLinksGatewayRequired(ctx context.Context, northAppIDs string) (bool, error) {
+func (h *GroupHandler) validateNorthBindings(ctx context.Context, northAppIDs string) (bool, error) {
 	if northAppIDs == "" {
 		return false, nil
 	}
+	requiresDevice := false
 	parts := strings.Split(northAppIDs, ",")
 	for _, part := range parts {
 		part = strings.TrimSpace(part)
@@ -261,9 +281,12 @@ func (h *GroupHandler) isJetLinksGatewayRequired(ctx context.Context, northAppID
 		if err != nil {
 			return false, err
 		}
-		if app != nil && app.Type == "jetlinks-mqtt" {
-			return true, nil
+		if app == nil {
+			return false, fmt.Errorf("north app not found: %s", part)
+		}
+		if app.Type == "jetlinks-mqtt" {
+			requiresDevice = true
 		}
 	}
-	return false, nil
+	return requiresDevice, nil
 }

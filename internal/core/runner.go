@@ -746,6 +746,28 @@ func (r *Runner) ReloadConnection(ctx context.Context, connID string) error {
 	return nil
 }
 
+// TestConnection 创建临时南向驱动实例测试连通性后立即释放，不影响运行态。
+func (r *Runner) TestConnection(ctx context.Context, driverName string, config map[string]interface{}) (time.Duration, error) {
+	started := time.Now()
+	testCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	driver, err := r.drivers.CreateLifecycle(testCtx, driverName, DriverConfig{
+		GroupID:        "connection-test",
+		Config:         config,
+		ReadTimeout:    r.readTimeout,
+		WriteTimeout:   r.writeTimeout,
+		ReconnectDelay: r.reconnectDelay,
+	})
+	if err != nil {
+		return time.Since(started), err
+	}
+	defer func() { _ = driver.Disconnect() }()
+	if err := driver.Connect(testCtx); err != nil {
+		return time.Since(started), err
+	}
+	return time.Since(started), nil
+}
+
 // stopConnectionRuntime 停止一个连接及其依赖采集组，但保留数据库配置。
 // 用于连接禁用、删除和外部插件热卸载。
 func (r *Runner) stopConnectionRuntime(connID string) {

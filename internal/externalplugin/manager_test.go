@@ -106,18 +106,28 @@ printf '%s\n' '{"id":3,"result":{}}'
 		Descriptor:  core.ExtensionDescriptor{Type: "protocol-driver", Capabilities: []string{"polling", "read"}},
 		commandPath: executable,
 	}
-	driver := newDriverAdapter(manifest, "protocol-driver", core.DriverConfig{GroupID: "conn-1"})
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := driver.Connect(ctx); err != nil {
+	driver := newDriverAdapter(context.Background(), manifest, "protocol-driver", core.DriverConfig{GroupID: "conn-1"})
+	connectCtx, connectCancel := context.WithCancel(context.Background())
+	if err := driver.Connect(connectCtx); err != nil {
+		connectCancel()
 		t.Fatal(err)
 	}
-	values, err := driver.ReadTags(ctx, []core.Tag{{ID: "tag-1", Name: "temperature"}})
+	// Cancel connect context immediately after handshake: plugin process must stay alive.
+	connectCancel()
+	values, err := driver.ReadTags(context.Background(), []core.Tag{{ID: "tag-1", Name: "temperature"}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(values) != 1 || values[0].Value != float64(23.5) || values[0].Quality != core.QualityGood {
 		t.Fatalf("unexpected values: %#v", values)
+	}
+	st := driver.Status()
+	if st.Stats["ok.read"] != 1 {
+		t.Fatalf("expected ok.read=1, got %+v", st.Stats)
+	}
+	st.Stats["ok.read"] = 999
+	if driver.Status().Stats["ok.read"] != 1 {
+		t.Fatal("Status().Stats mutated driver internal map")
 	}
 	if err := driver.Disconnect(); err != nil {
 		t.Fatal(err)
@@ -260,4 +270,66 @@ exit 0
 	if err := adapter.OnMessage(context.Background(), core.NorthMessage{GroupID: "group-2"}); err != nil {
 		t.Fatalf("message after plugin exit was not recovered: %v", err)
 	}
+}
+
+func TestManagerReloadIsolatesBrokenManifestAndBackoff(t *testing.T) {
+	directory := t.TempDir()
+	executable := filepath.Join(directory, "good-driver")
+	if err := os.WriteFile(executable, []byte("#!/bin/sh\nexit 0\n"), 0750); err != nil {
+		t.Fatal(err)
+	}
+	goodManifest := `{
+  "apiVersion": "jetlinks-edge-plugin/v1",
+  "kind": "driver",
+  "command": "./good-driver",
+  "descriptor": {"type": "good-driver", "name": "Good", "version": "1.0.0"}
+}`
+	if err := os.WriteFile(filepath.Join(directory, "good.json"), []byte(goodManifest), 0640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(directory, "broken.json"), []byte(`{"not-valid-json"`), 0640); err != nil {
+		t.Fatal(err)
+	}
+
+	drivers := core.NewDriverRegistry()
+	north := core.NewNorthRegistry()
+	manager := NewManager(directory, drivers, north)
+	defer manager.Close()
+
+	changes, err := manager.Reload()
+	if err != nil {
+		t.Fatalf("expected Reload to succeed despite broken manifest, got %v", err)
+	}
+	if len(changes.DriverTypes) != 1 || changes.DriverTypes[0] != "good-driver" {
+		t.Fatalf("expected good-driver registered, got %+v", changes)
+	}
+	errs := manager.Errors()
+	if _, ok := errs["broken.json"]; !ok || len(errs) != 1 {
+		t.Fatalf("expected broken.json in Errors(), got %+v", errs)
+	}
+
+	// Verify exponential backoff triggers after failed Connect
+	driver := newDriverAdapter(context.Background(), Manifest{
+		Descriptor:  core.ExtensionDescriptor{Type: "fail-driver"},
+		commandPath: executable,
+	}, "fail", core.DriverConfig{ReconnectDelay: time.Second})
+	if err := driver.Connect(context.Background()); err == nil {
+		t.Fatal("expected immediate EOF connect failure")
+	}
+	if err := driver.Connect(context.Background()); err == nil || !contains(err.Error(), "reconnect delayed") {
+		t.Fatalf("expected reconnect backoff error on immediate retry, got %v", err)
+	}
+}
+
+func contains(s, substr string) bool {
+	return len(s) >= len(substr) && (s == substr || len(substr) == 0 || indexString(s, substr) >= 0)
+}
+
+func indexString(s, substr string) int {
+	for i := 0; i+len(substr) <= len(s); i++ {
+		if s[i:i+len(substr)] == substr {
+			return i
+		}
+	}
+	return -1
 }

@@ -5,6 +5,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -40,6 +41,7 @@ type WebConfig struct {
 	DefaultPassword string        `mapstructure:"default_password"` // 首次启动创建的默认密码
 	StaticDir       string        `mapstructure:"static_dir"`       // 前端静态文件目录（生产模式嵌入二进制时为空）
 	TrustedProxies  []string      `mapstructure:"trusted_proxies"`  // 可信反向代理 CIDR；留空时不信任转发来源
+	AllowedOrigins  []string      `mapstructure:"allowed_origins"`  // 生产模式 CORS 白名单；留空仅允许同源访问
 }
 
 // LogConfig 日志配置。
@@ -50,16 +52,19 @@ type LogConfig struct {
 
 // StorageConfig 存储配置。
 type StorageConfig struct {
-	Driver string `mapstructure:"driver"` // sqlite / postgres
-	DSN    string `mapstructure:"dsn"`    // sqlite 文件路径或 postgres 连接串
+	Driver        string `mapstructure:"driver"`          // sqlite / postgres
+	DSN           string `mapstructure:"dsn"`             // sqlite 文件路径或 postgres 连接串
+	QueueDir      string `mapstructure:"queue_dir"`       // 北向持久化断网缓存目录
+	MaxQueueBytes int64  `mapstructure:"max_queue_bytes"` // 单个北向应用离线队列磁盘上限
 }
 
 // CollectorConfig 采集器通用配置。
 type CollectorConfig struct {
-	MaxConcurrency int           `mapstructure:"max_concurrency"` // 最大并发采集任务数
-	ReadTimeout    time.Duration `mapstructure:"read_timeout"`    // 单次读点位超时
-	WriteTimeout   time.Duration `mapstructure:"write_timeout"`   // 单次写点位超时
-	ReconnectDelay time.Duration `mapstructure:"reconnect_delay"` // 断线重连间隔
+	MaxConcurrency  int           `mapstructure:"max_concurrency"`   // 最大并发采集任务数
+	ReadTimeout     time.Duration `mapstructure:"read_timeout"`      // 单次读点位超时
+	WriteTimeout    time.Duration `mapstructure:"write_timeout"`     // 单次写点位超时
+	ReconnectDelay  time.Duration `mapstructure:"reconnect_delay"`   // 断线重连间隔
+	PacketTraceSize int           `mapstructure:"packet_trace_size"` // 每连接保留的报文抓包条数
 }
 
 // Load 从指定路径加载配置，配置不存在时使用默认值。
@@ -77,17 +82,21 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("web.default_password", "admin123")
 	v.SetDefault("web.static_dir", "")
 	v.SetDefault("web.trusted_proxies", []string{})
+	v.SetDefault("web.allowed_origins", []string{})
 
 	v.SetDefault("log.level", "info")
 	v.SetDefault("log.output", "stdout")
 
 	v.SetDefault("storage.driver", "sqlite")
 	v.SetDefault("storage.dsn", "data/jetlinks-edge.db")
+	v.SetDefault("storage.queue_dir", "data/queue")
+	v.SetDefault("storage.max_queue_bytes", int64(64*1024*1024))
 
 	v.SetDefault("collector.max_concurrency", 100)
 	v.SetDefault("collector.read_timeout", "3s")
 	v.SetDefault("collector.write_timeout", "3s")
 	v.SetDefault("collector.reconnect_delay", "5s")
+	v.SetDefault("collector.packet_trace_size", 200)
 	v.SetDefault("plugins.enabled", true)
 	v.SetDefault("plugins.directory", "plugins")
 
@@ -97,8 +106,9 @@ func Load(path string) (*Config, error) {
 	v.AutomaticEnv()
 
 	if err := v.ReadInConfig(); err != nil {
-		// 配置不存在时使用默认值而不是直接报错，方便首次启动
-		if _, ok := err.(viper.ConfigFileNotFoundError); !ok {
+		// SetConfigFile 在文件不存在时返回 os.ErrNotExist (*fs.PathError)，这里兼容两类错误。
+		var notFound viper.ConfigFileNotFoundError
+		if !errors.Is(err, os.ErrNotExist) && !errors.As(err, &notFound) {
 			return nil, fmt.Errorf("read config: %w", err)
 		}
 	}
@@ -110,11 +120,17 @@ func Load(path string) (*Config, error) {
 
 	// dsn 相对路径解析：相对可执行文件所在目录（而不是当前工作目录）。
 	// 避免 `cd /tmp && ./bin/jetlinks-edge` 时 db 跑到 /tmp/data 下。
-	if cfg.Storage.Driver == "sqlite" && !strings.HasPrefix(cfg.Storage.DSN, "/") && !strings.HasPrefix(cfg.Storage.DSN, ":memory:") {
+	if (cfg.Storage.Driver == "sqlite" || cfg.Storage.Driver == "") && !strings.HasPrefix(cfg.Storage.DSN, "/") && !strings.HasPrefix(cfg.Storage.DSN, ":memory:") && !strings.HasPrefix(cfg.Storage.DSN, "file:") {
 		if exe, err := os.Executable(); err == nil {
 			base := filepath.Dir(exe)
 			cfg.Storage.DSN = filepath.Join(base, cfg.Storage.DSN)
 			_ = os.MkdirAll(filepath.Dir(cfg.Storage.DSN), 0755)
+		}
+	}
+	if cfg.Storage.QueueDir != "" && !filepath.IsAbs(cfg.Storage.QueueDir) {
+		if exe, err := os.Executable(); err == nil {
+			base := filepath.Dir(exe)
+			cfg.Storage.QueueDir = filepath.Join(base, cfg.Storage.QueueDir)
 		}
 	}
 	if cfg.Plugins.Directory != "" && !filepath.IsAbs(cfg.Plugins.Directory) {
@@ -129,6 +145,11 @@ func Load(path string) (*Config, error) {
 
 // Validate 校验会影响运行稳定性和安全边界的基础配置。
 func (c *Config) Validate() error {
+	switch strings.ToLower(c.Storage.Driver) {
+	case "", "sqlite", "postgres", "postgresql":
+	default:
+		return fmt.Errorf("storage.driver %q is unsupported (want sqlite or postgres)", c.Storage.Driver)
+	}
 	switch {
 	case c.Web.Addr == "":
 		return fmt.Errorf("web.addr is required")
@@ -136,12 +157,16 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("web.jwt_secret is required")
 	case c.Web.Production && c.Web.JWTSecret == "jetlinks-edge-default-secret-change-me":
 		return fmt.Errorf("web.jwt_secret must be changed in production mode")
+	case c.Web.Production && len(c.Web.JWTSecret) < 16:
+		return fmt.Errorf("web.jwt_secret must be at least 16 characters in production mode")
 	case c.Web.Production && c.Web.DefaultPassword == "admin123":
 		return fmt.Errorf("web.default_password must be changed in production mode")
 	case c.Web.TokenTTL <= 0:
 		return fmt.Errorf("web.token_ttl must be greater than zero")
 	case c.Storage.DSN == "":
 		return fmt.Errorf("storage.dsn is required")
+	case c.Storage.MaxQueueBytes < 0:
+		return fmt.Errorf("storage.max_queue_bytes must be non-negative")
 	case c.Collector.MaxConcurrency <= 0:
 		return fmt.Errorf("collector.max_concurrency must be greater than zero")
 	case c.Collector.ReadTimeout <= 0:
@@ -150,6 +175,8 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("collector.write_timeout must be greater than zero")
 	case c.Collector.ReconnectDelay <= 0:
 		return fmt.Errorf("collector.reconnect_delay must be greater than zero")
+	case c.Collector.PacketTraceSize < 0:
+		return fmt.Errorf("collector.packet_trace_size must be non-negative")
 	case c.Plugins.Enabled && c.Plugins.Directory == "":
 		return fmt.Errorf("plugins.directory is required when plugins are enabled")
 	default:

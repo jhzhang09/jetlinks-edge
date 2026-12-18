@@ -1,11 +1,12 @@
 package handler
 
 import (
-	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"go.uber.org/zap"
 
 	"github.com/jhzhang09/jetlinks-edge/internal/core"
 	"github.com/jhzhang09/jetlinks-edge/internal/store"
@@ -98,12 +99,11 @@ func (h *ConnectionHandler) Create(c *gin.Context) {
 		return
 	}
 
-	// 立即热加载运行
+	// 立即热加载运行（允许初始离线，由驱动自动重连）
 	if conn.Enabled {
 		if err := h.runner.ReloadConnection(c.Request.Context(), conn.ID); err != nil {
-			_ = h.store.DeleteConnection(c.Request.Context(), conn.ID)
-			errResp(c, http.StatusInternalServerError, err)
-			return
+			zap.L().Warn("reload connection after create failed; config preserved",
+				zap.String("connectionId", conn.ID), zap.Error(err))
 		}
 	}
 	if err := h.redactConfig(&conn); err != nil {
@@ -136,6 +136,17 @@ func (h *ConnectionHandler) Update(c *gin.Context) {
 		errResp(c, http.StatusBadRequest, errMissingField("driver"))
 		return
 	}
+	if conn.Driver != existing.Driver {
+		hasGroups, err := h.store.HasGroupsByConnection(c.Request.Context(), id)
+		if err != nil {
+			errResp(c, http.StatusInternalServerError, err)
+			return
+		}
+		if hasGroups {
+			errResp(c, http.StatusConflict, &simpleErr{msg: "cannot change driver while collection groups reference this connection"})
+			return
+		}
+	}
 
 	// 补全默认配置与参数校验；密码占位符表示保留原值。
 	merged := conn.Config
@@ -162,17 +173,10 @@ func (h *ConnectionHandler) Update(c *gin.Context) {
 		return
 	}
 
-	// 热重启物理连接，并重新唤起该连接下所有已启用的 Group
+	// 热重启物理连接，不因远端设备暂不可达而回滚合法的配置保存。
 	if err := h.runner.ReloadConnection(c.Request.Context(), id); err != nil {
-		rollbackErr := h.store.SaveConnection(c.Request.Context(), existing)
-		if rollbackErr == nil {
-			rollbackErr = h.runner.ReloadConnection(c.Request.Context(), id)
-		}
-		if rollbackErr != nil {
-			err = fmt.Errorf("apply connection update: %w; rollback failed: %v", err, rollbackErr)
-		}
-		errResp(c, http.StatusInternalServerError, err)
-		return
+		zap.L().Warn("reload connection after update failed; saved configuration retained",
+			zap.String("connectionId", id), zap.Error(err))
 	}
 	if err := h.redactConfig(&conn); err != nil {
 		errResp(c, http.StatusInternalServerError, err)
@@ -181,10 +185,71 @@ func (h *ConnectionHandler) Update(c *gin.Context) {
 	c.JSON(http.StatusOK, conn)
 }
 
+// Test 测试南向连接连通性（支持传入连接 ID 以复用已保存凭据）。
+func (h *ConnectionHandler) Test(c *gin.Context) {
+	var req struct {
+		ID     string                 `json:"id"`
+		Driver string                 `json:"driver"`
+		Config map[string]interface{} `json:"config"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		errResp(c, http.StatusBadRequest, err)
+		return
+	}
+	cfg := req.Config
+	if req.ID != "" {
+		existing, err := h.store.GetConnection(c.Request.Context(), req.ID)
+		if err != nil {
+			errResp(c, http.StatusInternalServerError, err)
+			return
+		}
+		if existing != nil {
+			if req.Driver == "" {
+				req.Driver = existing.Driver
+			}
+			if cfg == nil {
+				cfg = existing.Config
+			} else if req.Driver == existing.Driver {
+				if merged, err := h.runner.MergeDriverSensitiveConfig(req.Driver, cfg, existing.Config); err == nil {
+					cfg = merged
+				}
+			}
+		}
+	}
+	if req.Driver == "" {
+		errResp(c, http.StatusBadRequest, errMissingField("driver"))
+		return
+	}
+	normCfg, err := h.runner.DefaultDriverConfig(req.Driver, cfg)
+	if err != nil {
+		errResp(c, http.StatusBadRequest, err)
+		return
+	}
+	if err := h.runner.ValidateDriverConfig(req.Driver, normCfg); err != nil {
+		errResp(c, http.StatusBadRequest, err)
+		return
+	}
+	latency, err := h.runner.TestConnection(c.Request.Context(), req.Driver, normCfg)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{
+			"connected": false,
+			"latencyMs": int64(latency / time.Millisecond),
+			"error":     err.Error(),
+		})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"connected": true,
+		"latencyMs": int64(latency / time.Millisecond),
+	})
+}
+
 func (h *ConnectionHandler) redactConfig(conn *core.Connection) error {
 	redacted, err := h.runner.RedactDriverConfig(conn.Driver, conn.Config)
 	if err != nil {
-		return err
+		// 插件被卸载或缺失时降级按通用敏感键名脱敏，避免管理列表报错无法打开。
+		conn.Config = core.RedactUnknownConfig(conn.Config)
+		return nil
 	}
 	conn.Config = redacted
 	return nil

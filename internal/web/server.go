@@ -36,6 +36,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 
+	"github.com/jhzhang09/jetlinks-edge/internal/auth"
 	"github.com/jhzhang09/jetlinks-edge/internal/config"
 	"github.com/jhzhang09/jetlinks-edge/internal/core"
 	"github.com/jhzhang09/jetlinks-edge/internal/externalplugin"
@@ -55,8 +56,14 @@ type Server struct {
 }
 
 // New 创建 Web 服务。
-func New(cfg *config.Config, st *store.Store, runner *core.Runner, plugins *externalplugin.Manager) *Server {
+func New(cfg *config.Config, st *store.Store, runner *core.Runner, plugins *externalplugin.Manager, authSvc ...*auth.Service) *Server {
 	st.SetAuthConfig(cfg.Web.JWTSecret, cfg.Web.TokenTTL)
+	var authService *auth.Service
+	if len(authSvc) > 0 && authSvc[0] != nil {
+		authService = authSvc[0]
+	} else {
+		authService = auth.NewService(st, cfg.Web.JWTSecret, cfg.Web.TokenTTL, cfg.Web.Production)
+	}
 
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
@@ -71,17 +78,28 @@ func New(cfg *config.Config, st *store.Store, runner *core.Runner, plugins *exte
 	r.Use(gin.Recovery())
 	r.Use(middleware.SecurityHeaders())
 	r.Use(middleware.ZapLogger(zap.L()))
-	r.Use(cors.New(cors.Config{
-		AllowOrigins:     []string{"*"},
-		AllowMethods:     []string{"GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"},
-		AllowHeaders:     []string{"*"},
-		ExposeHeaders:    []string{"Content-Length", "Authorization"},
-		AllowCredentials: false,
-		MaxAge:           12 * time.Hour,
-	}))
+	if !cfg.Web.Production {
+		r.Use(cors.New(cors.Config{
+			AllowOrigins:     []string{"*"},
+			AllowMethods:     []string{"GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"},
+			AllowHeaders:     []string{"Authorization", "Content-Type"},
+			ExposeHeaders:    []string{"Content-Length", "Authorization"},
+			AllowCredentials: false,
+			MaxAge:           12 * time.Hour,
+		}))
+	} else if len(cfg.Web.AllowedOrigins) > 0 {
+		r.Use(cors.New(cors.Config{
+			AllowOrigins:     cfg.Web.AllowedOrigins,
+			AllowMethods:     []string{"GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"},
+			AllowHeaders:     []string{"Authorization", "Content-Type"},
+			ExposeHeaders:    []string{"Content-Length", "Authorization"},
+			AllowCredentials: false,
+			MaxAge:           12 * time.Hour,
+		}))
+	}
 
 	// 创建 handler
-	authH := handler.NewAuthHandler(st, cfg)
+	authH := handler.NewAuthHandler(authService, cfg)
 	driverH := handler.NewDriverHandler(runner)
 	northAppH := handler.NewNorthAppHandler(runner)
 	groupH := handler.NewGroupHandler(runner, st)
@@ -100,54 +118,55 @@ func New(cfg *config.Config, st *store.Store, runner *core.Runner, plugins *exte
 		api.POST("/auth/login", middleware.LoginRateLimit(10, time.Minute), authH.Login)
 
 		// 需要鉴权
-		auth := api.Group("")
-		auth.Use(middleware.JWTAuth(st))
+		authGroup := api.Group("")
+		authGroup.Use(middleware.JWTAuth(authService))
 		{
-			auth.GET("/auth/me", authH.Me)
-			auth.POST("/auth/password", authH.ChangePassword)
+			authGroup.GET("/auth/me", authH.Me)
+			authGroup.POST("/auth/password", authH.ChangePassword)
 
-			auth.GET("/drivers", driverH.ListDrivers)
-			auth.GET("/extensions/drivers", driverH.ListDriverExtensions)
-			auth.GET("/extensions/north-apps", driverH.ListNorthExtensions)
+			authGroup.GET("/drivers", driverH.ListDrivers)
+			authGroup.GET("/extensions/drivers", driverH.ListDriverExtensions)
+			authGroup.GET("/extensions/north-apps", driverH.ListNorthExtensions)
 			if pluginH != nil {
-				auth.GET("/plugins", pluginH.List)
-				auth.POST("/plugins/reload", middleware.RequireRole("admin"), pluginH.Reload)
+				authGroup.GET("/plugins", pluginH.List)
+				authGroup.POST("/plugins/reload", middleware.RequireRole("admin"), pluginH.Reload)
 			}
 
-			// 物理连接通道：独立 CRUD
-			auth.GET("/connections", connectionH.List)
-			auth.GET("/connections/:id", connectionH.Get)
-			auth.POST("/connections", middleware.RequireRole("admin"), connectionH.Create)
-			auth.PUT("/connections/:id", middleware.RequireRole("admin"), connectionH.Update)
-			auth.DELETE("/connections/:id", middleware.RequireRole("admin"), connectionH.Delete)
-			auth.GET("/connections/drivers", connectionH.Drivers)
+			// 物理连接通道：独立 CRUD 与连通性测试
+			authGroup.GET("/connections", connectionH.List)
+			authGroup.GET("/connections/:id", connectionH.Get)
+			authGroup.POST("/connections", middleware.RequireRole("admin"), connectionH.Create)
+			authGroup.POST("/connections/test", middleware.RequireRole("admin"), connectionH.Test)
+			authGroup.PUT("/connections/:id", middleware.RequireRole("admin"), connectionH.Update)
+			authGroup.DELETE("/connections/:id", middleware.RequireRole("admin"), connectionH.Delete)
+			authGroup.GET("/connections/drivers", connectionH.Drivers)
 
 			// 北向应用：独立 CRUD
-			auth.GET("/north-apps", northAppH.List)
-			auth.GET("/north-apps/:id", northAppH.Get)
-			auth.POST("/north-apps", middleware.RequireRole("admin"), northAppH.Create)
-			auth.PUT("/north-apps/:id", middleware.RequireRole("admin"), northAppH.Update)
-			auth.DELETE("/north-apps/:id", middleware.RequireRole("admin"), northAppH.Delete)
-			auth.POST("/north-apps/:id/reload", middleware.RequireRole("admin"), northAppH.Reload)
+			authGroup.GET("/north-apps", northAppH.List)
+			authGroup.GET("/north-apps/:id", northAppH.Get)
+			authGroup.POST("/north-apps", middleware.RequireRole("admin"), northAppH.Create)
+			authGroup.PUT("/north-apps/:id", middleware.RequireRole("admin"), northAppH.Update)
+			authGroup.DELETE("/north-apps/:id", middleware.RequireRole("admin"), northAppH.Delete)
+			authGroup.POST("/north-apps/:id/reload", middleware.RequireRole("admin"), northAppH.Reload)
 
-			auth.GET("/groups", groupH.List)
-			auth.POST("/groups", middleware.RequireRole("admin"), groupH.Create)
-			auth.GET("/groups/:id", groupH.Get)
-			auth.PUT("/groups/:id", middleware.RequireRole("admin"), groupH.Update)
-			auth.DELETE("/groups/:id", middleware.RequireRole("admin"), groupH.Delete)
-			auth.POST("/groups/:id/reload", middleware.RequireRole("admin"), groupH.Reload)
-			auth.GET("/groups/:id/opcua/browse", groupH.BrowseOPCUA)
+			authGroup.GET("/groups", groupH.List)
+			authGroup.POST("/groups", middleware.RequireRole("admin"), groupH.Create)
+			authGroup.GET("/groups/:id", groupH.Get)
+			authGroup.PUT("/groups/:id", middleware.RequireRole("admin"), groupH.Update)
+			authGroup.DELETE("/groups/:id", middleware.RequireRole("admin"), groupH.Delete)
+			authGroup.POST("/groups/:id/reload", middleware.RequireRole("admin"), groupH.Reload)
+			authGroup.GET("/groups/:id/opcua/browse", groupH.BrowseOPCUA)
 
-			auth.GET("/groups/:id/tags", tagH.ListByGroup)
-			auth.POST("/groups/:id/tags", middleware.RequireRole("admin"), tagH.Create)
-			auth.PUT("/tags/:id", middleware.RequireRole("admin"), tagH.Update)
-			auth.DELETE("/tags/:id", middleware.RequireRole("admin"), tagH.Delete)
-			auth.POST("/tags/:id/read", tagH.Read)
-			auth.POST("/tags/:id/write", middleware.RequireRole("admin"), tagH.Write)
-			auth.GET("/groups/:id/values", tagH.LastValues)
+			authGroup.GET("/groups/:id/tags", tagH.ListByGroup)
+			authGroup.POST("/groups/:id/tags", middleware.RequireRole("admin"), tagH.Create)
+			authGroup.PUT("/tags/:id", middleware.RequireRole("admin"), tagH.Update)
+			authGroup.DELETE("/tags/:id", middleware.RequireRole("admin"), tagH.Delete)
+			authGroup.POST("/tags/:id/read", tagH.Read)
+			authGroup.POST("/tags/:id/write", middleware.RequireRole("admin"), tagH.Write)
+			authGroup.GET("/groups/:id/values", tagH.LastValues)
 
-			auth.GET("/status", statusH.Status)
-			auth.GET("/operations", statusH.Operations)
+			authGroup.GET("/status", statusH.Status)
+			authGroup.GET("/operations", statusH.Operations)
 		}
 	}
 
@@ -195,7 +214,7 @@ func New(cfg *config.Config, st *store.Store, runner *core.Runner, plugins *exte
 		serveIndex := func(c *gin.Context) {
 			data, err := fs.ReadFile(webassets.DistFS, "dist/index.html")
 			if err != nil {
-				c.String(http.StatusInternalServerError, "Internal Server Error")
+				c.String(http.StatusServiceUnavailable, "frontend assets not built; run make web")
 				return
 			}
 			c.Data(http.StatusOK, "text/html; charset=utf-8", data)

@@ -20,6 +20,7 @@
 package modbuslib
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -48,16 +49,16 @@ type Address struct {
 	Offset uint16 // 0-based
 }
 
-// ParseAddress 解析 5 位 Modbus 地址（PLC 风格）。
+// ParseAddress 解析 5 位或 6 位 Modbus 地址（PLC 风格）。
 //
-//	"00001" -> {AreaCoil, 0}
-//	"10001" -> {AreaDiscreteInput, 0}
-//	"30001" -> {AreaInputRegister, 0}
-//	"40001" -> {AreaHolding, 0}
-//	"40100" -> {AreaHolding, 99}
+//	"00001" / "000001" -> {AreaCoil, 0}
+//	"10001" / "100001" -> {AreaDiscreteInput, 0}
+//	"30001" / "300001" -> {AreaInputRegister, 0}
+//	"40001" / "400001" -> {AreaHolding, 0}
+//	"40100" / "465536" -> {AreaHolding, 99} / {AreaHolding, 65535}
 func ParseAddress(s string) (Address, error) {
 	s = strings.TrimSpace(s)
-	if len(s) != 5 {
+	if len(s) != 5 && len(s) != 6 {
 		return Address{}, fmt.Errorf("invalid modbus address: %q", s)
 	}
 	switch s[0] {
@@ -103,24 +104,33 @@ func (a Address) IsWrite() bool {
 	return a.Area == AreaCoil || a.Area == AreaHolding
 }
 
-// String 还原为 5 位字符串。
+// String 还原为 5 位字符串（超出 9999 时自动使用 6 位格式）。
 func (a Address) String() string {
-	return fmt.Sprintf("%d%04d", a.Area, a.Offset+1)
+	n := uint32(a.Offset) + 1
+	if n >= 10000 {
+		return fmt.Sprintf("%d%05d", a.Area, n)
+	}
+	return fmt.Sprintf("%d%04d", a.Area, n)
 }
 
 // ============ TCP 客户端 ============
 
+// TraceHook 原始 Modbus TCP 报文抓包回调（direction 为 "tx" 或 "rx"）。
+type TraceHook func(direction string, frame []byte)
+
 // TCPClient Modbus TCP 客户端。
 // 并发安全：通过互斥锁串行化请求（Modbus 协议本身在同一条链路上也不可并行）。
 type TCPClient struct {
-	addr     string
-	timeout  time.Duration
-	idleTime time.Duration
-	slaveID  byte
-	mu       sync.Mutex
-	conn     net.Conn
-	tid      uint32
-	lastUse  time.Time
+	addr      string
+	timeout   time.Duration
+	idleTime  time.Duration
+	slaveID   byte
+	mu        sync.Mutex
+	hookMu    sync.RWMutex
+	traceHook TraceHook
+	conn      net.Conn
+	tid       uint32
+	lastUse   time.Time
 }
 
 // NewTCPClient 创建一个 Modbus TCP 客户端。
@@ -133,18 +143,46 @@ func NewTCPClient(host string, port int, slaveID byte, timeout, idleTimeout time
 	}
 }
 
-// Connect 主动建立连接（如已连接则复用）。
-func (c *TCPClient) Connect() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.connectLocked()
+// SetTraceHook 设置或取消原始报文抓包回调。
+func (c *TCPClient) SetTraceHook(hook TraceHook) {
+	c.hookMu.Lock()
+	c.traceHook = hook
+	c.hookMu.Unlock()
 }
 
-func (c *TCPClient) connectLocked() error {
+func (c *TCPClient) emitTrace(direction string, frame []byte) {
+	c.hookMu.RLock()
+	hook := c.traceHook
+	c.hookMu.RUnlock()
+	if hook == nil || len(frame) == 0 {
+		return
+	}
+	cp := make([]byte, len(frame))
+	copy(cp, frame)
+	hook(direction, cp)
+}
+
+// Connect 主动建立连接（如已连接则复用）。
+func (c *TCPClient) Connect() error {
+	return c.ConnectContext(context.Background())
+}
+
+// ConnectContext 使用带超时的上下文建立连接（如已连接则复用）。
+func (c *TCPClient) ConnectContext(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.connectLocked(ctx)
+}
+
+func (c *TCPClient) connectLocked(ctx context.Context) error {
 	if c.conn != nil {
 		return nil
 	}
-	conn, err := net.DialTimeout("tcp", c.addr, c.timeout)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dialer := net.Dialer{Timeout: c.timeout}
+	conn, err := dialer.DialContext(ctx, "tcp", c.addr)
 	if err != nil {
 		return fmt.Errorf("dial modbus: %w", err)
 	}
@@ -183,19 +221,32 @@ func (c *TCPClient) checkIdle() {
 	}
 }
 
-// request 发送请求并读取响应。
-func (c *TCPClient) request(pdu []byte) ([]byte, error) {
-	return c.requestWithSlaveID(c.slaveID, pdu)
+func (c *TCPClient) resetConnLocked() {
+	if c.conn != nil {
+		_ = c.conn.Close()
+		c.conn = nil
+	}
 }
 
-// requestWithSlaveID 发送请求并读取响应，允许动态覆盖 UnitID / slaveID。
-func (c *TCPClient) requestWithSlaveID(slaveID byte, pdu []byte) ([]byte, error) {
+// request 发送请求并读取响应。
+func (c *TCPClient) request(pdu []byte) ([]byte, error) {
+	return c.requestWithSlaveIDContext(context.Background(), c.slaveID, pdu)
+}
+
+// requestWithSlaveIDContext 发送请求并读取响应，支持上下文截止时间并在协议头失步时重置连接。
+func (c *TCPClient) requestWithSlaveIDContext(ctx context.Context, slaveID byte, pdu []byte) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.idleTime > 0 {
 		c.checkIdle()
 	}
-	if err := c.connectLocked(); err != nil {
+	if err := c.connectLocked(ctx); err != nil {
 		return nil, err
 	}
 	tid := atomic.AddUint32(&c.tid, 1)
@@ -208,53 +259,75 @@ func (c *TCPClient) requestWithSlaveID(slaveID byte, pdu []byte) ([]byte, error)
 	hdr[6] = slaveID
 	frame := append(hdr, pdu...)
 
-	_ = c.conn.SetDeadline(time.Now().Add(c.timeout))
+	deadline := time.Now().Add(c.timeout)
+	if c.timeout <= 0 {
+		deadline = time.Now().Add(3 * time.Second)
+	}
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	_ = c.conn.SetDeadline(deadline)
+
+	c.emitTrace("tx", frame)
 	if _, err := c.conn.Write(frame); err != nil {
-		_ = c.conn.Close()
-		c.conn = nil
+		c.resetConnLocked()
 		return nil, fmt.Errorf("write modbus: %w", err)
 	}
 
 	// 读 MBAP 头
 	rhdr := make([]byte, 7)
 	if _, err := io.ReadFull(c.conn, rhdr); err != nil {
-		_ = c.conn.Close()
-		c.conn = nil
+		c.resetConnLocked()
 		return nil, fmt.Errorf("read mbap: %w", err)
 	}
 	plen := binary.BigEndian.Uint16(rhdr[4:6])
 	if binary.BigEndian.Uint16(rhdr[0:2]) != uint16(tid) {
+		c.resetConnLocked()
 		return nil, errors.New("modbus transaction id mismatch")
 	}
 	if binary.BigEndian.Uint16(rhdr[2:4]) != 0 {
+		c.resetConnLocked()
 		return nil, errors.New("invalid modbus protocol id")
 	}
 	if rhdr[6] != slaveID {
+		c.resetConnLocked()
 		return nil, errors.New("modbus unit id mismatch")
 	}
 	if plen < 2 || plen > 254 {
+		c.resetConnLocked()
 		return nil, errors.New("invalid modbus response length")
 	}
 	body := make([]byte, plen-1) // 已读 1 字节 (UID)
 	if _, err := io.ReadFull(c.conn, body); err != nil {
-		_ = c.conn.Close()
-		c.conn = nil
+		c.resetConnLocked()
 		return nil, fmt.Errorf("read body: %w", err)
 	}
+	c.emitTrace("rx", append(append([]byte(nil), rhdr...), body...))
 	c.lastUse = time.Now()
 	// body[0] = FC
 	if body[0] != pdu[0] && body[0] != pdu[0]|0x80 {
+		c.resetConnLocked()
 		return nil, errors.New("modbus function code mismatch")
 	}
 	if body[0]&0x80 != 0 {
-		// 异常
+		// 异常（从站级协议异常不关闭 TCP 连接，避免影响同链路上其他从站）
 		ec := byte(0)
 		if len(body) > 1 {
 			ec = body[1]
 		}
-		return nil, fmt.Errorf("modbus exception: fc=%x code=%d", body[0]&^0x80, ec)
+		return nil, &ExceptionError{FunctionCode: body[0] &^ 0x80, ExceptionCode: ec}
 	}
 	return body[1:], nil
+}
+
+// ExceptionError 表示 Modbus 从站返回的协议级异常（链路本身仍健康）。
+type ExceptionError struct {
+	FunctionCode  byte
+	ExceptionCode byte
+}
+
+func (e *ExceptionError) Error() string {
+	return fmt.Sprintf("modbus exception: fc=%x code=%d", e.FunctionCode, e.ExceptionCode)
 }
 
 // ============ FC 实现 ============
@@ -483,7 +556,7 @@ func EncodeBytes(value interface{}, byteOrder string, isUnsigned bool, isFloat b
 			}
 			binary.BigEndian.PutUint16(bs[:], uint16(v))
 		}
-		return reorder(bs[:], reverseOrder(bo)), nil
+		return reorder(bs[:], invertOrder(bo)), nil
 	}
 	if size == 4 {
 		bo, err := normalizeOrder(byteOrder, "ABCD")
@@ -510,7 +583,7 @@ func EncodeBytes(value interface{}, byteOrder string, isUnsigned bool, isFloat b
 			}
 			binary.BigEndian.PutUint32(bs[:], uint32(v))
 		}
-		return reorder(bs[:], reverseOrder(bo)), nil
+		return reorder(bs[:], invertOrder(bo)), nil
 	}
 	if size == 8 {
 		bo, err := normalizeOrder(byteOrder, "ABCDEFGH")
@@ -537,7 +610,7 @@ func EncodeBytes(value interface{}, byteOrder string, isUnsigned bool, isFloat b
 			}
 			binary.BigEndian.PutUint64(bs[:], uint64(v))
 		}
-		return reorder(bs[:], reverseOrder(bo)), nil
+		return reorder(bs[:], invertOrder(bo)), nil
 	}
 	return nil, fmt.Errorf("unsupported encode size: %d", size)
 }
@@ -575,7 +648,16 @@ func toByte(v interface{}) (byte, bool) {
 
 func toInt16(v interface{}) (int16, bool) {
 	switch x := v.(type) {
+	case bool:
+		if x {
+			return 1, true
+		}
+		return 0, true
 	case int:
+		return int16(x), true
+	case int8:
+		return int16(x), true
+	case uint8:
 		return int16(x), true
 	case int16:
 		return x, true
@@ -599,7 +681,16 @@ func toInt16(v interface{}) (int16, bool) {
 
 func toUint16(v interface{}) (uint16, bool) {
 	switch x := v.(type) {
+	case bool:
+		if x {
+			return 1, true
+		}
+		return 0, true
 	case int:
+		return uint16(x), true
+	case int8:
+		return uint16(x), true
+	case uint8:
 		return uint16(x), true
 	case int16:
 		return uint16(x), true
@@ -625,6 +716,10 @@ func toInt32(v interface{}) (int32, bool) {
 	switch x := v.(type) {
 	case int:
 		return int32(x), true
+	case int16:
+		return int32(x), true
+	case uint16:
+		return int32(x), true
 	case int32:
 		return x, true
 	case int64:
@@ -644,6 +739,10 @@ func toInt32(v interface{}) (int32, bool) {
 func toUint32(v interface{}) (uint32, bool) {
 	switch x := v.(type) {
 	case int:
+		return uint32(x), true
+	case int16:
+		return uint32(x), true
+	case uint16:
 		return uint32(x), true
 	case int32:
 		return uint32(x), true
@@ -665,7 +764,13 @@ func toInt64(v interface{}) (int64, bool) {
 	switch x := v.(type) {
 	case int:
 		return int64(x), true
+	case int16:
+		return int64(x), true
+	case uint16:
+		return int64(x), true
 	case int32:
+		return int64(x), true
+	case uint32:
 		return int64(x), true
 	case int64:
 		return x, true
@@ -683,7 +788,13 @@ func toUint64(v interface{}) (uint64, bool) {
 	switch x := v.(type) {
 	case int:
 		return uint64(x), true
+	case int16:
+		return uint64(x), true
+	case uint16:
+		return uint64(x), true
 	case int32:
+		return uint64(x), true
+	case uint32:
 		return uint64(x), true
 	case int64:
 		return uint64(x), true
@@ -701,9 +812,17 @@ func toFloat32(v interface{}) (float32, bool) {
 	switch x := v.(type) {
 	case int:
 		return float32(x), true
+	case int16:
+		return float32(x), true
+	case uint16:
+		return float32(x), true
 	case int32:
 		return float32(x), true
+	case uint32:
+		return float32(x), true
 	case int64:
+		return float32(x), true
+	case uint64:
 		return float32(x), true
 	case float32:
 		return x, true
@@ -717,9 +836,17 @@ func toFloat64(v interface{}) (float64, bool) {
 	switch x := v.(type) {
 	case int:
 		return float64(x), true
+	case int16:
+		return float64(x), true
+	case uint16:
+		return float64(x), true
 	case int32:
 		return float64(x), true
+	case uint32:
+		return float64(x), true
 	case int64:
+		return float64(x), true
+	case uint64:
 		return float64(x), true
 	case float32:
 		return float64(x), true
@@ -764,17 +891,22 @@ func reorder(data []byte, order string) []byte {
 	return out
 }
 
-func reverseOrder(order string) string {
-	rs := []rune(order)
-	for i, j := 0, len(rs)-1; i < j; i, j = i+1, j-1 {
-		rs[i], rs[j] = rs[j], rs[i]
+// invertOrder 返回给定字节序置换的逆置换，确保 EncodeBytes 与 DecodeBytes 严格互逆。
+func invertOrder(order string) string {
+	inv := make([]byte, len(order))
+	for i := 0; i < len(order); i++ {
+		inv[order[i]-'A'] = byte('A' + i)
 	}
-	return string(rs)
+	return string(inv)
 }
 
 // ============ WithSlaveID 实现 ============
 
 func (c *TCPClient) ReadCoilsWithSlaveID(slaveID byte, addr, quantity uint16) ([]byte, error) {
+	return c.ReadCoilsWithSlaveIDContext(context.Background(), slaveID, addr, quantity)
+}
+
+func (c *TCPClient) ReadCoilsWithSlaveIDContext(ctx context.Context, slaveID byte, addr, quantity uint16) ([]byte, error) {
 	if quantity < 1 || quantity > 2000 {
 		return nil, errors.New("quantity out of range (1-2000)")
 	}
@@ -782,7 +914,7 @@ func (c *TCPClient) ReadCoilsWithSlaveID(slaveID byte, addr, quantity uint16) ([
 	pdu[0] = 0x01
 	binary.BigEndian.PutUint16(pdu[1:3], addr)
 	binary.BigEndian.PutUint16(pdu[3:5], quantity)
-	resp, err := c.requestWithSlaveID(slaveID, pdu)
+	resp, err := c.requestWithSlaveIDContext(ctx, slaveID, pdu)
 	if err != nil {
 		return nil, err
 	}
@@ -790,6 +922,10 @@ func (c *TCPClient) ReadCoilsWithSlaveID(slaveID byte, addr, quantity uint16) ([
 }
 
 func (c *TCPClient) ReadDiscreteInputsWithSlaveID(slaveID byte, addr, quantity uint16) ([]byte, error) {
+	return c.ReadDiscreteInputsWithSlaveIDContext(context.Background(), slaveID, addr, quantity)
+}
+
+func (c *TCPClient) ReadDiscreteInputsWithSlaveIDContext(ctx context.Context, slaveID byte, addr, quantity uint16) ([]byte, error) {
 	if quantity < 1 || quantity > 2000 {
 		return nil, errors.New("quantity out of range (1-2000)")
 	}
@@ -797,7 +933,7 @@ func (c *TCPClient) ReadDiscreteInputsWithSlaveID(slaveID byte, addr, quantity u
 	pdu[0] = 0x02
 	binary.BigEndian.PutUint16(pdu[1:3], addr)
 	binary.BigEndian.PutUint16(pdu[3:5], quantity)
-	resp, err := c.requestWithSlaveID(slaveID, pdu)
+	resp, err := c.requestWithSlaveIDContext(ctx, slaveID, pdu)
 	if err != nil {
 		return nil, err
 	}
@@ -805,6 +941,10 @@ func (c *TCPClient) ReadDiscreteInputsWithSlaveID(slaveID byte, addr, quantity u
 }
 
 func (c *TCPClient) ReadHoldingRegistersWithSlaveID(slaveID byte, addr, quantity uint16) ([]byte, error) {
+	return c.ReadHoldingRegistersWithSlaveIDContext(context.Background(), slaveID, addr, quantity)
+}
+
+func (c *TCPClient) ReadHoldingRegistersWithSlaveIDContext(ctx context.Context, slaveID byte, addr, quantity uint16) ([]byte, error) {
 	if quantity < 1 || quantity > 125 {
 		return nil, errors.New("quantity out of range (1-125)")
 	}
@@ -812,7 +952,7 @@ func (c *TCPClient) ReadHoldingRegistersWithSlaveID(slaveID byte, addr, quantity
 	pdu[0] = 0x03
 	binary.BigEndian.PutUint16(pdu[1:3], addr)
 	binary.BigEndian.PutUint16(pdu[3:5], quantity)
-	resp, err := c.requestWithSlaveID(slaveID, pdu)
+	resp, err := c.requestWithSlaveIDContext(ctx, slaveID, pdu)
 	if err != nil {
 		return nil, err
 	}
@@ -820,6 +960,10 @@ func (c *TCPClient) ReadHoldingRegistersWithSlaveID(slaveID byte, addr, quantity
 }
 
 func (c *TCPClient) ReadInputRegistersWithSlaveID(slaveID byte, addr, quantity uint16) ([]byte, error) {
+	return c.ReadInputRegistersWithSlaveIDContext(context.Background(), slaveID, addr, quantity)
+}
+
+func (c *TCPClient) ReadInputRegistersWithSlaveIDContext(ctx context.Context, slaveID byte, addr, quantity uint16) ([]byte, error) {
 	if quantity < 1 || quantity > 125 {
 		return nil, errors.New("quantity out of range (1-125)")
 	}
@@ -827,7 +971,7 @@ func (c *TCPClient) ReadInputRegistersWithSlaveID(slaveID byte, addr, quantity u
 	pdu[0] = 0x04
 	binary.BigEndian.PutUint16(pdu[1:3], addr)
 	binary.BigEndian.PutUint16(pdu[3:5], quantity)
-	resp, err := c.requestWithSlaveID(slaveID, pdu)
+	resp, err := c.requestWithSlaveIDContext(ctx, slaveID, pdu)
 	if err != nil {
 		return nil, err
 	}
@@ -835,24 +979,56 @@ func (c *TCPClient) ReadInputRegistersWithSlaveID(slaveID byte, addr, quantity u
 }
 
 func (c *TCPClient) WriteSingleCoilWithSlaveID(slaveID byte, addr uint16, value uint16) error {
+	return c.WriteSingleCoilWithSlaveIDContext(context.Background(), slaveID, addr, value)
+}
+
+func (c *TCPClient) WriteSingleCoilWithSlaveIDContext(ctx context.Context, slaveID byte, addr uint16, value uint16) error {
 	pdu := make([]byte, 5)
 	pdu[0] = 0x05
 	binary.BigEndian.PutUint16(pdu[1:3], addr)
 	binary.BigEndian.PutUint16(pdu[3:5], value)
-	_, err := c.requestWithSlaveID(slaveID, pdu)
+	_, err := c.requestWithSlaveIDContext(ctx, slaveID, pdu)
 	return err
 }
 
 func (c *TCPClient) WriteSingleRegisterWithSlaveID(slaveID byte, addr uint16, value uint16) error {
+	return c.WriteSingleRegisterWithSlaveIDContext(context.Background(), slaveID, addr, value)
+}
+
+func (c *TCPClient) WriteSingleRegisterWithSlaveIDContext(ctx context.Context, slaveID byte, addr uint16, value uint16) error {
 	pdu := make([]byte, 5)
 	pdu[0] = 0x06
 	binary.BigEndian.PutUint16(pdu[1:3], addr)
 	binary.BigEndian.PutUint16(pdu[3:5], value)
-	_, err := c.requestWithSlaveID(slaveID, pdu)
+	_, err := c.requestWithSlaveIDContext(ctx, slaveID, pdu)
+	return err
+}
+
+func (c *TCPClient) WriteMultipleCoilsWithSlaveIDContext(ctx context.Context, slaveID byte, addr uint16, values []bool) error {
+	n := uint16(len(values))
+	if n < 1 || n > 1968 {
+		return errors.New("quantity out of range (1-1968)")
+	}
+	byteCount := (int(n) + 7) / 8
+	pdu := make([]byte, 6+byteCount)
+	pdu[0] = 0x0F
+	binary.BigEndian.PutUint16(pdu[1:3], addr)
+	binary.BigEndian.PutUint16(pdu[3:5], n)
+	pdu[5] = byte(byteCount)
+	for i, v := range values {
+		if v {
+			pdu[6+i/8] |= 1 << (uint(i) % 8)
+		}
+	}
+	_, err := c.requestWithSlaveIDContext(ctx, slaveID, pdu)
 	return err
 }
 
 func (c *TCPClient) WriteMultipleRegistersWithSlaveID(slaveID byte, addr uint16, values []uint16) error {
+	return c.WriteMultipleRegistersWithSlaveIDContext(context.Background(), slaveID, addr, values)
+}
+
+func (c *TCPClient) WriteMultipleRegistersWithSlaveIDContext(ctx context.Context, slaveID byte, addr uint16, values []uint16) error {
 	n := uint16(len(values))
 	if n < 1 || n > 123 {
 		return errors.New("quantity out of range (1-123)")
@@ -865,6 +1041,6 @@ func (c *TCPClient) WriteMultipleRegistersWithSlaveID(slaveID byte, addr uint16,
 	for i, v := range values {
 		binary.BigEndian.PutUint16(pdu[6+i*2:8+i*2], v)
 	}
-	_, err := c.requestWithSlaveID(slaveID, pdu)
+	_, err := c.requestWithSlaveIDContext(ctx, slaveID, pdu)
 	return err
 }

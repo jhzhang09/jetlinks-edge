@@ -173,7 +173,8 @@ func (h *NorthAppHandler) Update(c *gin.Context) {
 func (h *NorthAppHandler) redactConfig(n *core.NorthApp) error {
 	redacted, err := h.runner.RedactNorthConfig(n.Type, n.Config)
 	if err != nil {
-		return err
+		n.Config = core.RedactUnknownConfig(n.Config)
+		return nil
 	}
 	n.Config = redacted
 	return nil

@@ -7,19 +7,19 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/jhzhang09/jetlinks-edge/internal/auth"
 	"github.com/jhzhang09/jetlinks-edge/internal/config"
-	"github.com/jhzhang09/jetlinks-edge/internal/store"
 )
 
 // AuthHandler 鉴权相关。
 type AuthHandler struct {
-	store *store.Store
-	cfg   *config.Config
+	auth *auth.Service
+	cfg  *config.Config
 }
 
 // NewAuthHandler 构造器。
-func NewAuthHandler(s *store.Store, cfg *config.Config) *AuthHandler {
-	return &AuthHandler{store: s, cfg: cfg}
+func NewAuthHandler(authSvc *auth.Service, cfg *config.Config) *AuthHandler {
+	return &AuthHandler{auth: authSvc, cfg: cfg}
 }
 
 // Login 登录。
@@ -32,7 +32,7 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	tk, u, err := h.store.Login(req.Username, req.Password)
+	tk, u, err := h.auth.Login(c.Request.Context(), req.Username, req.Password)
 	if err != nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
 		return
@@ -70,7 +70,7 @@ func (h *AuthHandler) ChangePassword(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 		return
 	}
-	if err := h.store.ChangePassword(userID, req.OldPassword, req.NewPassword); err != nil {
+	if err := h.auth.ChangePassword(c.Request.Context(), userID, req.OldPassword, req.NewPassword); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}

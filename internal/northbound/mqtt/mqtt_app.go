@@ -27,15 +27,16 @@ const mqttOperationTimeout = 10 * time.Second
 
 // AppConfig 通用 MQTT 北向配置。
 type AppConfig struct {
-	Broker       string `json:"broker"`       // 示例: tcp://127.0.0.1:1883
-	ClientID     string `json:"clientId"`     // 客户端标识符，如留空，将使用随机 ID
-	Username     string `json:"username"`     // 用户名（可选）
-	Password     string `json:"password"`     // 密码（可选）
-	CleanSession bool   `json:"cleanSession"` // 默认 true
-	KeepAlive    int    `json:"keepAlive"`    // keepalive 时间（秒），默认 30
-	UploadTopic  string `json:"uploadTopic"`  // 属性上送主题，支持 {appId}, {groupId}, {deviceId} 占位符
-	WriteTopic   string `json:"writeTopic"`   // 写指令订阅主题（可选）
-	QoS          byte   `json:"qos"`          // MQTT 交付等级，0=最多一次，1=至少一次
+	Broker        string `json:"broker"`        // 示例: tcp://127.0.0.1:1883
+	ClientID      string `json:"clientId"`      // 客户端标识符，如留空，将使用随机 ID
+	Username      string `json:"username"`      // 用户名（可选）
+	Password      string `json:"password"`      // 密码（可选）
+	CleanSession  bool   `json:"cleanSession"`  // 默认 true
+	KeepAlive     int    `json:"keepAlive"`     // keepalive 时间（秒），默认 30
+	UploadTopic   string `json:"uploadTopic"`   // 属性上送主题，支持 {appId}, {groupId}, {deviceId} 占位符
+	WriteTopic    string `json:"writeTopic"`    // 下行控制订阅主题，支持 {appId}, {groupId}, {deviceId} 占位符
+	PayloadFormat string `json:"payloadFormat"` // 上送载荷格式: values (默认) 或 tags
+	QoS           byte   `json:"qos"`           // MQTT 交付等级，0=最多一次，1=至少一次
 }
 
 type app struct {
@@ -111,7 +112,7 @@ func Descriptor() core.ExtensionDescriptor {
 		Name:         "Generic MQTT",
 		Description:  "将采集数据上送到通用 MQTT Broker（支持按采集组和北向应用自定义主题及下行控制）",
 		Version:      "1.0.0",
-		Capabilities: []string{"report", "write-command", "shared-connection"},
+		Capabilities: []string{"report", "read-command", "write-command", "shared-connection"},
 		ConfigSchema: []core.ConfigField{
 			{Key: "broker", Label: "Broker 地址", Type: core.ConfigFieldText, Required: true, DefaultValue: "tcp://127.0.0.1:1883", Placeholder: "tcp://127.0.0.1:1883"},
 			{Key: "clientId", Label: "Client ID", Type: core.ConfigFieldText, Required: false, Placeholder: "留空时默认按应用ID生成"},
@@ -120,7 +121,8 @@ func Descriptor() core.ExtensionDescriptor {
 			{Key: "cleanSession", Label: "清理会话", Type: core.ConfigFieldBoolean, DefaultValue: true},
 			{Key: "keepAlive", Label: "Keep Alive（秒）", Type: core.ConfigFieldNumber, DefaultValue: 30, Min: mqttNumberPointer(5), Max: mqttNumberPointer(3600)},
 			{Key: "uploadTopic", Label: "上送主题", Type: core.ConfigFieldText, Required: true, DefaultValue: "/edge/{appId}/upload", Placeholder: "/edge/{appId}/upload"},
-			{Key: "writeTopic", Label: "指令下发订阅主题", Type: core.ConfigFieldText, Required: false, Placeholder: "可选，如 /edge/{appId}/write"},
+			{Key: "writeTopic", Label: "指令下发订阅主题", Type: core.ConfigFieldText, Required: false, Placeholder: "可选，如 /edge/{appId}/{groupId}/write"},
+			{Key: "payloadFormat", Label: "上送载荷格式", Type: core.ConfigFieldSelect, DefaultValue: "values", Options: []core.ConfigOption{{Label: "values (键值对象)", Value: "values"}, {Label: "tags (点位列表)", Value: "tags"}}},
 			{Key: "qos", Label: "QoS", Type: core.ConfigFieldSelect, DefaultValue: 0, Options: []core.ConfigOption{{Label: "0 - 最多一次", Value: 0}, {Label: "1 - 至少一次", Value: 1}}},
 		},
 	}
@@ -132,8 +134,9 @@ func mqttNumberPointer(value float64) *float64 {
 
 func parseAppConfig(m map[string]interface{}) (AppConfig, error) {
 	cfg := AppConfig{
-		CleanSession: true,
-		KeepAlive:    30,
+		CleanSession:  true,
+		KeepAlive:     30,
+		PayloadFormat: "values",
 	}
 	raw, err := json.Marshal(m)
 	if err != nil {
@@ -144,6 +147,13 @@ func parseAppConfig(m map[string]interface{}) (AppConfig, error) {
 	}
 	if cfg.Broker == "" {
 		return cfg, fmt.Errorf("generic-mqtt: broker is required")
+	}
+	cfg.PayloadFormat = strings.ToLower(strings.TrimSpace(cfg.PayloadFormat))
+	if cfg.PayloadFormat == "" {
+		cfg.PayloadFormat = "values"
+	}
+	if cfg.PayloadFormat != "values" && cfg.PayloadFormat != "tags" {
+		return cfg, fmt.Errorf("generic-mqtt: payloadFormat must be values or tags")
 	}
 	if cfg.QoS > 1 {
 		return cfg, fmt.Errorf("generic-mqtt: qos must be 0 or 1")
@@ -253,7 +263,7 @@ func (a *app) onConnect(c mqtt.Client) {
 	if a.cfg.WriteTopic == "" {
 		return
 	}
-	topic := strings.ReplaceAll(a.cfg.WriteTopic, "{appId}", a.appID)
+	topic := resolveWriteSubscribeTopic(a.cfg.WriteTopic, a.appID)
 	// 订阅命令下发主题
 	if err := waitMQTTToken(a.ctx, c.Subscribe(topic, a.cfg.QoS, a.onMessageReceived)); err != nil {
 		zap.L().Error("generic-mqtt: failed to subscribe to write topic", zap.String("topic", topic), zap.Error(err))
@@ -262,33 +272,146 @@ func (a *app) onConnect(c mqtt.Client) {
 	}
 }
 
-// onMessageReceived 处理接收到的下行 MQTT 消息。
-// 支持格式：{"groupId": "...", "tag": "...", "value": 12.3} 或 {"properties": {"tag1": 100}}
-func (a *app) onMessageReceived(c mqtt.Client, m mqtt.Message) {
+func resolveWriteSubscribeTopic(template, appID string) string {
+	topic := strings.ReplaceAll(template, "{appId}", appID)
+	topic = strings.ReplaceAll(topic, "{groupId}", "+")
+	topic = strings.ReplaceAll(topic, "{deviceId}", "+")
+	return topic
+}
+
+func extractTopicTokens(template, appID, actualTopic string) (groupID, deviceID string) {
+	if template == "" || actualTopic == "" {
+		return "", ""
+	}
+	resolved := strings.ReplaceAll(template, "{appId}", appID)
+	tplParts := strings.Split(resolved, "/")
+	actParts := strings.Split(actualTopic, "/")
+	if len(tplParts) != len(actParts) {
+		return "", ""
+	}
+	for i, seg := range tplParts {
+		switch seg {
+		case "{groupId}":
+			groupID = actParts[i]
+		case "{deviceId}":
+			deviceID = actParts[i]
+		}
+	}
+	return groupID, deviceID
+}
+
+func (a *app) findGroupIDByDevice(deviceID string) string {
+	if deviceID == "" {
+		return ""
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	for id, g := range a.groups {
+		if g != nil && g.Device.DeviceID == deviceID {
+			return id
+		}
+	}
+	return ""
+}
+
+func parseInboundCommand(template, appID, incomingTopic string, raw []byte, resolveDevice func(string) string) (core.NorthCommand, error) {
 	var body struct {
-		GroupID    string                 `json:"groupId"`
-		Tag        string                 `json:"tag"`
-		Value      interface{}            `json:"value"`
-		Properties map[string]interface{} `json:"properties"`
+		ID         string          `json:"id"`
+		MessageID  string          `json:"messageId"`
+		Type       string          `json:"type"`
+		Action     string          `json:"action"`
+		GroupID    string          `json:"groupId"`
+		DeviceID   string          `json:"deviceId"`
+		Tag        string          `json:"tag"`
+		Value      interface{}     `json:"value"`
+		Tags       []string        `json:"tags"`
+		Properties json.RawMessage `json:"properties"`
 	}
-	if err := json.Unmarshal(m.Payload(), &body); err != nil {
-		zap.L().Warn("generic-mqtt: failed to unmarshal command payload", zap.String("payload", string(m.Payload())), zap.Error(err))
-		return
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return core.NorthCommand{}, err
 	}
 
-	// 构造 core.NorthCommand
-	var cmd core.NorthCommand
-	cmd.ID = uuid.NewString()
-	cmd.GroupID = body.GroupID
+	topicGroupID, topicDeviceID := extractTopicTokens(template, appID, incomingTopic)
+	groupID := body.GroupID
+	if groupID == "" {
+		groupID = topicGroupID
+	}
+	deviceID := body.DeviceID
+	if deviceID == "" {
+		deviceID = topicDeviceID
+	}
+	if groupID == "" && deviceID != "" && resolveDevice != nil {
+		groupID = resolveDevice(deviceID)
+	}
+
+	cmdID := body.MessageID
+	if cmdID == "" {
+		cmdID = body.ID
+	}
+	if cmdID == "" {
+		cmdID = uuid.NewString()
+	}
+
+	action := strings.ToLower(strings.TrimSpace(body.Type))
+	if action == "" {
+		action = strings.ToLower(strings.TrimSpace(body.Action))
+	}
+
+	cmd := core.NorthCommand{
+		ID:       cmdID,
+		GroupID:  groupID,
+		DeviceID: deviceID,
+	}
+
+	isRead := action == "read" || action == "read-property"
+	if !isRead && action == "" {
+		trimmed := strings.TrimSpace(string(body.Properties))
+		if len(body.Tags) > 0 || (len(trimmed) > 0 && trimmed[0] == '[') {
+			isRead = true
+		}
+	}
+
+	if isRead {
+		cmd.Type = "read-property"
+		var propList []string
+		if len(body.Tags) > 0 {
+			propList = append(propList, body.Tags...)
+		} else if len(body.Properties) > 0 && string(body.Properties) != "null" {
+			if err := json.Unmarshal(body.Properties, &propList); err != nil {
+				return core.NorthCommand{}, fmt.Errorf("generic-mqtt: invalid read properties list: %w", err)
+			}
+		} else if body.Tag != "" {
+			propList = []string{body.Tag}
+		}
+		payload := map[string]interface{}{}
+		if len(propList) > 0 {
+			payload["properties"] = propList
+		}
+		cmd.Payload = payload
+		return cmd, nil
+	}
+
 	cmd.Type = "write-property"
-
-	// 如果提供的是 values 点位，映射为 properties 结构
-	if body.Properties != nil {
-		cmd.Payload = map[string]interface{}{"properties": body.Properties}
-	} else if body.Tag != "" {
+	if len(body.Properties) > 0 && string(body.Properties) != "null" {
+		var propsMap map[string]interface{}
+		if err := json.Unmarshal(body.Properties, &propsMap); err != nil {
+			return core.NorthCommand{}, fmt.Errorf("generic-mqtt: invalid write properties map: %w", err)
+		}
+		cmd.Payload = map[string]interface{}{"properties": propsMap}
+		return cmd, nil
+	}
+	if body.Tag != "" {
 		cmd.Payload = map[string]interface{}{"properties": map[string]interface{}{body.Tag: body.Value}}
-	} else {
-		zap.L().Warn("generic-mqtt: invalid command payload content", zap.String("payload", string(m.Payload())))
+		return cmd, nil
+	}
+	return core.NorthCommand{}, errors.New("generic-mqtt: invalid command payload content")
+}
+
+// onMessageReceived 处理接收到的下行 MQTT 消息。
+func (a *app) onMessageReceived(c mqtt.Client, m mqtt.Message) {
+	cmd, err := parseInboundCommand(a.cfg.WriteTopic, a.appID, m.Topic(), m.Payload(), a.findGroupIDByDevice)
+	if err != nil {
+		zap.L().Warn("generic-mqtt: ignore inbound command", zap.String("payload", string(m.Payload())), zap.Error(err))
 		return
 	}
 
@@ -330,6 +453,35 @@ func (a *app) onMessageReceived(c mqtt.Client, m mqtt.Message) {
 	}
 }
 
+func (a *app) buildUploadPayload(msg core.NorthMessage) ([]byte, error) {
+	body := map[string]interface{}{
+		"appId":     a.appID,
+		"groupId":   msg.GroupID,
+		"deviceId":  msg.DeviceID,
+		"timestamp": msg.Timestamp.UnixMilli(),
+	}
+	if a.cfg.PayloadFormat == "tags" {
+		if rawTags, exists := msg.Payload["tags"]; exists && rawTags != nil {
+			body["tags"] = rawTags
+		} else {
+			tagList := make([]map[string]interface{}, 0)
+			if props, ok := msg.Payload["properties"].(map[string]interface{}); ok {
+				for k, v := range props {
+					tagList = append(tagList, map[string]interface{}{
+						"name":    k,
+						"value":   v,
+						"quality": core.QualityGood,
+					})
+				}
+			}
+			body["tags"] = tagList
+		}
+	} else {
+		body["values"] = msg.Payload["properties"]
+	}
+	return json.Marshal(body)
+}
+
 // OnMessage 将采集到的数据发送至通用的 MQTT uploadTopic。
 func (a *app) OnMessage(ctx context.Context, msg core.NorthMessage) error {
 	a.mu.RLock()
@@ -347,13 +499,7 @@ func (a *app) OnMessage(ctx context.Context, msg core.NorthMessage) error {
 	topic = strings.ReplaceAll(topic, "{groupId}", msg.GroupID)
 	topic = strings.ReplaceAll(topic, "{deviceId}", msg.DeviceID)
 
-	// 统一输出 Payload 结构
-	payload, err := json.Marshal(map[string]interface{}{
-		"appId":     a.appID,
-		"groupId":   msg.GroupID,
-		"timestamp": msg.Timestamp.UnixMilli(),
-		"values":    msg.Payload["properties"],
-	})
+	payload, err := a.buildUploadPayload(msg)
 	if err != nil {
 		a.publishFailed.Add(1)
 		return fmt.Errorf("generic-mqtt encode report: %w", err)
