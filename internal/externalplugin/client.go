@@ -53,7 +53,6 @@ type processClient struct {
 	once       sync.Once
 	err        error
 	ctx        context.Context
-	hostCall   hostCallHandler
 	hostCallV2 hostCallV2Handler
 }
 
@@ -125,13 +124,6 @@ func startProcessV2(ctx context.Context, manifest Manifest, hostCall hostCallV2H
 		client.finish(waitErr)
 	}()
 	return client, nil
-}
-
-func (c *processClient) pid() int {
-	if c != nil && c.cmd != nil && c.cmd.Process != nil {
-		return c.cmd.Process.Pid
-	}
-	return 0
 }
 
 func logPluginStderr(pluginType string, r io.Reader) {

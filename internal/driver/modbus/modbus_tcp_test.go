@@ -398,9 +398,10 @@ func TestBatchWriteTagsCoalescesContiguousRegistersAndTracesFrames(t *testing.T)
 		traceMu.Lock()
 		defer traceMu.Unlock()
 		cp := append([]byte(nil), frame...)
-		if dir == "tx" {
+		switch dir {
+		case "tx":
 			txFrames = append(txFrames, cp)
-		} else if dir == "rx" {
+		case "rx":
 			rxFrames = append(rxFrames, cp)
 		}
 	})

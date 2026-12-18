@@ -448,16 +448,6 @@ func (a *app) DeregisterGroup(g *core.Group) {
 	}
 }
 
-// subscribeDevice 订阅某子设备的全部下行主题。
-// 传入子设备的 productId/deviceId；网关身份从 a.cfg 取。
-// 在锁外调用，避免网络阻塞全局互斥锁。
-func (a *app) subscribeDevice(productID, deviceID string) {
-	a.mu.RLock()
-	client := a.client
-	a.mu.RUnlock()
-	a.subscribeDeviceWithClient(productID, deviceID, client)
-}
-
 func (a *app) subscribeDeviceWithClient(productID, deviceID string, client mqtt.Client) {
 	key := deviceKey(productID, deviceID)
 	a.subMu.Lock()

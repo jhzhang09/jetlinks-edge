@@ -74,11 +74,6 @@ func (h *StreamHandler) consumeTicket(ticket string) bool {
 	return now.Before(exp)
 }
 
-type sseFrame struct {
-	event string
-	data  string
-}
-
 // StreamValues 校验并消费一次性 ticket 后持续通过 SSE 推送点位实时样本与告警变更。
 func (h *StreamHandler) StreamValues(c *gin.Context) {
 	ticket := strings.TrimSpace(c.Query("ticket"))
