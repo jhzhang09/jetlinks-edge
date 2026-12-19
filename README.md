@@ -71,7 +71,9 @@ JetLinks Edge 是面向工业物联网场景的高性能、轻量级边缘采集
 
 ### 1. 南向协议驱动
 
-* **Modbus TCP (`internal/driver/modbus`, `pkg/modbuslib`)**：
+* **Modbus TCP / RTU (`internal/driver/modbus`, `pkg/modbuslib`)**：
+  * RTU 走系统串口（波特率、校验、数据位、停止位），帧格式为地址 + PDU + CRC16，点位地址和批量读写与 TCP 共用。
+* **Modbus TCP** 细节：
   * 功能码全覆盖：FC01 (读线圈)、FC02 (读离散输入)、FC03 (读保持寄存器)、FC04 (读输入寄存器)、FC05 (写单线圈)、FC06 (写单寄存器)、FC15 (写多线圈)、FC16 (写多寄存器)。
   * **连续区间智能合并与批量写入**：读取自动合并离散区间；实现了 `BatchTagWriter`（对连续保持寄存器自动合并 FC16 报文写入）、`TagValidator` 与 `PacketTracer` TX/RX 报文追踪。
   * 支持类型：`bool`、`int16`、`uint16`、`int32`、`uint32`、`int64`、`uint64`、`float32`、`float64`、`string`、`bytes`。
@@ -295,7 +297,7 @@ make lint    # 运行 golangci-lint 深度代码分析
   - 整包配置导出/导入（`merge` / `replace`）、持久化告警中心（Ack/Resolve）、本地边缘联动规则引擎（`?dryRun` 试算）
   - SSE 一次性 Ticket 实时点位流、南向抓包 TX/RX RingBuffer 诊断与 Prometheus `/metrics`
 - [ ] **后续规划**：
-  - Modbus RTU（串口 RS485 / RS232）与 Siemens S7 原生驱动
+  - Siemens S7 原生驱动（需要现场设备后再做，不提交未验证协议栈）
   - Sparkplug B 北向工业标准协议支持
 
 ---

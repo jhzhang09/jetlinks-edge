@@ -327,7 +327,62 @@ type ExceptionError struct {
 }
 
 func (e *ExceptionError) Error() string {
-	return fmt.Sprintf("modbus exception: fc=%x code=%d", e.FunctionCode, e.ExceptionCode)
+	if e == nil {
+		return "modbus exception"
+	}
+	return fmt.Sprintf("modbus exception: fc=%x(%s) code=%d(%s)",
+		e.FunctionCode, FunctionCodeText(e.FunctionCode),
+		e.ExceptionCode, ExceptionCodeText(e.ExceptionCode))
+}
+
+// FunctionCodeText 返回功能码的中文名称，未知功能码仍保留可读说明。
+func FunctionCodeText(fc byte) string {
+	switch fc {
+	case 0x01:
+		return "读线圈"
+	case 0x02:
+		return "读离散输入"
+	case 0x03:
+		return "读保持寄存器"
+	case 0x04:
+		return "读输入寄存器"
+	case 0x05:
+		return "写单线圈"
+	case 0x06:
+		return "写单寄存器"
+	case 0x0F:
+		return "写多线圈"
+	case 0x10:
+		return "写多寄存器"
+	default:
+		return "未知功能码"
+	}
+}
+
+// ExceptionCodeText 返回 Modbus 异常码的中文含义。
+func ExceptionCodeText(code byte) string {
+	switch code {
+	case 1:
+		return "非法功能"
+	case 2:
+		return "非法数据地址"
+	case 3:
+		return "非法数据值"
+	case 4:
+		return "从站设备故障"
+	case 5:
+		return "确认"
+	case 6:
+		return "从站设备忙"
+	case 8:
+		return "存储奇偶性差错"
+	case 10:
+		return "网关路径不可用"
+	case 11:
+		return "网关目标设备响应失败"
+	default:
+		return "未知异常"
+	}
 }
 
 // ============ FC 实现 ============

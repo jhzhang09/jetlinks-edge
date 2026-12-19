@@ -157,6 +157,9 @@ func (s *Store) Migrate() error {
 		&core.DeviceTemplate{},
 		&core.AlarmRecord{},
 		&core.EdgeRule{},
+		&core.RuleRuntimeRecord{},
+		&core.HistorySample{},
+		&core.AuditEntry{},
 	)
 	if err != nil {
 		return err

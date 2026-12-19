@@ -108,6 +108,7 @@ func (e *RuleEngine) Start(ctx context.Context) error {
 	if err := e.Reload(ctx); err != nil {
 		return err
 	}
+	e.loadRuntimes(ctx)
 	e.hydrateActiveAlarms()
 	runCtx, cancel := context.WithCancel(ctx)
 	e.mu.Lock()
@@ -174,6 +175,7 @@ func (e *RuleEngine) Reload(ctx context.Context) error {
 		}
 	}
 	resolveKeys := make([]string, 0)
+	removed := make([]ruleRuntimeKey, 0)
 	for k, st := range e.states {
 		if activeIDs[k.ruleID] {
 			continue
@@ -181,9 +183,13 @@ func (e *RuleEngine) Reload(ctx context.Context) error {
 		if st != nil && st.activeAlarm {
 			resolveKeys = append(resolveKeys, ruleDedupeKey(k.ruleID, k.groupID))
 		}
+		removed = append(removed, k)
 		delete(e.states, k)
 	}
 	e.mu.Unlock()
+	for _, key := range removed {
+		e.deleteRuntime(key)
+	}
 	if e.alarms != nil {
 		for _, key := range e.alarms.OpenDedupeKeys() {
 			ruleID, _, ok := parseRuleDedupeKey(key)
@@ -221,7 +227,9 @@ func (e *RuleEngine) hydrateActiveAlarms() {
 			enabled[rule.ID] = struct{}{}
 		}
 	}
+	openKeys := map[string]struct{}{}
 	for _, key := range e.alarms.OpenDedupeKeys() {
+		openKeys[key] = struct{}{}
 		ruleID, groupID, ok := parseRuleDedupeKey(key)
 		if !ok {
 			continue
@@ -237,10 +245,97 @@ func (e *RuleEngine) hydrateActiveAlarms() {
 		}
 		st.activeAlarm = true
 	}
+	for key, st := range e.states {
+		if st == nil || !st.activeAlarm {
+			continue
+		}
+		if _, open := openKeys[ruleDedupeKey(key.ruleID, key.groupID)]; !open {
+			st.activeAlarm = false
+		}
+	}
 }
 
 func ruleDedupeKey(ruleID, groupID string) string {
 	return "rule:" + ruleID + ":" + groupID
+}
+
+func runtimeRecordKey(ruleID, groupID string) string {
+	return ruleID + ":" + groupID
+}
+
+func (e *RuleEngine) loadRuntimes(ctx context.Context) {
+	store, ok := e.store.(RuleRuntimeStore)
+	if !ok || store == nil {
+		return
+	}
+	rows, err := store.ListRuleRuntimes(ctx)
+	if err != nil {
+		zap.L().Warn("load rule runtime failed", zap.Error(err))
+		return
+	}
+	e.mu.Lock()
+	enabled := make(map[string]struct{}, len(e.rules))
+	for _, rule := range e.rules {
+		if rule.Enabled {
+			enabled[rule.ID] = struct{}{}
+		}
+	}
+	stale := make([]string, 0)
+	for _, row := range rows {
+		if _, on := enabled[row.RuleID]; !on {
+			stale = append(stale, row.Key)
+			continue
+		}
+		e.states[ruleRuntimeKey{ruleID: row.RuleID, groupID: row.GroupID}] = &ruleRuntimeState{
+			pendingSince: row.PendingSince,
+			lastFired:    row.LastFired,
+			activeAlarm:  row.ActiveAlarm,
+		}
+	}
+	e.mu.Unlock()
+	for _, key := range stale {
+		if err := store.DeleteRuleRuntime(ctx, key); err != nil {
+			zap.L().Warn("delete stale rule runtime failed", zap.String("key", key), zap.Error(err))
+		}
+	}
+}
+
+func (e *RuleEngine) persistRuntime(key ruleRuntimeKey, st ruleRuntimeState) {
+	store, ok := e.store.(RuleRuntimeStore)
+	if !ok || store == nil {
+		return
+	}
+	recordKey := runtimeRecordKey(key.ruleID, key.groupID)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if st.pendingSince.IsZero() && st.lastFired.IsZero() && !st.activeAlarm {
+		if err := store.DeleteRuleRuntime(ctx, recordKey); err != nil {
+			zap.L().Warn("delete rule runtime failed", zap.String("key", recordKey), zap.Error(err))
+		}
+		return
+	}
+	if err := store.SaveRuleRuntime(ctx, &RuleRuntimeRecord{
+		Key:          recordKey,
+		RuleID:       key.ruleID,
+		GroupID:      key.groupID,
+		PendingSince: st.pendingSince,
+		LastFired:    st.lastFired,
+		ActiveAlarm:  st.activeAlarm,
+	}); err != nil {
+		zap.L().Warn("save rule runtime failed", zap.String("key", recordKey), zap.Error(err))
+	}
+}
+
+func (e *RuleEngine) deleteRuntime(key ruleRuntimeKey) {
+	store, ok := e.store.(RuleRuntimeStore)
+	if !ok || store == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := store.DeleteRuleRuntime(ctx, runtimeRecordKey(key.ruleID, key.groupID)); err != nil {
+		zap.L().Warn("delete rule runtime failed", zap.String("ruleId", key.ruleID), zap.Error(err))
+	}
 }
 
 func parseRuleDedupeKey(key string) (ruleID, groupID string, ok bool) {
@@ -308,30 +403,47 @@ func (e *RuleEngine) evaluateBatch(ctx context.Context, batch SampleBatch) {
 		}
 
 		if !matched {
+			changed := !st.pendingSince.IsZero() || st.activeAlarm
 			st.pendingSince = time.Time{}
 			wasAlarm := st.activeAlarm
 			st.activeAlarm = false
+			snap := *st
 			e.mu.Unlock()
+			if changed {
+				e.persistRuntime(key, snap)
+			}
 			if wasAlarm && e.alarms != nil {
 				_ = e.alarms.ResolveByKey(ctx, ruleDedupeKey(rule.ID, batch.GroupID))
 			}
 			continue
 		}
 
+		startedPending := false
 		if st.pendingSince.IsZero() {
 			st.pendingSince = now
+			startedPending = true
 		}
 		if rule.DurationMs > 0 && now.Sub(st.pendingSince) < time.Duration(rule.DurationMs)*time.Millisecond {
+			snap := *st
 			e.mu.Unlock()
+			if startedPending {
+				e.persistRuntime(key, snap)
+			}
 			continue
 		}
 		if rule.CooldownMs > 0 && !st.lastFired.IsZero() && now.Sub(st.lastFired) < time.Duration(rule.CooldownMs)*time.Millisecond {
+			snap := *st
 			e.mu.Unlock()
+			if startedPending {
+				e.persistRuntime(key, snap)
+			}
 			continue
 		}
 		st.lastFired = now
+		snap := *st
 		e.triggered++
 		e.mu.Unlock()
+		e.persistRuntime(key, snap)
 
 		e.executeActions(ctx, rule, batch, byName, key)
 	}
@@ -367,10 +479,16 @@ func (e *RuleEngine) executeActions(ctx context.Context, rule EdgeRule, batch Sa
 			})
 			if err == nil {
 				e.mu.Lock()
-				if st, exists := e.states[key]; exists {
+				st, exists := e.states[key]
+				var snap ruleRuntimeState
+				if exists {
 					st.activeAlarm = true
+					snap = *st
 				}
 				e.mu.Unlock()
+				if exists {
+					e.persistRuntime(key, snap)
+				}
 			}
 
 		case "write_tag":

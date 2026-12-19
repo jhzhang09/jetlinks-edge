@@ -33,7 +33,8 @@ const menuItems = computed(() => [
   { label: t('nav.topology'), code: 'TP', path: '/topology' },
   { label: t('nav.gateway'), code: 'NB', path: '/northbound' },
   { label: t('nav.plugins'), code: 'PX', path: '/plugins' },
-  { label: t('nav.alarms'), code: 'AL', path: '/alarms', count: data.value.alarms.length }
+  { label: t('nav.alarms'), code: 'AL', path: '/alarms', count: data.value.alarms.length },
+  { label: t('nav.audit'), code: 'AU', path: '/audit' }
 ])
 const uptime = computed(() => {
   if (!data.value.startTime) return '--'

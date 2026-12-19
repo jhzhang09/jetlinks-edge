@@ -19,6 +19,9 @@ web:
   trusted_proxies: []
   # 生产模式下允许跨域访问的源站列表；留空时仅允许同源访问。
   allowed_origins: []
+  # /metrics 访问：open 不鉴权，localhost 只允许本机，private 允许内网，auth 要求登录。
+  # 未写这项的旧部署仍按 open 运行。
+  metrics_mode: localhost
 
 log:
   level: info
@@ -40,6 +43,10 @@ collector:
   write_timeout: 3s
   reconnect_delay: 5s
   packet_trace_size: 200
+  # 本地历史采样默认关闭。打开后按间隔落点，并按保留时长清理。
+  history_enabled: false
+  history_interval: 60s
+  history_retention: 168h
 
 plugins:
   enabled: true

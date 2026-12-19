@@ -42,6 +42,7 @@ type WebConfig struct {
 	StaticDir       string        `mapstructure:"static_dir"`       // 前端静态文件目录（生产模式嵌入二进制时为空）
 	TrustedProxies  []string      `mapstructure:"trusted_proxies"`  // 可信反向代理 CIDR；留空时不信任转发来源
 	AllowedOrigins  []string      `mapstructure:"allowed_origins"`  // 生产模式 CORS 白名单；留空仅允许同源访问
+	MetricsMode     string        `mapstructure:"metrics_mode"`     // open / localhost / private / auth
 }
 
 // LogConfig 日志配置。
@@ -60,11 +61,14 @@ type StorageConfig struct {
 
 // CollectorConfig 采集器通用配置。
 type CollectorConfig struct {
-	MaxConcurrency  int           `mapstructure:"max_concurrency"`   // 最大并发采集任务数
-	ReadTimeout     time.Duration `mapstructure:"read_timeout"`      // 单次读点位超时
-	WriteTimeout    time.Duration `mapstructure:"write_timeout"`     // 单次写点位超时
-	ReconnectDelay  time.Duration `mapstructure:"reconnect_delay"`   // 断线重连间隔
-	PacketTraceSize int           `mapstructure:"packet_trace_size"` // 每连接保留的报文抓包条数
+	MaxConcurrency   int           `mapstructure:"max_concurrency"`   // 最大并发采集任务数
+	ReadTimeout      time.Duration `mapstructure:"read_timeout"`      // 单次读点位超时
+	WriteTimeout     time.Duration `mapstructure:"write_timeout"`     // 单次写点位超时
+	ReconnectDelay   time.Duration `mapstructure:"reconnect_delay"`   // 断线重连间隔
+	PacketTraceSize  int           `mapstructure:"packet_trace_size"` // 每连接保留的报文抓包条数
+	HistoryEnabled   bool          `mapstructure:"history_enabled"`   // 本地历史采样，默认关闭
+	HistoryInterval  time.Duration `mapstructure:"history_interval"`  // 同一点位两次采样的最小间隔
+	HistoryRetention time.Duration `mapstructure:"history_retention"` // 采样保留时长
 }
 
 // Load 从指定路径加载配置，配置不存在时使用默认值。
@@ -83,6 +87,7 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("web.static_dir", "")
 	v.SetDefault("web.trusted_proxies", []string{})
 	v.SetDefault("web.allowed_origins", []string{})
+	v.SetDefault("web.metrics_mode", "open")
 
 	v.SetDefault("log.level", "info")
 	v.SetDefault("log.output", "stdout")
@@ -97,6 +102,9 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("collector.write_timeout", "3s")
 	v.SetDefault("collector.reconnect_delay", "5s")
 	v.SetDefault("collector.packet_trace_size", 200)
+	v.SetDefault("collector.history_enabled", false)
+	v.SetDefault("collector.history_interval", "60s")
+	v.SetDefault("collector.history_retention", "168h")
 	v.SetDefault("plugins.enabled", true)
 	v.SetDefault("plugins.directory", "plugins")
 
@@ -143,6 +151,15 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
+func validMetricsMode(mode string) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", "open", "localhost", "private", "auth":
+		return true
+	default:
+		return false
+	}
+}
+
 // Validate 校验会影响运行稳定性和安全边界的基础配置。
 func (c *Config) Validate() error {
 	switch strings.ToLower(c.Storage.Driver) {
@@ -179,6 +196,12 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("collector.packet_trace_size must be non-negative")
 	case c.Plugins.Enabled && c.Plugins.Directory == "":
 		return fmt.Errorf("plugins.directory is required when plugins are enabled")
+	case !validMetricsMode(c.Web.MetricsMode):
+		return fmt.Errorf("web.metrics_mode %q is unsupported (want open, localhost, private, or auth)", c.Web.MetricsMode)
+	case c.Collector.HistoryEnabled && c.Collector.HistoryInterval <= 0:
+		return fmt.Errorf("collector.history_interval must be greater than zero when history is enabled")
+	case c.Collector.HistoryEnabled && c.Collector.HistoryRetention <= 0:
+		return fmt.Errorf("collector.history_retention must be greater than zero when history is enabled")
 	default:
 		for _, proxy := range c.Web.TrustedProxies {
 			if net.ParseIP(proxy) != nil {

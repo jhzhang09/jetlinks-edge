@@ -36,6 +36,11 @@ type queuedNorth struct {
 
 	// sendMu 串行化入队与关闭时的排空，避免 OnMessage 已返回成功但消息还留在即将丢弃的通道里。
 	sendMu sync.Mutex
+
+	// started 为 false 时只缓冲，不投递。热更新用它先接住上报，再打开新的磁盘队列。
+	started bool
+	// handover 在本队列已关闭后，把迟到的上报转给替换实例，避免热更新窗口丢消息。
+	handover func(context.Context, NorthMessage) error
 }
 
 func newQueuedNorth(parent context.Context, target NorthMessageHandler) *queuedNorth {
@@ -54,10 +59,58 @@ func newQueuedNorthWithDisk(parent context.Context, target NorthMessageHandler, 
 		queue:          make(chan NorthMessage, northDeliveryQueueSize),
 		disk:           disk,
 		replayInterval: replayInterval,
+		started:        true,
 	}
 	queued.wg.Add(1)
 	go queued.run()
 	return queued
+}
+
+// newBufferedQueuedNorth 先接住上报，等磁盘队列就绪后再 startDelivery。
+func newBufferedQueuedNorth(parent context.Context, target NorthMessageHandler) *queuedNorth {
+	ctx, cancel := context.WithCancel(parent)
+	return &queuedNorth{
+		target:         target,
+		ctx:            ctx,
+		cancel:         cancel,
+		queue:          make(chan NorthMessage, northDeliveryQueueSize),
+		replayInterval: northDefaultReplayInterval,
+	}
+}
+
+// SetHandover 在关闭后把仍打到旧队列的上报转给新队列。
+func (q *queuedNorth) SetHandover(fn func(context.Context, NorthMessage) error) {
+	if q == nil {
+		return
+	}
+	q.sendMu.Lock()
+	q.handover = fn
+	q.sendMu.Unlock()
+}
+
+// startDelivery 挂上磁盘队列并开始消费。磁盘积压先于内存里的新上报。
+func (q *queuedNorth) startDelivery(disk *DiskQueue) {
+	if q == nil {
+		if disk != nil {
+			_ = disk.Close()
+		}
+		return
+	}
+	q.sendMu.Lock()
+	defer q.sendMu.Unlock()
+	if q.ctx.Err() != nil {
+		if disk != nil {
+			_ = disk.Close()
+		}
+		return
+	}
+	q.disk = disk
+	if q.started {
+		return
+	}
+	q.started = true
+	q.wg.Add(1)
+	go q.run()
 }
 
 func (q *queuedNorth) OnMessage(ctx context.Context, message NorthMessage) error {
@@ -66,7 +119,11 @@ func (q *queuedNorth) OnMessage(ctx context.Context, message NorthMessage) error
 	}
 	q.sendMu.Lock()
 	if q.ctx.Err() != nil {
+		hand := q.handover
 		q.sendMu.Unlock()
+		if hand != nil {
+			return hand(ctx, message)
+		}
 		return q.ctx.Err()
 	}
 	select {
@@ -242,10 +299,16 @@ func (q *queuedNorth) wait(delay time.Duration) bool {
 }
 
 func (q *queuedNorth) Close() error {
+	q.sendMu.Lock()
 	q.cancel()
-	q.wg.Wait()
+	started := q.started
+	q.sendMu.Unlock()
+	if started {
+		q.wg.Wait()
+	}
 	q.sendMu.Lock()
 	q.spillChannel()
+	q.handover = nil
 	q.sendMu.Unlock()
 	var closeErr error
 	if lifecycle, ok := q.target.(NorthLifecycle); ok {

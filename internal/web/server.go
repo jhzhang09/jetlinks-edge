@@ -125,6 +125,8 @@ func NewWithOptions(cfg *config.Config, st *store.Store, runner *core.Runner, pl
 	ruleH := handler.NewRuleHandler(opts.Rules, runner, st)
 	streamH := handler.NewStreamHandler(runner)
 	metricsH := handler.NewMetricsHandler(runner, st, opts.Alarms, opts.Rules)
+	auditH := handler.NewAuditHandler(st)
+	historyH := handler.NewHistoryHandler(st)
 	statusH := handler.NewStatusHandler(runner, st)
 	connectionH := handler.NewConnectionHandler(runner, st)
 	var pluginH *handler.PluginHandler
@@ -143,6 +145,11 @@ func NewWithOptions(cfg *config.Config, st *store.Store, runner *core.Runner, pl
 		// 需要鉴权
 		authGroup := api.Group("")
 		authGroup.Use(middleware.JWTAuth(authService))
+		authGroup.Use(middleware.AuditMutations(func(entry *core.AuditEntry) error {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			return st.InsertAudit(ctx, entry)
+		}))
 		{
 			authGroup.GET("/auth/me", authH.Me)
 			authGroup.POST("/auth/password", authH.ChangePassword)
@@ -200,6 +207,8 @@ func NewWithOptions(cfg *config.Config, st *store.Store, runner *core.Runner, pl
 			authGroup.POST("/tags/:id/read", tagH.Read)
 			authGroup.POST("/tags/:id/write", middleware.RequireRole("admin"), tagH.Write)
 			authGroup.GET("/groups/:id/values", tagH.LastValues)
+			authGroup.GET("/groups/:id/history", historyH.ListByGroup)
+			authGroup.GET("/audit", middleware.RequireRole("admin"), auditH.List)
 
 			// 设备模板
 			authGroup.GET("/templates", templateH.List)
@@ -233,8 +242,8 @@ func NewWithOptions(cfg *config.Config, st *store.Store, runner *core.Runner, pl
 		}
 	}
 
-	// Prometheus metrics
-	r.GET("/metrics", metricsH.Metrics)
+	// Prometheus metrics。默认 open，可用 web.metrics_mode 收成 localhost、private 或 auth。
+	r.GET("/metrics", middleware.MetricsAccess(cfg.Web.MetricsMode, middleware.JWTAuth(authService)), metricsH.Metrics)
 
 	// 健康检查
 	r.GET("/healthz", func(c *gin.Context) {

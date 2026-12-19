@@ -97,6 +97,7 @@ func main() {
 	driverRegistry := core.NewDriverRegistry()
 	// 注册内置南向驱动，后续插件继续通过注册表扩展。
 	modbus.Register(driverRegistry)
+	modbus.RegisterRTU(driverRegistry)
 	opcua.Register(driverRegistry)
 
 	northRegistry := core.NewNorthRegistry()
@@ -118,13 +119,16 @@ func main() {
 	}
 
 	runner := core.NewRunner(driverRegistry, northRegistry, st, core.RunnerOptions{
-		MaxConcurrency:  cfg.Collector.MaxConcurrency,
-		ReadTimeout:     cfg.Collector.ReadTimeout,
-		WriteTimeout:    cfg.Collector.WriteTimeout,
-		ReconnectDelay:  cfg.Collector.ReconnectDelay,
-		QueueDir:        cfg.Storage.QueueDir,
-		MaxQueueBytes:   cfg.Storage.MaxQueueBytes,
-		PacketTraceSize: cfg.Collector.PacketTraceSize,
+		MaxConcurrency:   cfg.Collector.MaxConcurrency,
+		ReadTimeout:      cfg.Collector.ReadTimeout,
+		WriteTimeout:     cfg.Collector.WriteTimeout,
+		ReconnectDelay:   cfg.Collector.ReconnectDelay,
+		QueueDir:         cfg.Storage.QueueDir,
+		MaxQueueBytes:    cfg.Storage.MaxQueueBytes,
+		PacketTraceSize:  cfg.Collector.PacketTraceSize,
+		HistoryEnabled:   cfg.Collector.HistoryEnabled,
+		HistoryInterval:  cfg.Collector.HistoryInterval,
+		HistoryRetention: cfg.Collector.HistoryRetention,
 	})
 
 	// 5. 启动核心：加载北向应用、南向连接和采集组，并挂载本地告警和规则引擎

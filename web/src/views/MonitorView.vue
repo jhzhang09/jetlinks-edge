@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, h, onMounted, onUnmounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { NButton, NDataTable, NInput, NSelect, NSpace, NSwitch, useMessage, type DataTableColumns } from 'naive-ui'
 import {
   listGroups,
@@ -17,6 +18,7 @@ import { useI18n } from '@/i18n'
 interface MonitorRow {
   key: string
   groupId: string
+  connectionId?: string
   groupName: string
   tagId: string
   tagName: string
@@ -31,6 +33,7 @@ interface MonitorRow {
 }
 
 const { t } = useI18n()
+const router = useRouter()
 const msg = useMessage()
 
 const groups = ref<Group[]>([])
@@ -79,6 +82,7 @@ function applySampleValue(groupId: string, groupName: string, tv: SampleBatchVal
   rowsMap.value[key] = {
     key,
     groupId,
+    connectionId: existing?.connectionId || groups.value.find(item => item.id === groupId)?.connectionId,
     groupName: existing?.groupName || groupName || groupId,
     tagId: tv.tagId,
     tagName: existing?.tagName || tv.name,
@@ -112,6 +116,7 @@ async function loadMetadataAndSnapshot() {
           nextMap[key] = {
             key,
             groupId: g.id,
+            connectionId: g.connectionId,
             groupName: g.name,
             tagId: tg.id,
             tagName: tg.name,
@@ -271,7 +276,18 @@ const columns: DataTableColumns<MonitorRow> = [
     width: 110,
     render: r => {
       const cls = r.quality === 'good' ? 'live' : r.quality === 'bad' ? 'err' : 'warn'
-      return h('span', { class: `ops-state ${cls}`, title: r.error || '' }, r.quality)
+      const text = r.error ? `${r.quality} ${r.error}` : r.quality
+      const children: any[] = [text]
+      if (r.quality === 'bad' && r.connectionId) {
+        children.push(h(NButton, {
+          text: true,
+          size: 'tiny',
+          type: 'error',
+          style: 'margin-left:6px',
+          onClick: () => router.push({ path: '/connections', query: { trace: r.connectionId } })
+        }, () => t('tags.open_trace')))
+      }
+      return h('span', { class: `ops-state ${cls}`, title: r.error || '' }, children)
     }
   },
   {

@@ -226,18 +226,42 @@ func (r *Runner) startNorthApp(ctx context.Context, app *NorthApp) error {
 		return fmt.Errorf("replacement north app %s is not connected; keeping current instance", app.ID)
 	}
 
-	// 先关掉旧实例并释放同一个 SQLite 文件，再打开磁盘队列。
-	// 两个消费者同时读一份队列会重复投递，后打开的连接也会互相阻塞。
+	// 先把上报接到新的内存队列，再关旧实例释放同一个 SQLite 文件。
+	// 两个消费者不能同时读一份队列；关旧库之前若没有接收方，热更新窗口里的上报会丢掉。
+	buffered := newBufferedQueuedNorth(appCtx, handler)
+	if old != nil {
+		if previous, ok := old.handler.(*queuedNorth); ok {
+			previous.SetHandover(buffered.OnMessage)
+		}
+	}
+
 	r.mu.Lock()
 	groups := boundGroupsLocked(r, app.ID)
+	r.northApps[app.ID] = &northAppRuntime{
+		app:     app,
+		handler: buffered,
+		cancel:  cancel,
+	}
+	for _, gr := range r.groups {
+		if _, bound := findGroupBinding(gr.group, app.ID); bound {
+			gr.setNorthHandlers(r.lookupNorthsLocked(gr.group.NorthAppID))
+		}
+	}
 	r.mu.Unlock()
+
+	r.northCallMu.Lock()
 	if old != nil {
-		r.northCallMu.Lock()
 		for _, group := range groups {
 			r.deregisterSingleGroupNorth(group, old.handler, app.ID)
 		}
+	}
+	for _, group := range groups {
+		r.registerSingleGroupNorth(group, buffered, app.ID)
+	}
+	r.northCallMu.Unlock()
+
+	if old != nil {
 		closeNorthApp(old)
-		r.northCallMu.Unlock()
 	}
 
 	var dq *DiskQueue
@@ -259,27 +283,7 @@ func (r *Runner) startNorthApp(ctx context.Context, app *NorthApp) error {
 			dq = opened
 		}
 	}
-	handler = newQueuedNorthWithDisk(appCtx, handler, dq, 0)
-
-	r.mu.Lock()
-	r.northApps[app.ID] = &northAppRuntime{
-		app:     app,
-		handler: handler,
-		cancel:  cancel,
-	}
-	groups = boundGroupsLocked(r, app.ID)
-	for _, gr := range r.groups {
-		if _, bound := findGroupBinding(gr.group, app.ID); bound {
-			gr.setNorthHandlers(r.lookupNorthsLocked(gr.group.NorthAppID))
-		}
-	}
-	r.mu.Unlock()
-
-	r.northCallMu.Lock()
-	defer r.northCallMu.Unlock()
-	for _, group := range groups {
-		r.registerSingleGroupNorth(group, handler, app.ID)
-	}
+	buffered.startDelivery(dq)
 	zap.L().Info("north app started",
 		zap.String("northAppId", app.ID),
 		zap.String("type", app.Type),

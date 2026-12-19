@@ -7,10 +7,10 @@ import (
 	"io"
 	"math"
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
-
 
 func TestRequestRejectsMismatchedTransactionID(t *testing.T) {
 	client, server := net.Pipe()
@@ -282,5 +282,15 @@ func TestParseAddress5And6Digit(t *testing.T) {
 		if _, err := ParseAddress(in); err == nil {
 			t.Fatalf("expected ParseAddress(%q) to fail", in)
 		}
+	}
+}
+
+func TestExceptionErrorExplainsFunctionAndCode(t *testing.T) {
+	err := (&ExceptionError{FunctionCode: 0x03, ExceptionCode: 2}).Error()
+	if !strings.Contains(err, "modbus exception: fc=3") || !strings.Contains(err, "code=2") {
+		t.Fatalf("exception error = %q, want fc and code", err)
+	}
+	if !strings.Contains(err, "读保持寄存器") || !strings.Contains(err, "非法数据地址") {
+		t.Fatalf("exception error = %q, want function and address meaning", err)
 	}
 }

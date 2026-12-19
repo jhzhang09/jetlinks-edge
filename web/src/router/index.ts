@@ -26,7 +26,8 @@ const router = createRouter({
         { path: 'northbound', name: 'northbound', component: () => import('@/views/NorthboundView.vue') },
         { path: 'monitor', name: 'monitor', component: () => import('@/views/MonitorView.vue') },
         { path: 'templates', name: 'templates', component: () => import('@/views/TemplatesView.vue') },
-        { path: 'rules', name: 'rules', component: () => import('@/views/RulesView.vue') }
+        { path: 'rules', name: 'rules', component: () => import('@/views/RulesView.vue') },
+        { path: 'audit', name: 'audit', component: () => import('@/views/AuditView.vue') }
       ]
     }
   ]

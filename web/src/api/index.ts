@@ -244,6 +244,40 @@ export function lastValues(groupId: string) {
   return http.get(`/groups/${groupId}/values`).then((r: any) => r.data as Record<string, { value: any; raw?: any; quality: string; error?: string; time: string }>)
 }
 
+export function testConnection(body: { id?: string; driver?: string; config?: Record<string, any> }) {
+  return http.post('/connections/test', body).then((r: any) => r.data as { connected: boolean; latencyMs: number; error?: string })
+}
+
+export interface HistorySample {
+  id: number
+  groupId: string
+  tagId: string
+  name: string
+  value: any
+  quality: string
+  error?: string
+  sampledAt: string
+}
+
+export function listHistory(groupId: string, limit = 100) {
+  return http.get(`/groups/${groupId}/history`, { params: { limit } }).then((r: any) => r.data as { items: HistorySample[] })
+}
+
+export interface AuditEntry {
+  id: number
+  time: string
+  username: string
+  role: string
+  method: string
+  path: string
+  status: number
+  clientIp: string
+}
+
+export function listAudits(limit = 100) {
+  return http.get('/audit', { params: { limit } }).then((r: any) => r.data as { items: AuditEntry[] })
+}
+
 // ===== Status =====
 export function status() {
   return http.get('/status').then((r: any) => r.data)

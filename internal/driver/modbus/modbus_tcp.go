@@ -1,4 +1,4 @@
-// Package modbus 实现 Modbus TCP 南向驱动（RTU 预留）。
+// Package modbus 实现 Modbus TCP 与 Modbus RTU 南向驱动。
 //
 // 寄存器类型与功能码映射：
 //   - 线圈 (0xxxxx):     读 FC01 / 写单 FC05 / 写多 FC15
@@ -37,7 +37,8 @@ type driverImpl struct {
 	name           string
 	cfg            ModbusConfig
 	mu             sync.Mutex
-	client         *modbuslib.TCPClient
+	client         busClient
+	openClient     func(ModbusConfig) (busClient, error)
 	stats          map[string]int64
 	traceHook      func(direction string, frame []byte, note string)
 	compiledGroups map[string]compiledModbusGroup
@@ -60,13 +61,37 @@ var (
 	_ core.PacketTracer   = (*driverImpl)(nil)
 )
 
-// ModbusConfig Modbus TCP 连接配置。
+// busClient 是 TCP 与 RTU 客户端共用的读写面。
+type busClient interface {
+	SetTraceHook(hook modbuslib.TraceHook)
+	Close() error
+	Connected() bool
+	ConnectContext(ctx context.Context) error
+	ReadCoilsWithSlaveIDContext(ctx context.Context, slaveID byte, addr, quantity uint16) ([]byte, error)
+	ReadDiscreteInputsWithSlaveIDContext(ctx context.Context, slaveID byte, addr, quantity uint16) ([]byte, error)
+	ReadInputRegistersWithSlaveIDContext(ctx context.Context, slaveID byte, addr, quantity uint16) ([]byte, error)
+	ReadHoldingRegistersWithSlaveIDContext(ctx context.Context, slaveID byte, addr, quantity uint16) ([]byte, error)
+	WriteSingleCoilWithSlaveIDContext(ctx context.Context, slaveID byte, addr uint16, value uint16) error
+	WriteSingleRegisterWithSlaveIDContext(ctx context.Context, slaveID byte, addr uint16, value uint16) error
+	WriteMultipleRegistersWithSlaveIDContext(ctx context.Context, slaveID byte, addr uint16, values []uint16) error
+}
+
+func openTCPClient(mc ModbusConfig) (busClient, error) {
+	return modbuslib.NewTCPClient(mc.Host, mc.Port, mc.UnitID, mc.Timeout, mc.IdleTimeout), nil
+}
+
+// ModbusConfig Modbus TCP / RTU 连接配置。TCP 使用 Host/Port，RTU 使用串口参数。
 type ModbusConfig struct {
 	Host        string        `json:"host"`        // 设备 IP
 	Port        int           `json:"port"`        // 端口（默认 502）
 	UnitID      byte          `json:"unitId"`      // 从站号（默认 1）
 	Timeout     time.Duration `json:"timeout"`     // 单次请求超时（默认 3s）
 	IdleTimeout time.Duration `json:"idleTimeout"` // 连接空闲超时（默认 60s）
+	SerialPort  string        `json:"serialPort"`
+	Baud        int           `json:"baud"`
+	DataBits    int           `json:"dataBits"`
+	Parity      string        `json:"parity"`
+	StopBits    int           `json:"stopBits"`
 }
 
 // NewDriver 通过注册表工厂函数创建驱动。
@@ -85,6 +110,7 @@ func NewDriver(ctx context.Context, name string, cfg core.DriverConfig) (core.So
 	return &driverImpl{
 		name:           name,
 		cfg:            mc,
+		openClient:     openTCPClient,
 		stats:          map[string]int64{},
 		compiledGroups: map[string]compiledModbusGroup{},
 		reconnectDelay: reconnectDelay,
@@ -110,19 +136,27 @@ func Descriptor() core.ExtensionDescriptor {
 			{Key: "timeout", Label: "请求超时", Type: core.ConfigFieldText, DefaultValue: "3s", Placeholder: "3s"},
 			{Key: "idleTimeout", Label: "空闲超时", Type: core.ConfigFieldText, DefaultValue: "60s", Placeholder: "60s"},
 		},
-		ConfigSchema: []core.ConfigField{
-			{Key: "unitId", Label: "从站号", Type: core.ConfigFieldNumber, Required: true, DefaultValue: 1, Min: numberPointer(1), Max: numberPointer(255)},
-		},
-		TagSchema: []core.ConfigField{
-			{Key: "address", Label: "地址", Type: core.ConfigFieldText, Required: true, DefaultValue: "40001", Placeholder: "40001"},
-			{Key: "byteOrder", Label: "字节序", Type: core.ConfigFieldSelect, Required: false, DefaultValue: "", Options: []core.ConfigOption{
-				{Label: "AB", Value: "AB"}, {Label: "BA", Value: "BA"},
-				{Label: "ABCD", Value: "ABCD"}, {Label: "BADC", Value: "BADC"}, {Label: "CDAB", Value: "CDAB"}, {Label: "DCBA", Value: "DCBA"},
-				{Label: "ABCDEFGH", Value: "ABCDEFGH"}, {Label: "HGFEDCBA", Value: "HGFEDCBA"}, {Label: "GHEFCDAB", Value: "GHEFCDAB"}, {Label: "BADCFEHG", Value: "BADCFEHG"},
-			}},
-			{Key: "bit", Label: "位", Type: core.ConfigFieldNumber, Min: numberPointer(0), Max: numberPointer(15), Placeholder: "0-15 (可选)"},
-			{Key: "length", Label: "长度(寄存器数)", Type: core.ConfigFieldNumber, DefaultValue: 1, Min: numberPointer(1), Max: numberPointer(100), Description: "读取 String/Bytes 类型时的寄存器个数（每个寄存器占2字节）"},
-		},
+		ConfigSchema: modbusGroupSchema(),
+		TagSchema:    modbusTagSchema(),
+	}
+}
+
+func modbusGroupSchema() []core.ConfigField {
+	return []core.ConfigField{
+		{Key: "unitId", Label: "从站号", Type: core.ConfigFieldNumber, Required: true, DefaultValue: 1, Min: numberPointer(1), Max: numberPointer(255)},
+	}
+}
+
+func modbusTagSchema() []core.ConfigField {
+	return []core.ConfigField{
+		{Key: "address", Label: "地址", Type: core.ConfigFieldText, Required: true, DefaultValue: "40001", Placeholder: "40001", Description: "按区域和偏移填写，保存为 30001/40001 这类 PLC 地址"},
+		{Key: "byteOrder", Label: "字节序", Type: core.ConfigFieldSelect, Required: false, DefaultValue: "", Options: []core.ConfigOption{
+			{Label: "AB", Value: "AB"}, {Label: "BA", Value: "BA"},
+			{Label: "ABCD", Value: "ABCD"}, {Label: "BADC", Value: "BADC"}, {Label: "CDAB", Value: "CDAB"}, {Label: "DCBA", Value: "DCBA"},
+			{Label: "ABCDEFGH", Value: "ABCDEFGH"}, {Label: "HGFEDCBA", Value: "HGFEDCBA"}, {Label: "GHEFCDAB", Value: "GHEFCDAB"}, {Label: "BADCFEHG", Value: "BADCFEHG"},
+		}},
+		{Key: "bit", Label: "位", Type: core.ConfigFieldNumber, Min: numberPointer(0), Max: numberPointer(15), Placeholder: "0-15 (可选)"},
+		{Key: "length", Label: "长度(寄存器数)", Type: core.ConfigFieldNumber, DefaultValue: 1, Min: numberPointer(1), Max: numberPointer(100), Description: "读取 String/Bytes 类型时的寄存器个数（每个寄存器占2字节）"},
 	}
 }
 
@@ -221,11 +255,21 @@ func (d *driverImpl) Connect(ctx context.Context) error {
 		return fmt.Errorf("modbus reconnect delayed until %s", next.Format(time.RFC3339))
 	}
 	if d.client == nil {
-		c := modbuslib.NewTCPClient(d.cfg.Host, d.cfg.Port, d.cfg.UnitID, d.cfg.Timeout, d.cfg.IdleTimeout)
+		if d.openClient == nil {
+			d.openClient = openTCPClient
+		}
+		c, err := d.openClient(d.cfg)
+		if err != nil {
+			d.lastError = err.Error()
+			d.lastTime = time.Now()
+			d.mu.Unlock()
+			return err
+		}
 		if d.traceHook != nil {
 			hook := d.traceHook
+			name := d.name
 			c.SetTraceHook(func(dir string, frame []byte) {
-				hook(dir, frame, d.name)
+				hook(dir, frame, name)
 			})
 		}
 		d.client = c
@@ -373,7 +417,7 @@ func (d *driverImpl) ReadTags(ctx context.Context, tags []core.Tag) ([]core.TagV
 	return out, nil
 }
 
-func (d *driverImpl) readGroup(ctx context.Context, c *modbuslib.TCPClient, g readGroup, allTags []core.Tag, out []core.TagValue) error {
+func (d *driverImpl) readGroup(ctx context.Context, c busClient, g readGroup, allTags []core.Tag, out []core.TagValue) error {
 	items := g.items
 	sortByOffset(items)
 	spans := mergeSpans(items)
@@ -399,7 +443,7 @@ func (d *driverImpl) readGroup(ctx context.Context, c *modbuslib.TCPClient, g re
 	return nil
 }
 
-func (d *driverImpl) readSpan(ctx context.Context, c *modbuslib.TCPClient, unitID byte, area modbuslib.Area, span readSpan, allTags []core.Tag, out []core.TagValue) error {
+func (d *driverImpl) readSpan(ctx context.Context, c busClient, unitID byte, area modbuslib.Area, span readSpan, allTags []core.Tag, out []core.TagValue) error {
 	length := span.end - span.start + 1
 	var (
 		raw []byte
@@ -901,7 +945,7 @@ func (d *driverImpl) WriteTag(ctx context.Context, t core.Tag, value interface{}
 	return d.writeOne(ctx, c, unitID, addr, t, value)
 }
 
-func (d *driverImpl) writeOne(ctx context.Context, c *modbuslib.TCPClient, unitID byte, addr modbuslib.Address, t core.Tag, value interface{}) error {
+func (d *driverImpl) writeOne(ctx context.Context, c busClient, unitID byte, addr modbuslib.Address, t core.Tag, value interface{}) error {
 	switch addr.Area {
 	case modbuslib.AreaCoil:
 		b, ok := toBool(value)
@@ -1249,7 +1293,7 @@ func isProtocolException(err error) bool {
 	return errors.As(err, &exc)
 }
 
-func (d *driverImpl) recordIOError(ctx context.Context, c *modbuslib.TCPClient, err error) {
+func (d *driverImpl) recordIOError(ctx context.Context, c busClient, err error) {
 	if isProtocolException(err) {
 		d.mu.Lock()
 		d.stats["err.exception"]++

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref, h, computed } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { NButton, NForm, NFormItem, NInput, NInputNumber, NModal, NSelect, NSpace, NSpin, NSwitch, useMessage, useDialog } from 'naive-ui'
 import {
   getGroup,
@@ -18,17 +18,21 @@ import {
   importTags,
   downloadExportTags,
   saveGroupAsTemplate,
+  testConnection,
+  listHistory,
+  listNorthApps,
   type ExtensionDescriptor,
   type Group,
   type Tag,
   type ImportTagsResult,
-  type SampleBatch
+  type SampleBatch,
+  type HistorySample
 } from '@/api'
 import { useI18n } from '@/i18n'
 import DynamicConfigForm from '@/components/DynamicConfigForm.vue'
 
 const { t } = useI18n()
-const route = useRoute(); const msg = useMessage(); const dialog = useDialog()
+const route = useRoute(); const router = useRouter(); const msg = useMessage(); const dialog = useDialog()
 const groupId = computed(() => route.params.id as string)
 const group = ref<Group | null>(null)
 const tags = ref<Tag[]>([])
@@ -525,9 +529,87 @@ async function onSaveTplConfirm() {
 }
 async function onRead(id: string) {
   try {
-    const r = await readTag(id); msg.info(`${t('tags.val')}: ${JSON.stringify(r.value)} [${r.quality}]`)
+    const r = await readTag(id)
+    const detail = r.error ? ` ${r.error}` : ''
+    msg.info(`${t('tags.val')}: ${JSON.stringify(r.value)} [${r.quality}]${detail}`)
   } catch (err: any) {
     msg.error(err.message || t('common.load_failed'))
+  }
+}
+
+const commission = ref({ conn: '', read: '', north: '' })
+const historyRows = ref<HistorySample[]>([])
+const historyLoaded = ref(false)
+
+function openTrace() {
+  const connectionId = group.value?.connectionId
+  if (!connectionId) return
+  void router.push({ path: '/connections', query: { trace: connectionId } })
+}
+
+async function stepTestConnection() {
+  const connectionId = group.value?.connectionId
+  if (!connectionId) {
+    commission.value.conn = t('common.load_failed')
+    return
+  }
+  try {
+    const result = await testConnection({ id: connectionId })
+    commission.value.conn = result.connected
+      ? `${t('commission.connected')} ${result.latencyMs}ms`
+      : `${t('commission.disconnected')} ${result.error || ''}`
+  } catch (err: any) {
+    commission.value.conn = err?.response?.data?.error || err?.message || t('common.load_failed')
+  }
+}
+
+async function stepReadOne() {
+  const tag = tags.value.find(item => item.access === 'ro' || item.access === 'rw')
+  if (!tag) {
+    commission.value.read = t('commission.no_tag')
+    return
+  }
+  try {
+    const result = await readTag(tag.id)
+    const detail = result.error ? ` ${result.error}` : ''
+    commission.value.read = `${tag.name}=${JSON.stringify(result.value)} [${result.quality}]${detail}`
+  } catch (err: any) {
+    commission.value.read = err?.response?.data?.error || err?.message || t('common.load_failed')
+  }
+}
+
+async function stepNorth() {
+  const bound = new Set<string>()
+  for (const binding of group.value?.bindings || []) {
+    if (binding.northAppId) bound.add(binding.northAppId)
+  }
+  if (group.value?.northAppId) {
+    for (const id of group.value.northAppId.split(',')) {
+      if (id.trim()) bound.add(id.trim())
+    }
+  }
+  if (!bound.size) {
+    commission.value.north = t('commission.no_north')
+    return
+  }
+  try {
+    const apps = await listNorthApps()
+    const lines = (apps.items || [])
+      .filter(app => bound.has(app.id))
+      .map(app => `${app.name}: ${app.connected ? t('commission.connected') : t('commission.disconnected')}${app.lastError ? ' ' + app.lastError : ''}`)
+    commission.value.north = lines.join('；') || t('commission.no_north')
+  } catch (err: any) {
+    commission.value.north = err?.response?.data?.error || err?.message || t('common.load_failed')
+  }
+}
+
+async function loadHistory() {
+  try {
+    const result = await listHistory(groupId.value, 100)
+    historyRows.value = result.items || []
+    historyLoaded.value = true
+  } catch (err: any) {
+    msg.error(err?.response?.data?.error || err?.message || t('common.load_failed'))
   }
 }
 const writeValue = ref(''); const writeTarget = ref<string | null>(null)
@@ -571,12 +653,19 @@ const cols = computed(() => {
   }
   
   baseCols.push(
-    { title: t('tags.col_live'), key: 'live', width: 220,
+    { title: t('tags.col_live'), key: 'live', width: 280,
       render: (tg: Tag) => {
         const v = liveValues.value[tg.id]
         if (!v) return h('span', { style: 'color:var(--dim)' }, '—')
         const cls = v.quality === 'good' ? 'ops-state live' : 'ops-state err'
-        return h('span', { class: cls }, JSON.stringify(v.value)+'  '+qTag(v.quality))
+        const children: any[] = [JSON.stringify(v.value) + '  ' + qTag(v.quality)]
+        if (v.error) {
+          children.push(h('div', { style: 'color:var(--red);font-size:11px;white-space:normal;line-height:1.35;margin-top:2px' }, v.error))
+        }
+        if (v.quality !== 'good' && group.value?.connectionId) {
+          children.push(h(NButton, { text: true, size: 'tiny', type: 'error', onClick: openTrace }, () => t('tags.open_trace')))
+        }
+        return h('span', { class: cls, title: v.error || '' }, children)
       }
     },
     { 
@@ -641,9 +730,47 @@ const cols = computed(() => {
         <div><span>{{ t('tags.plugin_fields') }}</span><strong>{{ tagSchema.length }}</strong><small>{{ t('tags.dynamic_render') }}</small></div>
       </div>
     </section>
+    <section class="ops-panel commission-panel">
+      <header class="ops-panel-header">
+        <h2 class="ops-panel-title">{{ t('commission.title') }}</h2>
+      </header>
+      <div class="commission-steps">
+        <div>
+          <button class="ops-button" @click="stepTestConnection">{{ t('commission.step_conn') }}</button>
+          <span>{{ commission.conn || '—' }}</span>
+        </div>
+        <div>
+          <button class="ops-button" @click="stepReadOne">{{ t('commission.step_read') }}</button>
+          <span>{{ commission.read || '—' }}</span>
+        </div>
+        <div>
+          <button class="ops-button" @click="stepNorth">{{ t('commission.step_north') }}</button>
+          <span>{{ commission.north || '—' }}</span>
+        </div>
+      </div>
+    </section>
     <div class="ops-table-card">
-      <n-data-table :columns="cols" :data="tags" :bordered="false" :pagination="false" size="small" :scroll-x="1100" />
+      <n-data-table :columns="cols" :data="tags" :bordered="false" :pagination="false" size="small" :scroll-x="1200" />
     </div>
+    <section class="ops-panel history-panel">
+      <header class="ops-panel-header">
+        <h2 class="ops-panel-title">{{ t('history.title') }}</h2>
+        <button class="ops-button" @click="loadHistory">{{ t('history.load') }}</button>
+      </header>
+      <p class="ops-subtitle">{{ t('history.hint') }}</p>
+      <table v-if="historyRows.length" class="ops-table">
+        <thead><tr><th>{{ t('tags.tag_name') }}</th><th>{{ t('tags.val') }}</th><th>{{ t('tags.quality_good') }}</th><th>{{ t('tags.col_update_time') }}</th></tr></thead>
+        <tbody>
+          <tr v-for="row in historyRows" :key="row.id">
+            <td>{{ row.name }}</td>
+            <td><code>{{ JSON.stringify(row.value) }}</code></td>
+            <td>{{ row.quality }}<div v-if="row.error">{{ row.error }}</div></td>
+            <td>{{ row.sampledAt }}</td>
+          </tr>
+        </tbody>
+      </table>
+      <div v-else-if="historyLoaded" class="small-empty">{{ t('history.empty') }}</div>
+    </section>
 
     <n-modal v-model:show="showCreate" class="ops-dialog" preset="dialog" :title="t('tags.add_title')" :positive-text="t('tags.add_btn')" :negative-text="t('tags.cancel')" @positive-click="onCreate">
       <n-form :model="form" label-placement="left" label-width="170" size="small">
@@ -745,6 +872,10 @@ const cols = computed(() => {
 
 <style scoped>
 .health-panel { margin-bottom: 12px; }.health-strip.compact { display: grid; grid-template-columns: repeat(4, 1fr); }.health-strip.compact > div { min-height: 96px; padding: 16px; border-right: 1px solid var(--line); }.health-strip.compact > div:last-child { border-right: 0; }.health-strip span, .health-strip small { display: block; color: var(--muted); font-size: 13px; }.health-strip strong { display: block; margin: 9px 0 8px; color: #eef4f6; font: 650 28px/1 var(--mono); }.browse-head { margin-bottom: 12px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.commission-panel, .history-panel { margin: 12px 0; padding: 12px 16px; }
+.commission-steps { display: grid; gap: 10px; }
+.commission-steps > div { display: flex; gap: 12px; align-items: center; }
+.commission-steps span { color: var(--muted); font-size: 13px; }
 @media (max-width: 900px) { .health-strip.compact { grid-template-columns: repeat(2, 1fr); } }
 @media (max-width: 620px) { .health-strip.compact { grid-template-columns: 1fr; }.ops-actions, .browse-head { flex-wrap: wrap; } }
 </style>

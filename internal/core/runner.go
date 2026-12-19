@@ -4,10 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand"
 	"reflect"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -50,10 +48,13 @@ type BindingLoader interface {
 	ListBindings(ctx context.Context, groupID, northAppID string) ([]GroupNorthAppBinding, error)
 }
 
-// Runner 是边缘网关运行时核心：
-//   - 协调南向物理连接生命周期、北向共享投递实例（含磁盘队列）以及采集组调度
-//   - 通过 Pipeline 完成工程量缩放、偏置、精度修约、值映射与死区滤波
-//   - 通过 EventBus group.data.# 广播标准化样本供北向、告警、规则引擎和 SSE 消费
+// Runner 是边缘网关运行时核心，三个职责分文件实现，方法仍挂在 Runner 上：
+//   - collector.go 采集调度
+//   - north_manager.go 北向投递
+//   - command_router.go 下行命令
+//
+// Pipeline 完成工程量缩放、偏置、精度修约、值映射与死区滤波。
+// EventBus group.data.# 广播标准化样本，供北向、告警、规则引擎和 SSE 消费。
 type Runner struct {
 	drivers *DriverRegistry
 	north   *NorthRegistry
@@ -78,13 +79,19 @@ type Runner struct {
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
 
-	readTimeout    time.Duration
-	writeTimeout   time.Duration
-	reconnectDelay time.Duration
-	queueDir       string
-	maxQueueBytes  int64
-	collectSem     chan struct{}
-	startTime      time.Time
+	readTimeout      time.Duration
+	writeTimeout     time.Duration
+	reconnectDelay   time.Duration
+	queueDir         string
+	maxQueueBytes    int64
+	collectSem       chan struct{}
+	startTime        time.Time
+	historyEnabled   bool
+	historyInterval  time.Duration
+	historyRetention time.Duration
+	historyMu        sync.Mutex
+	lastHistory      map[string]time.Time
+	lastPrune        time.Time
 }
 
 // EventBus 返回进程内事件总线实例。
@@ -111,13 +118,16 @@ func (r *Runner) Ready() bool {
 
 // RunnerOptions 配置采集调度器的并发、超时、持久化队列和抓包参数。
 type RunnerOptions struct {
-	MaxConcurrency  int
-	ReadTimeout     time.Duration
-	WriteTimeout    time.Duration
-	ReconnectDelay  time.Duration
-	QueueDir        string
-	MaxQueueBytes   int64
-	PacketTraceSize int
+	MaxConcurrency   int
+	ReadTimeout      time.Duration
+	WriteTimeout     time.Duration
+	ReconnectDelay   time.Duration
+	QueueDir         string
+	MaxQueueBytes    int64
+	PacketTraceSize  int
+	HistoryEnabled   bool
+	HistoryInterval  time.Duration
+	HistoryRetention time.Duration
 }
 
 type northAppRuntime struct {
@@ -222,24 +232,28 @@ func NewRunner(drivers *DriverRegistry, north *NorthRegistry, store Store, optio
 	}
 	lastVals := map[string]map[string]TagValue{}
 	return &Runner{
-		drivers:        drivers,
-		north:          north,
-		store:          store,
-		groups:         map[string]*groupRuntime{},
-		lastVals:       lastVals,
-		valueCache:     newValueCacheFromMap(lastVals),
-		pipeline:       NewPipeline(),
-		tracer:         NewPacketTracerHub(opts.PacketTraceSize),
-		connections:    map[string]*connectionRuntime{},
-		northApps:      map[string]*northAppRuntime{},
-		eventBus:       NewEventBus(),
-		readTimeout:    opts.ReadTimeout,
-		writeTimeout:   opts.WriteTimeout,
-		reconnectDelay: opts.ReconnectDelay,
-		queueDir:       opts.QueueDir,
-		maxQueueBytes:  opts.MaxQueueBytes,
-		collectSem:     make(chan struct{}, opts.MaxConcurrency),
-		startTime:      time.Now(),
+		drivers:          drivers,
+		north:            north,
+		store:            store,
+		groups:           map[string]*groupRuntime{},
+		lastVals:         lastVals,
+		valueCache:       newValueCacheFromMap(lastVals),
+		pipeline:         NewPipeline(),
+		tracer:           NewPacketTracerHub(opts.PacketTraceSize),
+		connections:      map[string]*connectionRuntime{},
+		northApps:        map[string]*northAppRuntime{},
+		eventBus:         NewEventBus(),
+		readTimeout:      opts.ReadTimeout,
+		writeTimeout:     opts.WriteTimeout,
+		reconnectDelay:   opts.ReconnectDelay,
+		queueDir:         opts.QueueDir,
+		maxQueueBytes:    opts.MaxQueueBytes,
+		collectSem:       make(chan struct{}, opts.MaxConcurrency),
+		startTime:        time.Now(),
+		historyEnabled:   opts.HistoryEnabled,
+		historyInterval:  opts.HistoryInterval,
+		historyRetention: opts.HistoryRetention,
+		lastHistory:      map[string]time.Time{},
 	}
 }
 
@@ -470,268 +484,6 @@ func stringSet(values []string) map[string]struct{} {
 		out[value] = struct{}{}
 	}
 	return out
-}
-
-func (r *Runner) startGroup(ctx context.Context, g *Group) error {
-	connRt, err := r.prepareGroup(ctx, g)
-	if err != nil {
-		return err
-	}
-	return r.startPreparedGroup(ctx, g, connRt)
-}
-
-func (r *Runner) prepareGroup(ctx context.Context, g *Group) (*connectionRuntime, error) {
-	if err := g.UnmarshalConfig(); err != nil {
-		return nil, err
-	}
-	g.Interval = time.Duration(g.IntervalMs) * time.Millisecond
-	if g.Interval <= 0 {
-		g.Interval = time.Second
-	}
-	if loader, ok := r.store.(BindingLoader); ok && len(g.Bindings) == 0 {
-		if bindings, err := loader.ListBindings(ctx, g.ID, ""); err == nil && len(bindings) > 0 {
-			g.Bindings = bindings
-		}
-	}
-
-	r.mu.RLock()
-	connRt, connExists := r.connections[g.ConnectionID]
-	r.mu.RUnlock()
-	if !connExists || connRt == nil {
-		return nil, fmt.Errorf("group %s references a non-running connection: %s", g.ID, g.ConnectionID)
-	}
-	if g.Driver == "" && connRt.conn != nil {
-		g.Driver = connRt.conn.Driver
-	}
-
-	tags, err := r.store.ListTagsByGroup(ctx, g.ID)
-	if err != nil {
-		return nil, fmt.Errorf("list tags: %w", err)
-	}
-	g.Tags = toTagSlice(tags)
-	return connRt, nil
-}
-
-func (r *Runner) startPreparedGroup(ctx context.Context, g *Group, connRt *connectionRuntime) error {
-	grpCtx, cancel := context.WithCancel(ctx)
-	gr := &groupRuntime{
-		group:  g,
-		connRt: connRt,
-		cancel: cancel,
-	}
-
-	r.mu.Lock()
-	gr.setNorthHandlers(r.lookupNorthsLocked(g.NorthAppID))
-	r.mu.Unlock()
-
-	r.registerGroupToNorths(g)
-
-	if connRt != nil && connRt.driver != nil {
-		if syncer, ok := connRt.driver.(GroupSyncer); ok {
-			if err := syncer.SyncGroup(grpCtx, g, toTagPtrSlice(g.Tags)); err != nil {
-				zap.L().Warn("driver SyncGroup failed",
-					zap.String("groupId", g.ID),
-					zap.String("connectionId", g.ConnectionID),
-					zap.Error(err))
-			}
-		}
-	}
-
-	gr.wg.Add(1)
-	r.mu.Lock()
-	r.groups[g.ID] = gr
-	r.mu.Unlock()
-
-	go func() {
-		defer gr.wg.Done()
-		r.runGroup(grpCtx, gr)
-	}()
-	return nil
-}
-
-func (r *Runner) runGroup(ctx context.Context, gr *groupRuntime) {
-	g := gr.group
-	if strings.EqualFold(g.Mode, "subscribe") {
-		zap.L().Info("group started in subscribe mode",
-			zap.String("groupId", g.ID),
-			zap.String("connectionId", g.ConnectionID))
-		<-ctx.Done()
-		zap.L().Info("group subscribe stopped", zap.String("groupId", g.ID))
-		return
-	}
-
-	zap.L().Info("group collection started",
-		zap.String("groupId", g.ID),
-		zap.String("connectionId", g.ConnectionID),
-		zap.Duration("interval", g.Interval))
-
-	jitter := time.Duration(rand.Int63n(int64(g.Interval / 4)))
-	timer := time.NewTimer(jitter)
-	defer timer.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			zap.L().Info("group collection stopped", zap.String("groupId", g.ID))
-			return
-		case <-timer.C:
-			r.collectOnce(ctx, gr)
-			timer.Reset(g.Interval)
-		}
-	}
-}
-
-func (r *Runner) collectOnce(ctx context.Context, gr *groupRuntime) {
-	g := gr.group
-	connRt := gr.connection()
-	if connRt == nil {
-		zap.L().Warn("group collect failed: physical connection runtime is nil", zap.String("groupId", g.ID))
-		return
-	}
-
-	if len(g.Tags) == 0 {
-		if err := connRt.acquire(ctx); err != nil {
-			return
-		}
-		status := connRt.driver.Status()
-		if !status.Connected {
-			connCtx, connCancel := context.WithTimeout(ctx, 10*time.Second)
-			err := connRt.driver.Connect(connCtx)
-			connCancel()
-			if err == nil {
-				zap.L().Info("driver connected on tags-empty retry", zap.String("connectionId", connRt.conn.ID))
-			}
-		}
-		connRt.release()
-		return
-	}
-
-	tags := mergeGroupConfig(g.Tags, g.Config)
-	reader, ok := connRt.driver.(TagReader)
-	if !ok || !r.driverSupports(connRt, "polling") {
-		zap.L().Warn("group collect skipped: driver does not support polling",
-			zap.String("groupId", g.ID), zap.String("connectionId", connRt.conn.ID))
-		return
-	}
-	if err := connRt.acquire(ctx); err != nil {
-		return
-	}
-	defer connRt.release()
-	select {
-	case r.collectSem <- struct{}{}:
-		defer func() { <-r.collectSem }()
-	case <-ctx.Done():
-		return
-	}
-
-	readCtx, cancel := context.WithTimeout(ctx, r.readTimeout)
-	values, err := reader.ReadTags(readCtx, tags)
-	cancel()
-
-	if len(values) > len(tags) {
-		values = values[:len(tags)]
-	}
-	for len(values) < len(tags) {
-		tag := tags[len(values)]
-		values = append(values, TagValue{
-			TagID:   tag.ID,
-			Name:    tag.Name,
-			Quality: QualityBad,
-			Error:   "driver returned incomplete result",
-		})
-	}
-	r.publishGroupValues(gr, values, time.Now(), err)
-}
-
-func (r *Runner) publishGroupValues(gr *groupRuntime, values []TagValue, now time.Time, readErr error) {
-	g := gr.group
-	tagByID := make(map[string]Tag, len(g.Tags))
-	for _, t := range g.Tags {
-		tagByID[t.ID] = t
-	}
-
-	transformed := make([]TagValue, len(values))
-	reportVals := make([]TagValue, 0, len(values))
-	changes := make([]TagValue, 0, len(values))
-
-	for i, v := range values {
-		var tag Tag
-		if i < len(g.Tags) && (v.TagID == "" || v.TagID == g.Tags[i].ID) {
-			tag = g.Tags[i]
-		} else if found, ok := tagByID[v.TagID]; ok {
-			tag = found
-		} else {
-			tag = Tag{ID: v.TagID, Name: v.Name}
-		}
-
-		if v.TagID == "" {
-			v.TagID = tag.ID
-		}
-		if v.Name == "" {
-			v.Name = tag.Name
-		}
-		if v.Time.IsZero() {
-			v.Time = now
-		}
-		if readErr != nil {
-			v.Quality = QualityBad
-			v.Error = readErr.Error()
-		} else if v.Quality == "" {
-			v.Quality = QualityGood
-		}
-
-		tv, shouldReport := r.pipeline.TransformRead(g.ID, tag, v)
-		transformed[i] = tv
-		if shouldReport && tv.Quality == QualityGood {
-			reportVals = append(reportVals, tv)
-		}
-		if r.updateCachedValue(g.ID, tv) {
-			changes = append(changes, tv)
-		}
-	}
-
-	gr.setLastRun(now)
-
-	batch := SampleBatch{
-		GroupID:      g.ID,
-		ConnectionID: g.ConnectionID,
-		Driver:       g.Driver,
-		GroupName:    g.Name,
-		Device:       g.Device,
-		Bindings:     resolveGroupBindings(g),
-		Values:       transformed,
-		ReportValues: reportVals,
-		Changes:      changes,
-		Timestamp:    now,
-	}
-	r.eventBus.Publish("group/data/"+g.ID, Event{
-		Topic:     "group/data/" + g.ID,
-		Type:      "batch",
-		Timestamp: now,
-		Payload:   batch,
-	})
-
-	if len(reportVals) == 0 {
-		return
-	}
-	reportChanges := reportableValues(changes)
-	topic := fmt.Sprintf("south/connection/%s/group/%s/values", g.ConnectionID, g.ID)
-	r.eventBus.Publish(topic, Event{
-		Topic:     topic,
-		Type:      "values",
-		Timestamp: now,
-		Payload: NorthMessage{
-			GroupID:   g.ID,
-			ProductID: g.Device.ProductID,
-			DeviceID:  g.Device.DeviceID,
-			Type:      "property-report",
-			Timestamp: now,
-			Payload: map[string]interface{}{
-				"properties": valuesToMap(reportVals),
-				"changes":    valuesToMap(reportChanges),
-			},
-		},
-	})
 }
 
 // Status 返回所有采集组对应南向连接的运行状态。

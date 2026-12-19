@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, h } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, onMounted, onUnmounted, ref, h, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { NButton, NInput, NSelect, NSwitch, NSpace, NTag, useMessage, useDialog, NDataTable, NModal, NForm, NFormItem, NP, type DataTableColumns } from 'naive-ui'
 import {
   listDriverExtensions,
@@ -24,6 +24,7 @@ import { useOperations } from '@/composables/useOperations'
 import DynamicConfigForm from '@/components/DynamicConfigForm.vue'
 
 const { t } = useI18n()
+const route = useRoute()
 const router = useRouter()
 const msg = useMessage()
 const dialog = useDialog()
@@ -74,10 +75,20 @@ async function loadDrivers() {
   formNew.value.config = configDefaults(schemaFor(formNew.value.driver), formNew.value.config)
 }
 
-onMounted(() => {
-  loadDrivers()
-  loadConnections()
+async function openTraceFromQuery() {
+  const traceID = String(route.query.trace || '')
+  if (!traceID) return
+  const conn = connections.value.find(item => item.id === traceID)
+  if (conn) await openTrace(conn)
+}
+
+onMounted(async () => {
+  await loadDrivers()
+  await loadConnections()
+  await openTraceFromQuery()
 })
+
+watch(() => route.query.trace, () => { void openTraceFromQuery() })
 
 function validateConfig(config: Record<string, any> | undefined, schema: any[]): boolean {
   const cfg = config || {}
