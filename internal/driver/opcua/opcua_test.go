@@ -364,6 +364,60 @@ func TestConnectSignAndEncryptRequiresCertAndKeyFiles(t *testing.T) {
 	if err := drv.WriteTag(context.Background(), core.Tag{ID: "ro", Access: core.AccessRO}, 1); !errors.Is(err, core.ErrTagReadOnly) {
 		t.Fatalf("expected ErrTagReadOnly, got %v", err)
 	}
+	_ = drv.Disconnect()
+}
+
+func TestIsCallerContextErrorOnlyTreatsCancelAsCallerOwned(t *testing.T) {
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if !isCallerContextError(canceled, context.Canceled) {
+		t.Fatal("canceled caller context should keep the session")
+	}
+	timedOut, cancelTimed := context.WithTimeout(context.Background(), time.Nanosecond)
+	defer cancelTimed()
+	time.Sleep(time.Millisecond)
+	if isCallerContextError(timedOut, context.DeadlineExceeded) {
+		t.Fatal("read deadline must recycle the session")
+	}
+	if isCallerContextError(context.Background(), context.DeadlineExceeded) {
+		t.Fatal("deadline error must recycle the session")
+	}
+}
+
+func TestSubscribeSupervisorDialsOnlyWhenSubscriptionsExist(t *testing.T) {
+	pollOnly, err := NewDriver(context.Background(), "poll-only", core.DriverConfig{
+		Config:         map[string]interface{}{"endpoint": "opc.tcp://127.0.0.1:12345", "timeout": "50ms"},
+		ReconnectDelay: 30 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pollOnly.Disconnect() }()
+	time.Sleep(120 * time.Millisecond)
+	if pollOnly.Status().LastError != "" {
+		t.Fatalf("poll-only supervisor dialed: %s", pollOnly.Status().LastError)
+	}
+
+	subscribed, err := NewDriver(context.Background(), "sub-only", core.DriverConfig{
+		Config:         map[string]interface{}{"endpoint": "opc.tcp://127.0.0.1:12345", "timeout": "50ms"},
+		ReconnectDelay: 30 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = subscribed.Disconnect() }()
+	impl := subscribed.(*driverImpl)
+	_ = impl.SyncGroup(context.Background(), &core.Group{ID: "g1", Mode: core.GroupModeSubscribe}, []*core.Tag{
+		{ID: "t1", Name: "temp", Config: map[string]interface{}{"nodeId": "i=2258"}},
+	})
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if subscribed.Status().LastError != "" {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("subscribe-only driver did not try to reconnect")
 }
 
 func TestValidateTagWriteTagsAndDataPushMapping(t *testing.T) {

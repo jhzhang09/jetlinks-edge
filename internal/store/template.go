@@ -58,7 +58,11 @@ func (s *Store) SaveTemplate(ctx context.Context, tpl *core.DeviceTemplate) erro
 	if tpl.Tags == nil {
 		tpl.Tags = []core.TemplateTag{}
 	}
-	return s.db.WithContext(ctx).Save(tpl).Error
+	return saveTemplateTx(s.db.WithContext(ctx), tpl)
+}
+
+func saveTemplateTx(tx *gorm.DB, tpl *core.DeviceTemplate) error {
+	return tx.Save(tpl).Error
 }
 
 // DeleteTemplate 删除指定 ID 的设备模板。

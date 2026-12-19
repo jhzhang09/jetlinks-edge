@@ -150,6 +150,10 @@ func (h *ConfigIOHandler) Import(c *gin.Context) {
 		errResp(c, http.StatusBadRequest, err)
 		return
 	}
+	if mode == "replace" && configBundleEmpty(bundle) {
+		errResp(c, http.StatusBadRequest, &simpleErr{msg: "replace import requires at least one object"})
+		return
+	}
 
 	for i := range bundle.Connections {
 		conn := &bundle.Connections[i]
@@ -211,82 +215,53 @@ func (h *ConfigIOHandler) Import(c *gin.Context) {
 			}
 		}
 	}
+	for i := range bundle.Bindings {
+		b := bundle.Bindings[i]
+		if strings.TrimSpace(b.GroupID) == "" || strings.TrimSpace(b.NorthAppID) == "" {
+			errResp(c, http.StatusBadRequest, fmt.Errorf("bindings[%d] requires groupId and northAppId", i))
+			return
+		}
+	}
 
 	var prevGroupIDs, prevConnIDs, prevNorthIDs []string
 	if mode == "replace" {
-		if oldGroups, err := h.store.ListGroups(ctx); err == nil {
-			for _, g := range oldGroups {
-				prevGroupIDs = append(prevGroupIDs, g.ID)
-				_ = h.store.DeleteGroup(ctx, g.ID)
-			}
+		oldGroups, err := h.store.ListGroups(ctx)
+		if err != nil {
+			errResp(c, http.StatusInternalServerError, err)
+			return
 		}
-		if oldConns, err := h.store.ListConnections(ctx); err == nil {
-			for _, cn := range oldConns {
-				prevConnIDs = append(prevConnIDs, cn.ID)
-				_ = h.store.DeleteConnection(ctx, cn.ID)
-			}
+		for _, g := range oldGroups {
+			prevGroupIDs = append(prevGroupIDs, g.ID)
 		}
-		if oldApps, err := h.store.ListNorthApps(ctx); err == nil {
-			for _, app := range oldApps {
-				prevNorthIDs = append(prevNorthIDs, app.ID)
-				_ = h.store.DeleteNorthApp(ctx, app.ID)
-			}
+		oldConns, err := h.store.ListConnections(ctx)
+		if err != nil {
+			errResp(c, http.StatusInternalServerError, err)
+			return
 		}
-		if oldTpls, err := h.store.ListTemplates(ctx); err == nil {
-			for _, tpl := range oldTpls {
-				_ = h.store.DeleteTemplate(ctx, tpl.ID)
-			}
+		for _, cn := range oldConns {
+			prevConnIDs = append(prevConnIDs, cn.ID)
 		}
-		if oldRules, err := h.store.ListRules(ctx); err == nil {
-			for _, r := range oldRules {
-				_ = h.store.DeleteRule(ctx, r.ID)
-			}
+		oldApps, err := h.store.ListNorthApps(ctx)
+		if err != nil {
+			errResp(c, http.StatusInternalServerError, err)
+			return
+		}
+		for _, app := range oldApps {
+			prevNorthIDs = append(prevNorthIDs, app.ID)
 		}
 	}
 
-	for i := range bundle.Connections {
-		if err := h.store.SaveConnection(ctx, &bundle.Connections[i]); err != nil {
-			errResp(c, http.StatusInternalServerError, err)
-			return
-		}
-	}
-	for i := range bundle.NorthApps {
-		if err := h.store.SaveNorthApp(ctx, &bundle.NorthApps[i]); err != nil {
-			errResp(c, http.StatusInternalServerError, err)
-			return
-		}
-	}
-	for i := range bundle.Groups {
-		if err := h.store.SaveGroup(ctx, &bundle.Groups[i]); err != nil {
-			errResp(c, http.StatusInternalServerError, err)
-			return
-		}
-	}
-	for i := range bundle.Bindings {
-		if err := h.store.SaveBinding(ctx, &bundle.Bindings[i]); err != nil {
-			errResp(c, http.StatusInternalServerError, err)
-			return
-		}
-	}
-	for i := range bundle.Tags {
-		t := bundle.Tags[i]
-		t.SyncLegacyToConfig()
-		if err := h.store.SaveTag(ctx, &t); err != nil {
-			errResp(c, http.StatusInternalServerError, err)
-			return
-		}
-	}
-	for i := range bundle.Templates {
-		if err := h.store.SaveTemplate(ctx, &bundle.Templates[i]); err != nil {
-			errResp(c, http.StatusInternalServerError, err)
-			return
-		}
-	}
-	for i := range bundle.Rules {
-		if err := h.store.SaveRule(ctx, &bundle.Rules[i]); err != nil {
-			errResp(c, http.StatusInternalServerError, err)
-			return
-		}
+	if err := h.store.ApplyConfigSnapshot(ctx, store.ConfigSnapshot{
+		Connections: bundle.Connections,
+		NorthApps:   bundle.NorthApps,
+		Groups:      bundle.Groups,
+		Bindings:    bundle.Bindings,
+		Tags:        bundle.Tags,
+		Templates:   bundle.Templates,
+		Rules:       bundle.Rules,
+	}, mode == "replace"); err != nil {
+		errResp(c, http.StatusInternalServerError, err)
+		return
 	}
 
 	// 热同步运行时状态。
@@ -324,4 +299,14 @@ func (h *ConfigIOHandler) Import(c *gin.Context) {
 			"rules":       len(bundle.Rules),
 		},
 	})
+}
+
+func configBundleEmpty(bundle GatewayConfigBundle) bool {
+	return len(bundle.Connections) == 0 &&
+		len(bundle.NorthApps) == 0 &&
+		len(bundle.Groups) == 0 &&
+		len(bundle.Bindings) == 0 &&
+		len(bundle.Tags) == 0 &&
+		len(bundle.Templates) == 0 &&
+		len(bundle.Rules) == 0
 }

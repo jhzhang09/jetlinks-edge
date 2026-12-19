@@ -110,6 +110,11 @@ func main() {
 		if _, err := pluginManager.Reload(); err != nil {
 			zap.L().Error("some external plugins failed to load", zap.Error(err))
 		}
+		for name, message := range pluginManager.Errors() {
+			zap.L().Error("external plugin failed to load",
+				zap.String("manifest", name),
+				zap.String("error", message))
+		}
 	}
 
 	runner := core.NewRunner(driverRegistry, northRegistry, st, core.RunnerOptions{

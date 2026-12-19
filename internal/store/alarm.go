@@ -59,6 +59,17 @@ func (s *Store) ListAlarms(ctx context.Context, filter core.AlarmFilter) ([]core
 	return items, total, nil
 }
 
+// ListOpenDedupeKeys 返回全部未关闭且去重键非空的告警键，不截断条数。
+func (s *Store) ListOpenDedupeKeys(ctx context.Context) ([]string, error) {
+	var keys []string
+	err := s.db.WithContext(ctx).Model(&core.AlarmRecord{}).
+		Where("status IN ?", []string{core.AlarmStatusActive, core.AlarmStatusAcknowledged}).
+		Where("dedupe_key <> ?", "").
+		Distinct().
+		Pluck("dedupe_key", &keys).Error
+	return keys, err
+}
+
 // GetAlarm 按 ID 查询单条告警记录。
 func (s *Store) GetAlarm(ctx context.Context, id string) (*core.AlarmRecord, error) {
 	var rec core.AlarmRecord

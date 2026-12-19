@@ -37,6 +37,28 @@ const liveValues = ref<Record<string, any>>({})
 const sseState = ref<'live' | 'connecting' | 'off'>('connecting')
 let timer: number | null = null
 let sseSource: EventSource | null = null
+let sseRetry: number | null = null
+let sseStopped = false
+let sseGen = 0
+
+function clearSseRetry() {
+  if (sseRetry != null) {
+    window.clearTimeout(sseRetry)
+    sseRetry = null
+  }
+}
+
+function scheduleSseRetry() {
+  if (sseStopped) return
+  clearSseRetry()
+  sseRetry = window.setTimeout(() => { void startValueStream() }, 2000)
+}
+
+function closeEventSource(es: EventSource | null) {
+  if (!es) return
+  es.onerror = null
+  es.close()
+}
 
 const TYPES = ['bool','int16','uint16','int32','uint32','int64','uint64','float32','float64','string','bytes']
 const showCreate = ref(false)
@@ -254,14 +276,23 @@ function stopFallbackPolling() {
 }
 
 async function startValueStream() {
+  if (sseStopped) return
+  const gen = ++sseGen
+  clearSseRetry()
   sseState.value = 'connecting'
   try {
     if (sseSource) {
-      sseSource.close()
+      const prev = sseSource
       sseSource = null
+      closeEventSource(prev)
     }
     const es = await openValueStream(groupId.value)
+    if (sseStopped || gen !== sseGen) {
+      closeEventSource(es)
+      return
+    }
     es.onopen = () => {
+      if (gen !== sseGen) return
       sseState.value = 'live'
       stopFallbackPolling()
     }
@@ -287,15 +318,19 @@ async function startValueStream() {
       } catch {}
     })
     es.onerror = () => {
-      sseState.value = 'off'
-      es.close()
+      if (gen !== sseGen) return
+      closeEventSource(es)
       if (sseSource === es) sseSource = null
+      sseState.value = 'off'
       ensureFallbackPolling()
+      scheduleSseRetry()
     }
     sseSource = es
   } catch {
+    if (sseStopped || gen !== sseGen) return
     sseState.value = 'off'
     ensureFallbackPolling()
+    scheduleSseRetry()
   }
 }
 
@@ -307,11 +342,13 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  sseStopped = true
+  sseGen++
+  clearSseRetry()
   stopFallbackPolling()
-  if (sseSource) {
-    sseSource.close()
-    sseSource = null
-  }
+  const prev = sseSource
+  sseSource = null
+  closeEventSource(prev)
 })
 
 function validateConfig(config: Record<string, any> | undefined, schema: any[]): boolean {

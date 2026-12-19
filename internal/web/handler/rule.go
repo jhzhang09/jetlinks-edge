@@ -174,10 +174,11 @@ func (h *RuleHandler) Test(c *gin.Context) {
 		}
 	}
 
-	matched, results := core.EvaluateRuleConditions(*rule, byName)
+	matched, unknown, results := core.EvaluateRuleConditions(*rule, byName)
 	c.JSON(http.StatusOK, gin.H{
 		"ruleId":     rule.ID,
 		"matched":    matched,
+		"unknown":    unknown,
 		"conditions": results,
 	})
 }

@@ -433,87 +433,91 @@ func (s *Store) persistGroup(ctx context.Context, g *core.Group, create bool) er
 	if g.IntervalMs == 0 {
 		g.IntervalMs = 1000
 	}
-	requestedEnabled := g.Enabled
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var result *gorm.DB
-		if create {
-			result = tx.Create(g)
-		} else {
-			result = tx.Save(g)
-		}
-		if err := result.Error; err != nil {
+		return saveGroupTx(tx, g, create)
+	})
+}
+
+func saveGroupTx(tx *gorm.DB, g *core.Group, create bool) error {
+	requestedEnabled := g.Enabled
+	var result *gorm.DB
+	if create {
+		result = tx.Create(g)
+	} else {
+		result = tx.Save(g)
+	}
+	if err := result.Error; err != nil {
+		return err
+	}
+	if create && g.Enabled != requestedEnabled {
+		if err := tx.Model(g).UpdateColumn("enabled", requestedEnabled).Error; err != nil {
 			return err
 		}
-		if create && g.Enabled != requestedEnabled {
-			if err := tx.Model(g).UpdateColumn("enabled", requestedEnabled).Error; err != nil {
-				return err
-			}
-			g.Enabled = requestedEnabled
+		g.Enabled = requestedEnabled
+	}
+	var existingBindings []core.GroupNorthAppBinding
+	if err := tx.Where("group_id = ?", g.ID).Find(&existingBindings).Error; err != nil {
+		return err
+	}
+	existingByApp := make(map[string]core.GroupNorthAppBinding, len(existingBindings))
+	for _, eb := range existingBindings {
+		existingByApp[eb.NorthAppID] = eb
+	}
+	providedCfgByApp := make(map[string]map[string]interface{}, len(g.Bindings))
+	for _, b := range g.Bindings {
+		if strings.TrimSpace(b.NorthAppID) == "" {
+			continue
 		}
-		var existingBindings []core.GroupNorthAppBinding
-		if err := tx.Where("group_id = ?", g.ID).Find(&existingBindings).Error; err != nil {
-			return err
-		}
-		existingByApp := make(map[string]core.GroupNorthAppBinding, len(existingBindings))
-		for _, eb := range existingBindings {
-			existingByApp[eb.NorthAppID] = eb
-		}
-		providedCfgByApp := make(map[string]map[string]interface{}, len(g.Bindings))
+		providedCfgByApp[strings.TrimSpace(b.NorthAppID)] = b.Config
+	}
+
+	var targetAppIDs []string
+	if strings.TrimSpace(g.NorthAppID) != "" {
+		targetAppIDs = splitNorthAppIDs(g.NorthAppID)
+	} else if len(g.Bindings) > 0 {
+		seen := make(map[string]struct{}, len(g.Bindings))
 		for _, b := range g.Bindings {
-			if strings.TrimSpace(b.NorthAppID) == "" {
+			appID := strings.TrimSpace(b.NorthAppID)
+			if appID == "" {
 				continue
 			}
-			providedCfgByApp[strings.TrimSpace(b.NorthAppID)] = b.Config
+			if _, ok := seen[appID]; ok {
+				continue
+			}
+			seen[appID] = struct{}{}
+			targetAppIDs = append(targetAppIDs, appID)
 		}
+	}
 
-		var targetAppIDs []string
-		if strings.TrimSpace(g.NorthAppID) != "" {
-			targetAppIDs = splitNorthAppIDs(g.NorthAppID)
-		} else if len(g.Bindings) > 0 {
-			seen := make(map[string]struct{}, len(g.Bindings))
-			for _, b := range g.Bindings {
-				appID := strings.TrimSpace(b.NorthAppID)
-				if appID == "" {
-					continue
-				}
-				if _, ok := seen[appID]; ok {
-					continue
-				}
-				seen[appID] = struct{}{}
-				targetAppIDs = append(targetAppIDs, appID)
+	if err := tx.Where("group_id = ?", g.ID).Delete(&core.GroupNorthAppBinding{}).Error; err != nil {
+		return err
+	}
+	savedBindings := make([]core.GroupNorthAppBinding, 0, len(targetAppIDs))
+	for _, appID := range targetAppIDs {
+		cfg := providedCfgByApp[appID]
+		createdAt := time.Now()
+		if prev, ok := existingByApp[appID]; ok {
+			if cfg == nil {
+				cfg = prev.Config
+			}
+			if !prev.CreatedAt.IsZero() {
+				createdAt = prev.CreatedAt
 			}
 		}
-
-		if err := tx.Where("group_id = ?", g.ID).Delete(&core.GroupNorthAppBinding{}).Error; err != nil {
+		binding := core.GroupNorthAppBinding{
+			GroupID:    g.ID,
+			NorthAppID: appID,
+			Config:     cfg,
+			CreatedAt:  createdAt,
+		}
+		if err := tx.Create(&binding).Error; err != nil {
 			return err
 		}
-		savedBindings := make([]core.GroupNorthAppBinding, 0, len(targetAppIDs))
-		for _, appID := range targetAppIDs {
-			cfg := providedCfgByApp[appID]
-			createdAt := time.Now()
-			if prev, ok := existingByApp[appID]; ok {
-				if cfg == nil {
-					cfg = prev.Config
-				}
-				if !prev.CreatedAt.IsZero() {
-					createdAt = prev.CreatedAt
-				}
-			}
-			binding := core.GroupNorthAppBinding{
-				GroupID:    g.ID,
-				NorthAppID: appID,
-				Config:     cfg,
-				CreatedAt:  createdAt,
-			}
-			if err := tx.Create(&binding).Error; err != nil {
-				return err
-			}
-			savedBindings = append(savedBindings, binding)
-		}
-		g.Bindings = savedBindings
-		g.NorthAppID = strings.Join(targetAppIDs, ",")
-		return nil
-	})
+		savedBindings = append(savedBindings, binding)
+	}
+	g.Bindings = savedBindings
+	g.NorthAppID = strings.Join(targetAppIDs, ",")
+	return nil
 }
 
 func (s *Store) DeleteGroup(ctx context.Context, id string) error {
@@ -533,19 +537,49 @@ func (s *Store) SaveTag(ctx context.Context, t *core.Tag) error {
 		return err
 	}
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if t.Name != "" {
-			var dup int64
-			if err := tx.Model(&core.Tag{}).
-				Where("group_id = ? AND name = ? AND id <> ?", t.GroupID, t.Name, t.ID).
-				Count(&dup).Error; err != nil {
+		return saveTagTx(tx, t)
+	})
+}
+
+// ApplyTagChanges 在一个事务里删除并保存同一批点位。中途失败时两边都不会留下。
+func (s *Store) ApplyTagChanges(ctx context.Context, deletes []string, upserts []core.Tag) error {
+	for i := range upserts {
+		if err := upserts[i].MarshalConfig(); err != nil {
+			return err
+		}
+	}
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for _, id := range deletes {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			if err := tx.Delete(&core.Tag{}, "id = ?", id).Error; err != nil {
 				return err
 			}
-			if dup > 0 {
-				return ErrDuplicateTagName
+		}
+		for i := range upserts {
+			if err := saveTagTx(tx, &upserts[i]); err != nil {
+				return err
 			}
 		}
-		return tx.Save(t).Error
+		return nil
 	})
+}
+
+func saveTagTx(tx *gorm.DB, t *core.Tag) error {
+	if t.Name != "" {
+		var dup int64
+		if err := tx.Model(&core.Tag{}).
+			Where("group_id = ? AND name = ? AND id <> ?", t.GroupID, t.Name, t.ID).
+			Count(&dup).Error; err != nil {
+			return err
+		}
+		if dup > 0 {
+			return ErrDuplicateTagName
+		}
+	}
+	return tx.Save(t).Error
 }
 
 func (s *Store) DeleteTag(ctx context.Context, id string) error {
@@ -758,22 +792,26 @@ func (s *Store) SaveBinding(ctx context.Context, b *core.GroupNorthAppBinding) e
 		return errors.New("groupId and northAppId are required")
 	}
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var prev core.GroupNorthAppBinding
-		err := tx.First(&prev, "group_id = ? AND north_app_id = ?", b.GroupID, b.NorthAppID).Error
-		if err == nil {
-			if b.CreatedAt.IsZero() {
-				b.CreatedAt = prev.CreatedAt
-			}
-			return tx.Save(b).Error
-		}
-		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return err
-		}
-		if b.CreatedAt.IsZero() {
-			b.CreatedAt = time.Now()
-		}
-		return tx.Create(b).Error
+		return saveBindingTx(tx, b)
 	})
+}
+
+func saveBindingTx(tx *gorm.DB, b *core.GroupNorthAppBinding) error {
+	var prev core.GroupNorthAppBinding
+	err := tx.First(&prev, "group_id = ? AND north_app_id = ?", b.GroupID, b.NorthAppID).Error
+	if err == nil {
+		if b.CreatedAt.IsZero() {
+			b.CreatedAt = prev.CreatedAt
+		}
+		return tx.Save(b).Error
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
+	if b.CreatedAt.IsZero() {
+		b.CreatedAt = time.Now()
+	}
+	return tx.Create(b).Error
 }
 
 // DeleteBinding 删除单条采集组与北向应用绑定关系。

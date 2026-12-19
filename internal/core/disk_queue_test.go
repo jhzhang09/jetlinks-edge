@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -76,10 +77,10 @@ func TestDiskQueuePersistsAcrossReopenAndEvictsFIFO(t *testing.T) {
 }
 
 type toggleFailNorth struct {
-	mu      sync.Mutex
-	online  bool
-	msgs    []NorthMessage
-	errMsg  error
+	mu     sync.Mutex
+	online bool
+	msgs   []NorthMessage
+	errMsg error
 }
 
 func (n *toggleFailNorth) OnMessage(_ context.Context, msg NorthMessage) error {
@@ -151,5 +152,165 @@ func TestQueuedNorthSpillsToDiskWhenOfflineAndReplaysOnReconnect(t *testing.T) {
 	}
 	if q.State().Stats["diskSpilled"] != 1 || q.State().Stats["diskReplayed"] != 1 {
 		t.Fatalf("unexpected disk queue stats: %+v", q.State().Stats)
+	}
+}
+
+type orderNorth struct {
+	mu   sync.Mutex
+	seqs []float64
+}
+
+func (n *orderNorth) OnMessage(_ context.Context, msg NorthMessage) error {
+	seq, ok := queueTestSeq(msg)
+	if !ok {
+		return nil
+	}
+	n.mu.Lock()
+	n.seqs = append(n.seqs, seq)
+	n.mu.Unlock()
+	return nil
+}
+
+func queueTestSeq(msg NorthMessage) (float64, bool) {
+	switch seq := msg.Payload["seq"].(type) {
+	case float64:
+		return seq, true
+	case int:
+		return float64(seq), true
+	default:
+		return 0, false
+	}
+}
+
+func (n *orderNorth) State() *NorthState { return &NorthState{Connected: true} }
+
+func (n *orderNorth) snapshot() []float64 {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := append([]float64(nil), n.seqs...)
+	return out
+}
+
+func TestQueuedNorthReplaysDiskBeforeLive(t *testing.T) {
+	dq, err := OpenDiskQueue(filepath.Join(t.TempDir(), "order.db"), 1024*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dq.Enqueue(NorthMessage{Payload: map[string]interface{}{"seq": 1}}); err != nil {
+		t.Fatal(err)
+	}
+	target := &orderNorth{}
+	q := newQueuedNorthWithDisk(context.Background(), target, dq, 20*time.Millisecond)
+	defer func() { _ = q.Close() }()
+	if err := q.OnMessage(context.Background(), NorthMessage{Payload: map[string]interface{}{"seq": 2}}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(target.snapshot()) >= 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	got := target.snapshot()
+	if len(got) != 2 || got[0] != 1 || got[1] != 2 {
+		t.Fatalf("live message overtook disk backlog: %+v", got)
+	}
+}
+
+type ctxBlockNorth struct {
+	once    sync.Once
+	started chan struct{}
+}
+
+func (n *ctxBlockNorth) OnMessage(ctx context.Context, _ NorthMessage) error {
+	n.once.Do(func() { close(n.started) })
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (n *ctxBlockNorth) State() *NorthState { return &NorthState{Connected: true} }
+
+func TestQueuedNorthCloseDrainsInflightAndChannel(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "drain.db")
+	dq, err := OpenDiskQueue(path, 1024*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := &ctxBlockNorth{started: make(chan struct{})}
+	q := newQueuedNorthWithDisk(context.Background(), target, dq, time.Second)
+	if err := q.OnMessage(context.Background(), NorthMessage{GroupID: "a", Payload: map[string]interface{}{"seq": 1}}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-target.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("delivery did not start")
+	}
+	if err := q.OnMessage(context.Background(), NorthMessage{GroupID: "b", Payload: map[string]interface{}{"seq": 2}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenDiskQueue(path, 1024*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reopened.Close() }()
+	batch, err := reopened.PeekBatch(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch) != 2 || batch[0].Message.Payload["seq"] != float64(1) || batch[1].Message.Payload["seq"] != float64(2) {
+		t.Fatalf("close did not keep FIFO, got %+v", batch)
+	}
+}
+
+func TestDiskQueuePeekDropsLeadingCorruptRows(t *testing.T) {
+	q, err := OpenDiskQueue(filepath.Join(t.TempDir(), "corrupt.db"), 1024*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = q.Close() }()
+	for i := 0; i < 32; i++ {
+		if _, err := q.db.Exec(
+			`INSERT INTO queued_messages (payload, size_bytes, created_at) VALUES (?, ?, ?)`,
+			[]byte("{"), 1, time.Now().UnixMilli(),
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := q.Enqueue(NorthMessage{GroupID: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := q.PeekBatch(32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch) != 1 || batch[0].Message.GroupID != "ok" {
+		t.Fatalf("PeekBatch = %+v, want the valid row", batch)
+	}
+	if q.Depth() != 1 {
+		t.Fatalf("corrupt rows still queued, depth=%d", q.Depth())
+	}
+}
+
+func TestQueueFileForAppDoesNotCollideLossyIDs(t *testing.T) {
+	dir := t.TempDir()
+	legacy := filepath.Join(dir, "plant_1.db")
+	if err := os.WriteFile(legacy, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path, warned := queueFileForApp(dir, "plant.1")
+	if path == legacy {
+		t.Fatal("lossy id reused the sanitized filename")
+	}
+	if warned != legacy {
+		t.Fatalf("legacy warning = %q, want %q", warned, legacy)
+	}
+	safe, warnedSafe := queueFileForApp(dir, "plant_1")
+	if safe != filepath.Join(dir, "plant_1.db") || warnedSafe != "" {
+		t.Fatalf("safe id path=%q warning=%q", safe, warnedSafe)
 	}
 }

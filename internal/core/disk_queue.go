@@ -169,6 +169,7 @@ func deleteIDsLocked(execer interface {
 }
 
 // PeekBatch 按写入顺序读取最多 limit 条待发送消息（读取不删除，需调用 Ack 确认删除）。
+// 无法反序列化的行会在本次调用中删除，避免坏行占满 LIMIT 后让重放一直空转。
 func (q *DiskQueue) PeekBatch(limit int) ([]DiskQueueRecord, error) {
 	if limit <= 0 {
 		limit = 32
@@ -179,16 +180,31 @@ func (q *DiskQueue) PeekBatch(limit int) ([]DiskQueueRecord, error) {
 		return nil, errors.New("disk queue is closed")
 	}
 
-	rows, err := q.db.Query(
-		`SELECT id, payload, size_bytes, created_at FROM queued_messages ORDER BY id ASC LIMIT ?`,
-		limit,
-	)
-	if err != nil {
-		return nil, err
+	for {
+		rows, err := q.db.Query(
+			`SELECT id, payload, size_bytes, created_at FROM queued_messages ORDER BY id ASC LIMIT ?`,
+			limit,
+		)
+		if err != nil {
+			return nil, err
+		}
+		out, corrupt, scanned, scanErr := scanQueueRows(rows)
+		_ = rows.Close()
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		if len(corrupt) > 0 {
+			if err := deleteIDsLocked(q.db, corrupt); err != nil {
+				return nil, err
+			}
+		}
+		if len(out) > 0 || scanned < limit {
+			return out, nil
+		}
 	}
-	defer func() { _ = rows.Close() }()
+}
 
-	var out []DiskQueueRecord
+func scanQueueRows(rows *sql.Rows) (out []DiskQueueRecord, corrupt []int64, scanned int, err error) {
 	for rows.Next() {
 		var (
 			id        int64
@@ -196,12 +212,13 @@ func (q *DiskQueue) PeekBatch(limit int) ([]DiskQueueRecord, error) {
 			sizeBytes int64
 			createdMs int64
 		)
-		if err := rows.Scan(&id, &raw, &sizeBytes, &createdMs); err != nil {
-			return nil, err
+		if err = rows.Scan(&id, &raw, &sizeBytes, &createdMs); err != nil {
+			return nil, nil, scanned, err
 		}
+		scanned++
 		var msg NorthMessage
-		if err := json.Unmarshal(raw, &msg); err != nil {
-			// 损坏记录跳过但仍允许上层清理或仅保留可解析消息
+		if unmarshalErr := json.Unmarshal(raw, &msg); unmarshalErr != nil {
+			corrupt = append(corrupt, id)
 			continue
 		}
 		out = append(out, DiskQueueRecord{
@@ -211,7 +228,7 @@ func (q *DiskQueue) PeekBatch(limit int) ([]DiskQueueRecord, error) {
 			CreatedAt: time.UnixMilli(createdMs),
 		})
 	}
-	return out, rows.Err()
+	return out, corrupt, scanned, rows.Err()
 }
 
 // Ack 在消息成功投递后从磁盘队列删除对应记录。

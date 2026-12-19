@@ -22,6 +22,28 @@ const selectedId = ref('')
 const recovering = ref(false)
 const acting = ref(false)
 let alarmStream: EventSource | null = null
+let alarmRetry: number | null = null
+let alarmStopped = false
+let alarmGen = 0
+
+function clearAlarmRetry() {
+  if (alarmRetry != null) {
+    window.clearTimeout(alarmRetry)
+    alarmRetry = null
+  }
+}
+
+function scheduleAlarmRetry() {
+  if (alarmStopped) return
+  clearAlarmRetry()
+  alarmRetry = window.setTimeout(() => { void connectAlarmSSE() }, 2000)
+}
+
+function closeEventSource(es: EventSource | null) {
+  if (!es) return
+  es.onerror = null
+  es.close()
+}
 
 const sourceOptions = computed(() => [
   { label: t('alarms.all'), value: '' },
@@ -48,21 +70,35 @@ async function loadPersistentAlarms() {
 }
 
 async function connectAlarmSSE() {
+  if (alarmStopped) return
+  const gen = ++alarmGen
+  clearAlarmRetry()
   try {
     if (alarmStream) {
-      alarmStream.close()
+      const prev = alarmStream
       alarmStream = null
+      closeEventSource(prev)
     }
     const es = await openValueStream()
+    if (alarmStopped || gen !== alarmGen) {
+      closeEventSource(es)
+      return
+    }
     es.addEventListener('alarm', () => {
+      if (gen !== alarmGen) return
       void loadPersistentAlarms()
     })
     es.onerror = () => {
-      es.close()
+      if (gen !== alarmGen) return
+      closeEventSource(es)
       if (alarmStream === es) alarmStream = null
+      scheduleAlarmRetry()
     }
     alarmStream = es
-  } catch {}
+  } catch {
+    if (alarmStopped || gen !== alarmGen) return
+    scheduleAlarmRetry()
+  }
 }
 
 onMounted(() => {
@@ -71,10 +107,12 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
-  if (alarmStream) {
-    alarmStream.close()
-    alarmStream = null
-  }
+  alarmStopped = true
+  alarmGen++
+  clearAlarmRetry()
+  const prev = alarmStream
+  alarmStream = null
+  closeEventSource(prev)
 })
 
 watch([statusFilter, severity, sourceFilter], () => {

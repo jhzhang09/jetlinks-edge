@@ -2,7 +2,10 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -223,30 +226,50 @@ func (r *Runner) startNorthApp(ctx context.Context, app *NorthApp) error {
 		return fmt.Errorf("replacement north app %s is not connected; keeping current instance", app.ID)
 	}
 
+	// 先关掉旧实例并释放同一个 SQLite 文件，再打开磁盘队列。
+	// 两个消费者同时读一份队列会重复投递，后打开的连接也会互相阻塞。
+	r.mu.Lock()
+	groups := boundGroupsLocked(r, app.ID)
+	r.mu.Unlock()
+	if old != nil {
+		r.northCallMu.Lock()
+		for _, group := range groups {
+			r.deregisterSingleGroupNorth(group, old.handler, app.ID)
+		}
+		closeNorthApp(old)
+		r.northCallMu.Unlock()
+	}
+
 	var dq *DiskQueue
 	if r.queueDir != "" {
-		dbPath := filepath.Join(r.queueDir, sanitizeQueueFilename(app.ID)+".db")
-		dq, err = OpenDiskQueue(dbPath, r.maxQueueBytes)
-		if err != nil {
+		dbPath, legacy := queueFileForApp(r.queueDir, app.ID)
+		if legacy != "" {
+			zap.L().Warn("north disk queue id is not a safe filename; leaving legacy queue unread",
+				zap.String("northAppId", app.ID),
+				zap.String("legacy", legacy),
+				zap.String("path", dbPath))
+		}
+		opened, openErr := OpenDiskQueue(dbPath, r.maxQueueBytes)
+		if openErr != nil {
 			zap.L().Warn("open north disk queue failed; falling back to in-memory queue",
 				zap.String("northAppId", app.ID),
 				zap.String("path", dbPath),
-				zap.Error(err))
-			dq = nil
+				zap.Error(openErr))
+		} else {
+			dq = opened
 		}
 	}
 	handler = newQueuedNorthWithDisk(appCtx, handler, dq, 0)
 
 	r.mu.Lock()
-	groups := make([]*Group, 0)
 	r.northApps[app.ID] = &northAppRuntime{
 		app:     app,
 		handler: handler,
 		cancel:  cancel,
 	}
+	groups = boundGroupsLocked(r, app.ID)
 	for _, gr := range r.groups {
 		if _, bound := findGroupBinding(gr.group, app.ID); bound {
-			groups = append(groups, gr.group)
 			gr.setNorthHandlers(r.lookupNorthsLocked(gr.group.NorthAppID))
 		}
 	}
@@ -254,12 +277,6 @@ func (r *Runner) startNorthApp(ctx context.Context, app *NorthApp) error {
 
 	r.northCallMu.Lock()
 	defer r.northCallMu.Unlock()
-	if old != nil {
-		for _, group := range groups {
-			r.deregisterSingleGroupNorth(group, old.handler, app.ID)
-		}
-		closeNorthApp(old)
-	}
 	for _, group := range groups {
 		r.registerSingleGroupNorth(group, handler, app.ID)
 	}
@@ -442,6 +459,19 @@ func (r *Runner) lookupNorthsLocked(appIDs string) []NorthMessageHandler {
 	return res
 }
 
+func boundGroupsLocked(r *Runner, appID string) []*Group {
+	groups := make([]*Group, 0)
+	for _, gr := range r.groups {
+		if gr == nil || gr.group == nil {
+			continue
+		}
+		if _, bound := findGroupBinding(gr.group, appID); bound {
+			groups = append(groups, gr.group)
+		}
+	}
+	return groups
+}
+
 func sanitizeQueueFilename(id string) string {
 	var b strings.Builder
 	for _, ch := range id {
@@ -455,4 +485,22 @@ func sanitizeQueueFilename(id string) string {
 		return "north"
 	}
 	return b.String()
+}
+
+// queueFileForApp 在应用 ID 本身可作为文件名时保持 "<id>.db"，避免升级后找不到旧队列。
+// ID 含有会被替换的字符时改用哈希文件名。不打开旧的替换名文件，因为 plant.1 和 plant_1 会撞成同一个名字。
+// 若该旧文件还在，返回它的路径供调用方打日志；队列数据留在原地，不自动迁移。
+func queueFileForApp(dir, id string) (path, legacy string) {
+	safe := sanitizeQueueFilename(id)
+	if id != "" && safe == id {
+		return filepath.Join(dir, id+".db"), ""
+	}
+	sum := sha256.Sum256([]byte(id))
+	path = filepath.Join(dir, hex.EncodeToString(sum[:16])+".db")
+	legacyPath := filepath.Join(dir, safe+".db")
+	info, err := os.Stat(legacyPath)
+	if err == nil && !info.IsDir() {
+		legacy = legacyPath
+	}
+	return path, legacy
 }

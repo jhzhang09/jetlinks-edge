@@ -58,19 +58,23 @@ func (s *Store) SaveRule(ctx context.Context, r *core.EdgeRule) error {
 		r.CreatedAt = now
 	}
 	r.UpdatedAt = now
-	requestedEnabled := r.Enabled
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Save(r).Error; err != nil {
+		return saveRuleTx(tx, r)
+	})
+}
+
+func saveRuleTx(tx *gorm.DB, r *core.EdgeRule) error {
+	requestedEnabled := r.Enabled
+	if err := tx.Save(r).Error; err != nil {
+		return err
+	}
+	if r.Enabled != requestedEnabled {
+		if err := tx.Model(r).UpdateColumn("enabled", requestedEnabled).Error; err != nil {
 			return err
 		}
-		if r.Enabled != requestedEnabled {
-			if err := tx.Model(r).UpdateColumn("enabled", requestedEnabled).Error; err != nil {
-				return err
-			}
-			r.Enabled = requestedEnabled
-		}
-		return nil
-	})
+		r.Enabled = requestedEnabled
+	}
+	return nil
 }
 
 // DeleteRule 删除指定边缘规则。

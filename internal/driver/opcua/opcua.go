@@ -47,6 +47,12 @@ type driverImpl struct {
 	nextConnect    time.Time
 	lastError      string
 	lastTime       time.Time
+
+	// connectMu 串行化拨号。读路径和订阅重连协程不能同时新建会话。
+	connectMu sync.Mutex
+	stopCh    chan struct{}
+	stopOnce  sync.Once
+	stopped   bool
 }
 
 type opcuaSubGroup struct {
@@ -87,14 +93,17 @@ func NewDriver(ctx context.Context, name string, cfg core.DriverConfig) (core.So
 	if reconnectDelay <= 0 {
 		reconnectDelay = 5 * time.Second
 	}
-	return &driverImpl{
+	drv := &driverImpl{
 		name:           name,
 		cfg:            oc,
 		stats:          map[string]int64{},
 		subCancels:     map[string]context.CancelFunc{},
 		subGroups:      map[string]opcuaSubGroup{},
 		reconnectDelay: reconnectDelay,
-	}, nil
+		stopCh:         make(chan struct{}),
+	}
+	go drv.reconnectLoop()
+	return drv, nil
 }
 
 // Register 挂载到边缘核心驱动管理器。
@@ -222,6 +231,9 @@ func (d *driverImpl) buildClientOptions(ctx context.Context) ([]opcua.Option, er
 	}
 
 	if d.securityEnabled() {
+		// gopcua v0.9.1 在校验 OpenSecureChannel 之前，会用请求里的 SenderCertificate
+		// 覆盖本地保存的 RemoteCertificate。GetEndpoints 本身也不认证对端。
+		// 因此应用层钉住发现阶段的证书，挡不住路径上的证书替换；要修需要改库。
 		if d.cfg.CertFile == "" || d.cfg.KeyFile == "" {
 			return nil, errors.New("opcua: certFile and keyFile are required when security policy or mode is enabled")
 		}
@@ -261,12 +273,19 @@ func (d *driverImpl) Name() string {
 	return d.name
 }
 
-// Connect 建立连接并开启会话。
+// Connect 建立连接并开启会话。已有会话时直接返回，避免重连协程拆掉刚刚建好的连接。
 func (d *driverImpl) Connect(ctx context.Context) error {
+	d.connectMu.Lock()
+	defer d.connectMu.Unlock()
+
 	d.mu.Lock()
+	if d.stopped {
+		d.mu.Unlock()
+		return errors.New("opcua driver stopped")
+	}
 	if d.client != nil {
-		_ = d.client.Close(ctx)
-		d.client = nil
+		d.mu.Unlock()
+		return nil
 	}
 	if !d.nextConnect.IsZero() && time.Now().Before(d.nextConnect) {
 		next := d.nextConnect
@@ -315,6 +334,11 @@ func (d *driverImpl) Connect(ctx context.Context) error {
 	}
 
 	d.mu.Lock()
+	if d.stopped {
+		d.mu.Unlock()
+		_ = c.Close(context.Background())
+		return errors.New("opcua driver stopped")
+	}
 	d.client = c
 	d.nextConnect = time.Time{}
 	d.lastError = ""
@@ -322,6 +346,43 @@ func (d *driverImpl) Connect(ctx context.Context) error {
 	d.mu.Unlock()
 	d.startSubscriptions(c)
 	return nil
+}
+
+// reconnectLoop 只在存在订阅组且当前没有会话时拨号。
+// 纯轮询组靠下一次 ReadTags 触发 Connect，这里不能帮它们提前拨号。
+func (d *driverImpl) reconnectLoop() {
+	interval := d.reconnectDelay
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-d.stopCh:
+			return
+		case <-ticker.C:
+			d.subMu.Lock()
+			hasSubs := len(d.subGroups) > 0
+			d.subMu.Unlock()
+			if !hasSubs {
+				continue
+			}
+			d.mu.Lock()
+			need := !d.stopped && d.client == nil && (d.nextConnect.IsZero() || !time.Now().Before(d.nextConnect))
+			d.mu.Unlock()
+			if !need {
+				continue
+			}
+			timeout := d.cfg.Timeout
+			if timeout <= 0 {
+				timeout = 10 * time.Second
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			_ = d.Connect(ctx)
+			cancel()
+		}
+	}
 }
 
 func resolveTagNodeID(t core.Tag) (*ua.NodeID, string, error) {
@@ -485,11 +546,13 @@ func dataValueToTagValue(tag core.Tag, res *ua.DataValue) core.TagValue {
 	}
 }
 
+// isCallerContextError 只把调用方取消当成“会话不必回收”。
+// 采集读超时是 DeadlineExceeded：驱动自己的请求超时下限是 5s，采集超时更短时必须关掉挂起的会话。
 func isCallerContextError(ctx context.Context, err error) bool {
-	if ctx != nil && (errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+	if ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
 		return true
 	}
-	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+	return errors.Is(err, context.Canceled)
 }
 
 // WriteTag 写入单点位。
@@ -1120,11 +1183,12 @@ func (d *driverImpl) startGroupSubscription(c *opcua.Client, groupID string, ent
 			case <-subCtx.Done():
 				return
 			case res, ok := <-notifyCh:
-				if !ok {
+				if subCtx.Err() != nil {
 					return
 				}
-				if res == nil || res.Error != nil {
-					continue
+				if !ok || res == nil || res.Error != nil {
+					d.dropClient(c)
+					return
 				}
 				dcn, ok := res.Value.(*ua.DataChangeNotification)
 				if !ok || dcn == nil {
@@ -1157,8 +1221,39 @@ func notificationsToTagValues(dcn *ua.DataChangeNotification, handleToTag map[ui
 	return out
 }
 
-// Disconnect 优雅释放 Session 连接及订阅协程。
+// dropClient 在订阅通道关闭或上报错误时丢掉对应会话，交给 reconnectLoop 重建。
+// 只丢掉当前正在使用的那个客户端，避免关掉已经换上的新会话。
+func (d *driverImpl) dropClient(c *opcua.Client) {
+	if c == nil {
+		return
+	}
+	d.mu.Lock()
+	if d.client != c {
+		d.mu.Unlock()
+		return
+	}
+	d.client = nil
+	d.nextConnect = time.Now().Add(d.reconnectDelay)
+	d.lastError = "opcua subscription lost"
+	d.lastTime = time.Now()
+	d.mu.Unlock()
+	// 通知协程还在跑，同步 Close 可能等它退出，形成自锁。放到外面关。
+	go func() { _ = c.Close(context.Background()) }()
+}
+
+// Disconnect 优雅释放 Session 连接及订阅协程。停止后重连协程不再拨号。
 func (d *driverImpl) Disconnect() error {
+	d.mu.Lock()
+	d.stopped = true
+	d.mu.Unlock()
+	d.stopOnce.Do(func() {
+		if d.stopCh != nil {
+			close(d.stopCh)
+		}
+	})
+
+	d.connectMu.Lock()
+	defer d.connectMu.Unlock()
 	d.stopAllSubscriptions()
 
 	d.mu.Lock()

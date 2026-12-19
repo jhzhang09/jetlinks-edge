@@ -9,15 +9,15 @@ import (
 )
 
 const (
-	northDeliveryQueueSize     = 1024
-	northDeliveryAttempts      = 5
+	northDeliveryQueueSize      = 1024
+	northDeliveryAttempts       = 5
 	northDeliveryAttemptTimeout = 10 * time.Second
-	northDiskReplayBatchSize   = 32
-	northDefaultReplayInterval = 2 * time.Second
+	northDefaultReplayInterval  = 2 * time.Second
 )
 
-// queuedNorth 为每个北向应用提供独立、有界、可重试的投递队列，
-// 并支持在断网或队列满时溢写 SQLite Store-and-Forward 磁盘队列并在恢复后自动重放。
+// queuedNorth 为每个北向应用提供独立、有界、可重试的投递队列。
+// 磁盘只由唯一的消费者按出队顺序写入，避免实时消息越过尚未发送的积压。
+// 生产者在内存队列已满时丢弃最新一条，不把新消息直接写入磁盘。
 type queuedNorth struct {
 	target         NorthMessageHandler
 	ctx            context.Context
@@ -33,6 +33,9 @@ type queuedNorth struct {
 	dropped      atomic.Int64
 	diskSpilled  atomic.Int64
 	diskReplayed atomic.Int64
+
+	// sendMu 串行化入队与关闭时的排空，避免 OnMessage 已返回成功但消息还留在即将丢弃的通道里。
+	sendMu sync.Mutex
 }
 
 func newQueuedNorth(parent context.Context, target NorthMessageHandler) *queuedNorth {
@@ -54,30 +57,25 @@ func newQueuedNorthWithDisk(parent context.Context, target NorthMessageHandler, 
 	}
 	queued.wg.Add(1)
 	go queued.run()
-	if disk != nil {
-		queued.wg.Add(1)
-		go queued.runReplay()
-	}
 	return queued
 }
 
 func (q *queuedNorth) OnMessage(ctx context.Context, message NorthMessage) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-q.ctx.Done():
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	q.sendMu.Lock()
+	if q.ctx.Err() != nil {
+		q.sendMu.Unlock()
 		return q.ctx.Err()
+	}
+	select {
 	case q.queue <- message:
+		q.sendMu.Unlock()
 		q.enqueued.Add(1)
 		return nil
 	default:
-		if q.disk != nil {
-			if err := q.disk.Enqueue(message); err == nil {
-				q.enqueued.Add(1)
-				q.diskSpilled.Add(1)
-				return nil
-			}
-		}
+		q.sendMu.Unlock()
 		q.dropped.Add(1)
 		return fmt.Errorf("north delivery queue is full")
 	}
@@ -86,29 +84,68 @@ func (q *queuedNorth) OnMessage(ctx context.Context, message NorthMessage) error
 func (q *queuedNorth) run() {
 	defer q.wg.Done()
 	for {
+		if q.ctx.Err() != nil {
+			q.spillChannel()
+			return
+		}
+		if q.disk != nil && q.disk.Depth() > 0 && northConnected(q.target) {
+			if q.replayOne() {
+				continue
+			}
+			if q.ctx.Err() != nil {
+				q.spillChannel()
+				return
+			}
+			// 重放失败时不读取内存队列，否则更新的实时消息会越过磁盘积压。
+			if !q.wait(q.replayInterval) {
+				q.spillChannel()
+				return
+			}
+			continue
+		}
+		if q.disk != nil && !northConnected(q.target) {
+			q.spillChannel()
+			if !q.waitForMessageOrInterval() {
+				q.spillChannel()
+				return
+			}
+			continue
+		}
 		select {
 		case <-q.ctx.Done():
+			q.spillChannel()
 			return
 		case message := <-q.queue:
-			q.deliver(message)
+			q.deliverLive(message)
 		}
 	}
 }
 
-func (q *queuedNorth) deliver(message NorthMessage) {
-	if q.disk != nil {
-		if reporter, ok := q.target.(NorthStateReporter); ok {
-			if st := reporter.State(); st != nil && !st.Connected {
-				if err := q.disk.Enqueue(message); err == nil {
-					q.diskSpilled.Add(1)
-					return
-				}
-			}
-		}
+func (q *queuedNorth) waitForMessageOrInterval() bool {
+	timer := time.NewTimer(q.replayInterval)
+	defer timer.Stop()
+	select {
+	case <-q.ctx.Done():
+		return false
+	case message := <-q.queue:
+		q.spillOne(message)
+		return true
+	case <-timer.C:
+		return true
 	}
+}
 
+func (q *queuedNorth) deliverLive(message NorthMessage) {
+	if q.disk != nil && !northConnected(q.target) {
+		q.spillOne(message)
+		return
+	}
 	delay := 100 * time.Millisecond
 	for attempt := 1; attempt <= northDeliveryAttempts; attempt++ {
+		if q.ctx.Err() != nil {
+			q.spillOne(message)
+			return
+		}
 		attemptCtx, cancel := context.WithTimeout(q.ctx, northDeliveryAttemptTimeout)
 		err := q.target.OnMessage(attemptCtx, message)
 		cancel()
@@ -116,22 +153,25 @@ func (q *queuedNorth) deliver(message NorthMessage) {
 			q.delivered.Add(1)
 			return
 		}
+		if q.ctx.Err() != nil {
+			q.spillOne(message)
+			return
+		}
+		if q.disk != nil && !northConnected(q.target) {
+			q.spillOne(message)
+			return
+		}
 		if attempt == northDeliveryAttempts {
 			if q.disk != nil {
-				if diskErr := q.disk.Enqueue(message); diskErr == nil {
-					q.diskSpilled.Add(1)
-					return
-				}
+				q.spillOne(message)
+				return
 			}
 			q.failed.Add(1)
 			return
 		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-q.ctx.Done():
-			timer.Stop()
+		if !q.wait(delay) {
+			q.spillOne(message)
 			return
-		case <-timer.C:
 		}
 		if delay < 2*time.Second {
 			delay *= 2
@@ -139,61 +179,74 @@ func (q *queuedNorth) deliver(message NorthMessage) {
 	}
 }
 
-func (q *queuedNorth) runReplay() {
-	defer q.wg.Done()
-	ticker := time.NewTicker(q.replayInterval)
-	defer ticker.Stop()
+func (q *queuedNorth) replayOne() bool {
+	if q.disk == nil {
+		return false
+	}
+	batch, err := q.disk.PeekBatch(1)
+	if err != nil || len(batch) == 0 {
+		return err == nil
+	}
+	if q.ctx.Err() != nil || !northConnected(q.target) {
+		return false
+	}
+	rec := batch[0]
+	attemptCtx, cancel := context.WithTimeout(q.ctx, northDeliveryAttemptTimeout)
+	err = q.target.OnMessage(attemptCtx, rec.Message)
+	cancel()
+	if err != nil {
+		return false
+	}
+	if err := q.disk.Ack([]int64{rec.ID}); err != nil {
+		return false
+	}
+	q.delivered.Add(1)
+	q.diskReplayed.Add(1)
+	return true
+}
+
+func (q *queuedNorth) spillOne(message NorthMessage) {
+	if q.disk == nil {
+		if q.ctx.Err() == nil {
+			q.failed.Add(1)
+		}
+		return
+	}
+	if err := q.disk.Enqueue(message); err != nil {
+		q.failed.Add(1)
+		return
+	}
+	q.diskSpilled.Add(1)
+}
+
+func (q *queuedNorth) spillChannel() {
 	for {
 		select {
-		case <-q.ctx.Done():
+		case message := <-q.queue:
+			q.spillOne(message)
+		default:
 			return
-		case <-ticker.C:
-			q.replayPending()
 		}
 	}
 }
 
-func (q *queuedNorth) replayPending() {
-	if q.disk == nil || !northConnected(q.target) {
-		return
-	}
-	for {
-		select {
-		case <-q.ctx.Done():
-			return
-		default:
-		}
-		batch, err := q.disk.PeekBatch(northDiskReplayBatchSize)
-		if err != nil || len(batch) == 0 {
-			return
-		}
-		acked := make([]int64, 0, len(batch))
-		failed := false
-		for _, rec := range batch {
-			attemptCtx, cancel := context.WithTimeout(q.ctx, northDeliveryAttemptTimeout)
-			err := q.target.OnMessage(attemptCtx, rec.Message)
-			cancel()
-			if err != nil {
-				failed = true
-				break
-			}
-			acked = append(acked, rec.ID)
-		}
-		if len(acked) > 0 {
-			if err := q.disk.Ack(acked); err == nil {
-				q.delivered.Add(int64(len(acked)))
-				q.diskReplayed.Add(int64(len(acked)))
-			}
-		}
-		if failed || len(batch) < northDiskReplayBatchSize {
-			return
-		}
+func (q *queuedNorth) wait(delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-q.ctx.Done():
+		return false
+	case <-timer.C:
+		return true
 	}
 }
 
 func (q *queuedNorth) Close() error {
 	q.cancel()
 	q.wg.Wait()
+	q.sendMu.Lock()
+	q.spillChannel()
+	q.sendMu.Unlock()
 	var closeErr error
 	if lifecycle, ok := q.target.(NorthLifecycle); ok {
 		closeErr = lifecycle.Close()

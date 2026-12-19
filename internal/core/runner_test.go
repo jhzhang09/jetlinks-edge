@@ -423,6 +423,68 @@ func TestExecuteNorthCommandReadsAndWritesTags(t *testing.T) {
 	}
 }
 
+func TestExecuteNorthCommandSplitsDistinctTagsAndRejectsAmbiguity(t *testing.T) {
+	driverA := &commandDriver{readValue: TagValue{Value: 1}}
+	driverB := &commandDriver{readValue: TagValue{Value: 2}}
+	groupA := &Group{
+		ID:     "group-a",
+		Device: DeviceConfig{ProductID: "product-1", DeviceID: "device-1"},
+		Tags:   []Tag{{ID: "temp", Name: "temperature", Access: AccessRO}},
+	}
+	groupB := &Group{
+		ID:     "group-b",
+		Device: DeviceConfig{ProductID: "product-1", DeviceID: "device-1"},
+		Tags:   []Tag{{ID: "set", Name: "setpoint", Access: AccessRW}},
+	}
+	runner := NewRunner(NewDriverRegistry(), NewNorthRegistry(), nil)
+	runner.groups[groupA.ID] = &groupRuntime{group: groupA, connRt: &connectionRuntime{conn: &Connection{ID: "c1"}, driver: driverA}}
+	runner.groups[groupB.ID] = &groupRuntime{group: groupB, connRt: &connectionRuntime{conn: &Connection{ID: "c2"}, driver: driverB}}
+
+	readReply, err := runner.executeNorthCommand(context.Background(), NorthCommand{
+		ID: "read-split", DeviceID: "device-1", Type: "read-property",
+		Payload: map[string]interface{}{"properties": []interface{}{"temperature", "setpoint"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if readReply.Code != 0 || readReply.Payload["temperature"] != 1 || readReply.Payload["setpoint"] != 2 {
+		t.Fatalf("unexpected split read: %+v", readReply)
+	}
+
+	writeReply, err := runner.executeNorthCommand(context.Background(), NorthCommand{
+		ID: "write-split", DeviceID: "device-1", Type: "write-property",
+		Payload: map[string]interface{}{"properties": map[string]interface{}{"setpoint": 7}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if writeReply.Code != 0 || driverB.writeCount != 1 || driverA.writeCount != 0 {
+		t.Fatalf("write landed on the wrong group: reply=%+v a=%d b=%d", writeReply, driverA.writeCount, driverB.writeCount)
+	}
+
+	groupB.Tags = append(groupB.Tags, Tag{ID: "temp-b", Name: "temperature", Access: AccessRO})
+	ambiguous, err := runner.executeNorthCommand(context.Background(), NorthCommand{
+		ID: "read-ambiguous", DeviceID: "device-1", Type: "read-property",
+		Payload: map[string]interface{}{"properties": []interface{}{"temperature"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ambiguous.Code != 409 {
+		t.Fatalf("expected ambiguous tag, got %+v", ambiguous)
+	}
+	invoke, err := runner.executeNorthCommand(context.Background(), NorthCommand{
+		ID: "invoke", DeviceID: "device-1", Type: "invoke-function",
+		Payload: map[string]interface{}{"functionId": "reset"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if invoke.Code != 409 {
+		t.Fatalf("expected ambiguous function group, got %+v", invoke)
+	}
+}
+
 func TestExecuteNorthCommandEnforcesNorthAppBinding(t *testing.T) {
 	driver := &commandDriver{}
 	group := &Group{

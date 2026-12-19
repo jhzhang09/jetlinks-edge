@@ -119,6 +119,24 @@ func (m *memAlarmStore) ResolveAlarm(_ context.Context, id string) (*AlarmRecord
 
 func (m *memAlarmStore) PruneAlarms(context.Context, time.Time) (int64, error) { return 0, nil }
 
+func (m *memAlarmStore) ListOpenDedupeKeys(context.Context) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]string, 0)
+	seen := map[string]struct{}{}
+	for _, r := range m.records {
+		if r.DedupeKey == "" || (r.Status != AlarmStatusActive && r.Status != AlarmStatusAcknowledged) {
+			continue
+		}
+		if _, ok := seen[r.DedupeKey]; ok {
+			continue
+		}
+		seen[r.DedupeKey] = struct{}{}
+		out = append(out, r.DedupeKey)
+	}
+	return out, nil
+}
+
 type memRuleStore struct {
 	mu    sync.Mutex
 	rules map[string]EdgeRule
@@ -328,4 +346,142 @@ func TestRuleEngineDurationCooldownAndActions(t *testing.T) {
 	waitUntilCond(t, time.Second, func() bool {
 		return alarms.ActiveCount(context.Background()) == 0
 	}, "expected rule alarm resolved when condition clears")
+}
+
+func TestEvaluateRuleConditionsNumericWidthsAndBadQuality(t *testing.T) {
+	rule := EdgeRule{
+		Logic: "and",
+		Conditions: []RuleCondition{
+			{TagName: "reg", Operator: "gt", Threshold: float64(10)},
+			{TagName: "word", Operator: "lte", Threshold: float64(20)},
+		},
+	}
+	matched, unknown, _ := EvaluateRuleConditions(rule, map[string]TagValue{
+		"reg":  {Name: "reg", Quality: QualityGood, Value: int16(11)},
+		"word": {Name: "word", Quality: QualityGood, Value: uint16(20)},
+	})
+	if !matched || unknown {
+		t.Fatalf("int16/uint16 comparison matched=%v unknown=%v", matched, unknown)
+	}
+	matched, unknown, _ = EvaluateRuleConditions(rule, map[string]TagValue{
+		"reg":  {Name: "reg", Quality: QualityBad, Value: int16(11)},
+		"word": {Name: "word", Quality: QualityGood, Value: uint16(20)},
+	})
+	if matched || !unknown {
+		t.Fatalf("bad quality should be unknown, matched=%v unknown=%v", matched, unknown)
+	}
+	badRule := EdgeRule{Logic: "or", Conditions: []RuleCondition{{TagName: "reg", Operator: "bad_quality"}}}
+	matched, unknown, _ = EvaluateRuleConditions(badRule, map[string]TagValue{
+		"reg": {Name: "reg", Quality: QualityBad, Value: int16(11)},
+	})
+	if !matched || unknown {
+		t.Fatalf("bad_quality operator matched=%v unknown=%v", matched, unknown)
+	}
+	matched, unknown, _ = EvaluateRuleConditions(rule, map[string]TagValue{
+		"reg":  {Name: "reg", Quality: QualityGood, Value: "hot"},
+		"word": {Name: "word", Quality: QualityGood, Value: uint16(20)},
+	})
+	if matched || !unknown {
+		t.Fatalf("non-numeric comparison should be unknown, matched=%v unknown=%v", matched, unknown)
+	}
+	matched, unknown, _ = EvaluateRuleConditions(rule, map[string]TagValue{
+		"reg":  {Name: "reg", Quality: QualityGood, Value: "hot"},
+		"word": {Name: "word", Quality: QualityGood, Value: uint16(21)},
+	})
+	if matched || unknown {
+		t.Fatalf("known false must win over a sibling unknown, matched=%v unknown=%v", matched, unknown)
+	}
+}
+
+func TestRuleBadQualityKeepsDurationAndActiveAlarm(t *testing.T) {
+	st := newMemAlarmStore()
+	bus := NewEventBus()
+	alarms := NewAlarmManager(st, nil)
+	if err := alarms.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer alarms.Stop()
+	ruleStore := &memRuleStore{rules: map[string]EdgeRule{
+		"r1": {
+			ID: "r1", Name: "High", Enabled: true, GroupID: "g1", Logic: "and", DurationMs: 40,
+			Conditions: []RuleCondition{{TagName: "temp", Operator: "gt", Threshold: float64(80)}},
+			Actions:    []RuleAction{{Type: "raise_alarm", Message: "hot"}},
+		},
+	}}
+	engine := NewRuleEngine(ruleStore, nil, alarms, bus)
+	if err := engine.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Stop()
+
+	t0 := time.Now()
+	publishRuleSample(bus, t0, QualityGood, 90.0)
+	publishRuleSample(bus, t0.Add(10*time.Millisecond), QualityBad, 90.0)
+	publishRuleSample(bus, t0.Add(50*time.Millisecond), QualityGood, 90.0)
+	waitUntilCond(t, time.Second, func() bool {
+		return alarms.ActiveCount(context.Background()) == 1
+	}, "bad sample must not restart the duration window")
+
+	publishRuleSample(bus, t0.Add(80*time.Millisecond), QualityBad, 1.0)
+	time.Sleep(30 * time.Millisecond)
+	if alarms.ActiveCount(context.Background()) != 1 {
+		t.Fatal("bad quality resolved an active rule alarm")
+	}
+	publishRuleSample(bus, t0.Add(120*time.Millisecond), QualityGood, 10.0)
+	waitUntilCond(t, time.Second, func() bool {
+		return alarms.ActiveCount(context.Background()) == 0
+	}, "good-quality miss should resolve the alarm")
+}
+
+func TestRuleAlarmRestoredOnStartAndResolvedWhenDisabled(t *testing.T) {
+	st := newMemAlarmStore()
+	st.records["a"] = &AlarmRecord{
+		ID: "a", DedupeKey: "rule:r1:g1", Status: AlarmStatusActive, Message: "hot",
+	}
+	alarms := NewAlarmManager(st, nil)
+	if err := alarms.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer alarms.Stop()
+	rule := EdgeRule{
+		ID: "r1", Name: "High", Enabled: true, GroupID: "g1", Logic: "and",
+		Conditions: []RuleCondition{{TagName: "temp", Operator: "gt", Threshold: float64(80)}},
+		Actions:    []RuleAction{{Type: "raise_alarm", Message: "hot"}},
+	}
+	ruleStore := &memRuleStore{rules: map[string]EdgeRule{"r1": rule}}
+	bus := NewEventBus()
+	engine := NewRuleEngine(ruleStore, nil, alarms, bus)
+	if err := engine.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Stop()
+
+	publishRuleSample(bus, time.Now(), QualityGood, 10.0)
+	waitUntilCond(t, time.Second, func() bool {
+		return alarms.ActiveCount(context.Background()) == 0
+	}, "restarted rule engine should resolve a restored alarm when the condition is clear")
+
+	if _, err := alarms.Raise(context.Background(), AlarmRecord{
+		DedupeKey: "rule:r1:g1", Status: AlarmStatusActive, Message: "hot", SourceType: "rule",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rule.Enabled = false
+	ruleStore.rules["r1"] = rule
+	if err := engine.Reload(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if alarms.ActiveCount(context.Background()) != 0 {
+		t.Fatal("disabling a rule should resolve its open alarm")
+	}
+}
+
+func publishRuleSample(bus *EventBus, at time.Time, quality Quality, value interface{}) {
+	bus.Publish("group/data/g1", Event{
+		Topic: "group/data/g1",
+		Payload: SampleBatch{
+			GroupID: "g1", GroupName: "G1", Timestamp: at,
+			Values: []TagValue{{TagID: "t1", Name: "temp", Quality: quality, Value: value}},
+		},
+	})
 }

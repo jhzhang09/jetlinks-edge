@@ -51,6 +51,8 @@ type AlarmFilter struct {
 // AlarmStore 定义告警历史持久化接口。
 type AlarmStore interface {
 	ListAlarms(ctx context.Context, filter AlarmFilter) ([]AlarmRecord, int64, error)
+	// ListOpenDedupeKeys 返回全部未关闭告警的去重键，不受 ListAlarms 的 500 条上限约束。
+	ListOpenDedupeKeys(ctx context.Context) ([]string, error)
 	GetAlarm(ctx context.Context, id string) (*AlarmRecord, error)
 	UpsertActiveAlarm(ctx context.Context, rec *AlarmRecord) (*AlarmRecord, bool, error)
 	ResolveAlarmByKey(ctx context.Context, dedupeKey string) (*AlarmRecord, error)
@@ -91,19 +93,15 @@ func (m *AlarmManager) Start(ctx context.Context) error {
 	m.ctx = runCtx
 	m.cancel = cancel
 
-	// 预热已有未解决告警键以便点位恢复时可触发 auto-resolve。
+	// 预热全部未关闭告警键。不能走 ListAlarms：那条查询最多返回 500 条，多出来的告警重启后不会自动复归。
 	if m.store != nil {
-		if existing, _, err := m.store.ListAlarms(runCtx, AlarmFilter{Status: AlarmStatusActive, Limit: 500}); err == nil {
-			for _, rec := range existing {
-				if rec.DedupeKey != "" {
-					m.activeKeys[rec.DedupeKey] = struct{}{}
-				}
-			}
-		}
-		if acked, _, err := m.store.ListAlarms(runCtx, AlarmFilter{Status: AlarmStatusAcknowledged, Limit: 500}); err == nil {
-			for _, rec := range acked {
-				if rec.DedupeKey != "" {
-					m.activeKeys[rec.DedupeKey] = struct{}{}
+		keys, err := m.store.ListOpenDedupeKeys(runCtx)
+		if err != nil {
+			zap.L().Error("load open alarm dedupe keys failed", zap.Error(err))
+		} else {
+			for _, key := range keys {
+				if key != "" {
+					m.activeKeys[key] = struct{}{}
 				}
 			}
 		}
@@ -235,6 +233,20 @@ func (m *AlarmManager) Raise(ctx context.Context, rec AlarmRecord) (*AlarmRecord
 		})
 	}
 	return saved, nil
+}
+
+// OpenDedupeKeys 返回当前已加载的未关闭告警去重键副本。
+func (m *AlarmManager) OpenDedupeKeys() []string {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]string, 0, len(m.activeKeys))
+	for key := range m.activeKeys {
+		out = append(out, key)
+	}
+	return out
 }
 
 // ResolveByKey 按去重键自动关闭活跃告警并发布 alarm/resolved。

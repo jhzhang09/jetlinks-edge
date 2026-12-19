@@ -45,6 +45,28 @@ const writeTarget = ref<string | null>(null)
 const writeInput = ref('')
 
 let sseSource: EventSource | null = null
+let sseRetry: number | null = null
+let sseStopped = false
+let sseGen = 0
+
+function clearSseRetry() {
+  if (sseRetry != null) {
+    window.clearTimeout(sseRetry)
+    sseRetry = null
+  }
+}
+
+function scheduleSseRetry() {
+  if (sseStopped) return
+  clearSseRetry()
+  sseRetry = window.setTimeout(() => { void connectStream() }, 2000)
+}
+
+function closeEventSource(es: EventSource | null) {
+  if (!es) return
+  es.onerror = null
+  es.close()
+}
 
 const groupOptions = computed(() => [
   { label: t('monitor.all_groups'), value: '' },
@@ -112,14 +134,23 @@ async function loadMetadataAndSnapshot() {
 }
 
 async function connectStream() {
+  if (sseStopped) return
+  const gen = ++sseGen
+  clearSseRetry()
   sseState.value = 'connecting'
   try {
     if (sseSource) {
-      sseSource.close()
+      const prev = sseSource
       sseSource = null
+      closeEventSource(prev)
     }
     const es = await openValueStream(groupFilter.value || undefined)
+    if (sseStopped || gen !== sseGen) {
+      closeEventSource(es)
+      return
+    }
     es.onopen = () => {
+      if (gen !== sseGen) return
       sseState.value = 'live'
     }
     es.addEventListener('snapshot', (ev: MessageEvent) => {
@@ -147,13 +178,17 @@ async function connectStream() {
       } catch {}
     })
     es.onerror = () => {
-      sseState.value = 'off'
-      es.close()
+      if (gen !== sseGen) return
+      closeEventSource(es)
       if (sseSource === es) sseSource = null
+      sseState.value = 'off'
+      scheduleSseRetry()
     }
     sseSource = es
   } catch {
+    if (sseStopped || gen !== sseGen) return
     sseState.value = 'off'
+    scheduleSseRetry()
   }
 }
 
@@ -167,10 +202,12 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
-  if (sseSource) {
-    sseSource.close()
-    sseSource = null
-  }
+  sseStopped = true
+  sseGen++
+  clearSseRetry()
+  const prev = sseSource
+  sseSource = null
+  closeEventSource(prev)
 })
 
 async function onWriteRow(row: MonitorRow) {

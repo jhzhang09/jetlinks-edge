@@ -90,11 +90,18 @@ func (h *StreamHandler) StreamValues(c *gin.Context) {
 	c.Header("X-Accel-Buffering", "no")
 	c.Status(http.StatusOK)
 
+	// Server.WriteTimeout 在读完请求头时就定下绝对写截止时间。长连接必须按响应单独续期。
+	extendWriteDeadline := func() {
+		_ = http.NewResponseController(c.Writer).SetWriteDeadline(time.Now().Add(30 * time.Second))
+	}
+	extendWriteDeadline()
+
 	writeEvent := func(event, jsonData string) bool {
 		if _, err := fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", event, jsonData); err != nil {
 			return false
 		}
 		c.Writer.Flush()
+		extendWriteDeadline()
 		return true
 	}
 
@@ -186,10 +193,12 @@ func (h *StreamHandler) StreamValues(c *gin.Context) {
 				return
 			}
 		case <-ticker.C:
+			extendWriteDeadline()
 			if _, err := fmt.Fprint(c.Writer, ": keepalive\n\n"); err != nil {
 				return
 			}
 			c.Writer.Flush()
+			extendWriteDeadline()
 		}
 	}
 }

@@ -16,6 +16,32 @@ import (
 	"github.com/jhzhang09/jetlinks-edge/internal/core"
 )
 
+// assignTagID 只保留属于当前采集组的点位 ID。其他组的主键不能拿来 Save，否则会把点位搬过来。
+func assignTagID(t *core.Tag, inGroup map[string]*core.Tag, byName map[string]*core.Tag) {
+	if t.ID != "" {
+		if _, ok := inGroup[t.ID]; ok {
+			return
+		}
+		t.ID = ""
+	}
+	if match := byName[t.Name]; match != nil {
+		t.ID = match.ID
+		return
+	}
+	t.ID = uuid.NewString()
+}
+
+func tagsByID(tags []*core.Tag) map[string]*core.Tag {
+	out := make(map[string]*core.Tag, len(tags))
+	for _, tag := range tags {
+		if tag == nil || tag.ID == "" {
+			continue
+		}
+		out[tag.ID] = tag
+	}
+	return out
+}
+
 var tagCSVHeaders = []string{
 	"name",
 	"address",
@@ -80,13 +106,11 @@ func (h *TagHandler) Batch(c *gin.Context) {
 			deleteSet[id] = struct{}{}
 		}
 	}
-	existingByID := make(map[string]*core.Tag, len(existingTags))
 	existingByName := make(map[string]*core.Tag, len(existingTags))
 	for _, et := range existingTags {
 		if _, deleting := deleteSet[et.ID]; deleting {
 			continue
 		}
-		existingByID[et.ID] = et
 		existingByName[et.Name] = et
 	}
 
@@ -108,13 +132,7 @@ func (h *TagHandler) Batch(c *gin.Context) {
 		}
 		seenNames[t.Name] = struct{}{}
 
-		if t.ID == "" {
-			if match := existingByName[t.Name]; match != nil {
-				t.ID = match.ID
-			} else {
-				t.ID = uuid.NewString()
-			}
-		}
+		assignTagID(&t, tagsByID(existingTags), existingByName)
 		if match := existingByName[t.Name]; match != nil && match.ID != t.ID {
 			batchErrs = append(batchErrs, BatchError{Index: idx, Name: t.Name, Error: "duplicate tag name in group"})
 			continue
@@ -150,20 +168,15 @@ func (h *TagHandler) Batch(c *gin.Context) {
 		return
 	}
 
-	var deletedCount int
+	deleteIDs := make([]string, 0, len(deleteSet))
 	for delID := range deleteSet {
-		if err := h.store.DeleteTag(ctx, delID); err != nil {
-			errResp(c, http.StatusInternalServerError, err)
-			return
-		}
-		deletedCount++
+		deleteIDs = append(deleteIDs, delID)
 	}
-	for i := range prepared {
-		if err := h.store.SaveTag(ctx, &prepared[i]); err != nil {
-			errResp(c, http.StatusInternalServerError, err)
-			return
-		}
+	if err := h.store.ApplyTagChanges(ctx, deleteIDs, prepared); err != nil {
+		errResp(c, http.StatusInternalServerError, err)
+		return
 	}
+	deletedCount := len(deleteIDs)
 	if err := h.runner.Reload(ctx, groupID); err != nil {
 		errResp(c, http.StatusInternalServerError, err)
 		return
@@ -212,6 +225,7 @@ func (h *TagHandler) Import(c *gin.Context) {
 	for _, et := range existingTags {
 		existingByName[et.Name] = et
 	}
+	existingByID := tagsByID(existingTags)
 
 	seenNames := make(map[string]struct{}, len(parsed))
 	validTags := make([]core.Tag, 0, len(parsed))
@@ -231,13 +245,7 @@ func (h *TagHandler) Import(c *gin.Context) {
 		}
 		seenNames[t.Name] = struct{}{}
 
-		if t.ID == "" {
-			if match := existingByName[t.Name]; match != nil {
-				t.ID = match.ID
-			} else {
-				t.ID = uuid.NewString()
-			}
-		}
+		assignTagID(&t, existingByID, existingByName)
 		if t.Access == "" {
 			t.Access = core.AccessRO
 		}
@@ -285,11 +293,9 @@ func (h *TagHandler) Import(c *gin.Context) {
 		return
 	}
 
-	for i := range validTags {
-		if err := h.store.SaveTag(ctx, &validTags[i]); err != nil {
-			errResp(c, http.StatusInternalServerError, err)
-			return
-		}
+	if err := h.store.ApplyTagChanges(ctx, nil, validTags); err != nil {
+		errResp(c, http.StatusInternalServerError, err)
+		return
 	}
 	if err := h.runner.Reload(ctx, groupID); err != nil {
 		errResp(c, http.StatusInternalServerError, err)

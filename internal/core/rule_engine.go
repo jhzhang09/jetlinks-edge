@@ -37,8 +37,8 @@ type EdgeRule struct {
 	GroupID     string          `json:"groupId" gorm:"type:varchar(64);index"` // 空表示匹配任意采集组
 	Conditions  []RuleCondition `json:"conditions" gorm:"column:conditions_json;serializer:json"`
 	Logic       string          `json:"logic" gorm:"type:varchar(8);default:and"` // and / or
-	DurationMs  int             `json:"durationMs"`                             // 条件持续命中时长(ms)
-	CooldownMs  int             `json:"cooldownMs"`                             // 触发冷却周期(ms)
+	DurationMs  int             `json:"durationMs"`                               // 条件持续命中时长(ms)
+	CooldownMs  int             `json:"cooldownMs"`                               // 触发冷却周期(ms)
 	Actions     []RuleAction    `json:"actions" gorm:"column:actions_json;serializer:json"`
 	CreatedAt   time.Time       `json:"createdAt"`
 	UpdatedAt   time.Time       `json:"updatedAt"`
@@ -75,13 +75,13 @@ type ruleRuntimeState struct {
 
 // RuleEngine 在边缘本地消费 EventBus 采集样本，执行规则计算与设备联动动作。
 type RuleEngine struct {
-	store    RuleStore
-	runner   *Runner
-	alarms   *AlarmManager
-	bus      *EventBus
-	mu       sync.RWMutex
-	rules    []EdgeRule
-	states   map[ruleRuntimeKey]*ruleRuntimeState
+	store     RuleStore
+	runner    *Runner
+	alarms    *AlarmManager
+	bus       *EventBus
+	mu        sync.RWMutex
+	rules     []EdgeRule
+	states    map[ruleRuntimeKey]*ruleRuntimeState
 	unsub     func()
 	wg        sync.WaitGroup
 	ctx       context.Context
@@ -108,6 +108,7 @@ func (e *RuleEngine) Start(ctx context.Context) error {
 	if err := e.Reload(ctx); err != nil {
 		return err
 	}
+	e.hydrateActiveAlarms()
 	runCtx, cancel := context.WithCancel(ctx)
 	e.mu.Lock()
 	e.ctx = runCtx
@@ -165,20 +166,93 @@ func (e *RuleEngine) Reload(ctx context.Context) error {
 	}
 	e.mu.Lock()
 	e.rules = list
-	// 清理已移除或禁用的规则状态。
+	// 已移除或禁用的规则如果还有内存中的活动告警，先记下去重键，解锁后再复归。
 	activeIDs := make(map[string]bool, len(list))
 	for _, r := range list {
 		if r.Enabled {
 			activeIDs[r.ID] = true
 		}
 	}
-	for k := range e.states {
-		if !activeIDs[k.ruleID] {
-			delete(e.states, k)
+	resolveKeys := make([]string, 0)
+	for k, st := range e.states {
+		if activeIDs[k.ruleID] {
+			continue
 		}
+		if st != nil && st.activeAlarm {
+			resolveKeys = append(resolveKeys, ruleDedupeKey(k.ruleID, k.groupID))
+		}
+		delete(e.states, k)
 	}
 	e.mu.Unlock()
+	if e.alarms != nil {
+		for _, key := range e.alarms.OpenDedupeKeys() {
+			ruleID, _, ok := parseRuleDedupeKey(key)
+			if !ok || activeIDs[ruleID] {
+				continue
+			}
+			resolveKeys = append(resolveKeys, key)
+		}
+		seen := make(map[string]struct{}, len(resolveKeys))
+		for _, key := range resolveKeys {
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			if err := e.alarms.ResolveByKey(ctx, key); err != nil {
+				zap.L().Warn("resolve removed rule alarm failed",
+					zap.String("dedupeKey", key),
+					zap.Error(err))
+			}
+		}
+	}
 	return nil
+}
+
+// hydrateActiveAlarms 把仍然启用的规则告警标回内存，这样重启后质量恢复时能复归。
+func (e *RuleEngine) hydrateActiveAlarms() {
+	if e == nil || e.alarms == nil {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	enabled := make(map[string]struct{})
+	for _, rule := range e.rules {
+		if rule.Enabled {
+			enabled[rule.ID] = struct{}{}
+		}
+	}
+	for _, key := range e.alarms.OpenDedupeKeys() {
+		ruleID, groupID, ok := parseRuleDedupeKey(key)
+		if !ok {
+			continue
+		}
+		if _, on := enabled[ruleID]; !on {
+			continue
+		}
+		rk := ruleRuntimeKey{ruleID: ruleID, groupID: groupID}
+		st := e.states[rk]
+		if st == nil {
+			st = &ruleRuntimeState{}
+			e.states[rk] = st
+		}
+		st.activeAlarm = true
+	}
+}
+
+func ruleDedupeKey(ruleID, groupID string) string {
+	return "rule:" + ruleID + ":" + groupID
+}
+
+func parseRuleDedupeKey(key string) (ruleID, groupID string, ok bool) {
+	rest, found := strings.CutPrefix(key, "rule:")
+	if !found {
+		return "", "", false
+	}
+	ruleID, groupID, ok = strings.Cut(rest, ":")
+	if !ok || ruleID == "" || groupID == "" {
+		return "", "", false
+	}
+	return ruleID, groupID, true
 }
 
 // EnabledCount 返回已启用的规则数量。
@@ -217,7 +291,7 @@ func (e *RuleEngine) evaluateBatch(ctx context.Context, batch SampleBatch) {
 		if rule.GroupID != "" && rule.GroupID != batch.GroupID {
 			continue
 		}
-		matched, _ := EvaluateRuleConditions(rule, byName)
+		matched, unknown, _ := EvaluateRuleConditions(rule, byName)
 		key := ruleRuntimeKey{ruleID: rule.ID, groupID: batch.GroupID}
 
 		e.mu.Lock()
@@ -227,13 +301,19 @@ func (e *RuleEngine) evaluateBatch(ctx context.Context, batch SampleBatch) {
 			e.states[key] = st
 		}
 
+		// 坏质量或暂时算不出来时，不重新计时，也不把已经触发的告警复归。
+		if unknown {
+			e.mu.Unlock()
+			continue
+		}
+
 		if !matched {
 			st.pendingSince = time.Time{}
 			wasAlarm := st.activeAlarm
 			st.activeAlarm = false
 			e.mu.Unlock()
 			if wasAlarm && e.alarms != nil {
-				_ = e.alarms.ResolveByKey(ctx, fmt.Sprintf("rule:%s:%s", rule.ID, batch.GroupID))
+				_ = e.alarms.ResolveByKey(ctx, ruleDedupeKey(rule.ID, batch.GroupID))
 			}
 			continue
 		}
@@ -273,7 +353,7 @@ func (e *RuleEngine) executeActions(ctx context.Context, rule EdgeRule, batch Sa
 				sev = AlarmSeverityWarning
 			}
 			_, err := e.alarms.Raise(ctx, AlarmRecord{
-				DedupeKey:  fmt.Sprintf("rule:%s:%s", rule.ID, batch.GroupID),
+				DedupeKey:  ruleDedupeKey(rule.ID, batch.GroupID),
 				SourceType: "rule",
 				SourceID:   batch.GroupID,
 				SourceName: batch.GroupName,
@@ -342,20 +422,25 @@ func (e *RuleEngine) executeActions(ctx context.Context, rule EdgeRule, batch Sa
 }
 
 // EvaluateRuleConditions 对给定点位快照同步评估规则条件组（支持 dry-run 测试）。
-func EvaluateRuleConditions(rule EdgeRule, byName map[string]TagValue) (bool, []ConditionEvalResult) {
-	results := make([]ConditionEvalResult, 0, len(rule.Conditions))
+// matched 为真表示条件成立。unknown 为真表示存在坏质量或无法比较的条件，调用方应保持原告警状态。
+// AND：任一已知为假则 matched 为假；没有已知为假但存在未知时 unknown 为真；全部已知为真才 matched。
+// OR：任一已知为真则 matched；没有已知为真但存在未知时 unknown；全部已知为假才是明确未命中。
+func EvaluateRuleConditions(rule EdgeRule, byName map[string]TagValue) (matched bool, unknown bool, results []ConditionEvalResult) {
+	results = make([]ConditionEvalResult, 0, len(rule.Conditions))
 	if len(rule.Conditions) == 0 {
-		return false, results
+		return false, false, results
 	}
 	isOr := strings.EqualFold(strings.TrimSpace(rule.Logic), "or")
-	matchedAny := false
-	matchedAll := true
+	anyTrue := false
+	anyFalse := false
+	anyUnknown := false
 
 	for _, cond := range rule.Conditions {
 		tv, exists := byName[cond.TagName]
-		matched := false
+		oneMatched := false
+		oneKnown := true
 		if exists {
-			matched = evalSingleCondition(cond, tv)
+			oneMatched, oneKnown = evalSingleCondition(cond, tv)
 		}
 		results = append(results, ConditionEvalResult{
 			TagName:   cond.TagName,
@@ -363,50 +448,73 @@ func EvaluateRuleConditions(rule EdgeRule, byName map[string]TagValue) (bool, []
 			Threshold: cond.Threshold,
 			Actual:    tv.Value,
 			Quality:   tv.Quality,
-			Matched:   matched,
+			Matched:   oneKnown && oneMatched,
 		})
-		if matched {
-			matchedAny = true
-		} else {
-			matchedAll = false
+		switch {
+		case !oneKnown:
+			anyUnknown = true
+		case oneMatched:
+			anyTrue = true
+		default:
+			anyFalse = true
 		}
 	}
 	if isOr {
-		return matchedAny, results
+		if anyTrue {
+			return true, false, results
+		}
+		if anyUnknown {
+			return false, true, results
+		}
+		return false, false, results
 	}
-	return matchedAll, results
+	if anyFalse {
+		return false, false, results
+	}
+	if anyUnknown {
+		return false, true, results
+	}
+	return true, false, results
 }
 
-func evalSingleCondition(cond RuleCondition, tv TagValue) bool {
+func evalSingleCondition(cond RuleCondition, tv TagValue) (matched bool, known bool) {
 	op := strings.ToLower(strings.TrimSpace(cond.Operator))
 	if op == "bad_quality" {
-		return tv.Quality != QualityGood
+		return tv.Quality != QualityGood, true
 	}
+	// 坏质量不是一次失败的数值比较，不能据此复归告警或清空持续计时。
 	if tv.Quality != QualityGood {
-		return false
+		return false, false
 	}
 	actualNum, aNum := asFloat64(tv.Value)
 	threshNum, tNum := asFloat64(cond.Threshold)
 	switch op {
-	case "gt":
-		return aNum && tNum && actualNum > threshNum
-	case "gte":
-		return aNum && tNum && actualNum >= threshNum
-	case "lt":
-		return aNum && tNum && actualNum < threshNum
-	case "lte":
-		return aNum && tNum && actualNum <= threshNum
+	case "gt", "gte", "lt", "lte":
+		// 质量和值都在，但类型对不上时同样不能当成“条件为假”，否则会清掉持续计时并复归告警。
+		if !aNum || !tNum {
+			return false, false
+		}
+		switch op {
+		case "gt":
+			return actualNum > threshNum, true
+		case "gte":
+			return actualNum >= threshNum, true
+		case "lt":
+			return actualNum < threshNum, true
+		default:
+			return actualNum <= threshNum, true
+		}
 	case "eq":
 		if aNum && tNum {
-			return actualNum == threshNum
+			return actualNum == threshNum, true
 		}
-		return fmt.Sprint(tv.Value) == fmt.Sprint(cond.Threshold)
+		return fmt.Sprint(tv.Value) == fmt.Sprint(cond.Threshold), true
 	case "neq":
 		if aNum && tNum {
-			return actualNum != threshNum
+			return actualNum != threshNum, true
 		}
-		return fmt.Sprint(tv.Value) != fmt.Sprint(cond.Threshold)
+		return fmt.Sprint(tv.Value) != fmt.Sprint(cond.Threshold), true
 	default:
-		return false
+		return false, true
 	}
 }
