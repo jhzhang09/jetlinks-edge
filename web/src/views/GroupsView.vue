@@ -528,7 +528,9 @@ const cols: DataTableColumns<Group> = [
               :class="{ active: isAppSelected(formNew, app.id) }"
             >
               <div class="gateway-card-header" @click="toggleAppSelection(formNew, app.id)">
-                <n-checkbox :checked="isAppSelected(formNew, app.id)" @update:checked="toggleAppSelection(formNew, app.id)" />
+                <span @click.stop>
+                  <n-checkbox :checked="isAppSelected(formNew, app.id)" @update:checked="toggleAppSelection(formNew, app.id)" />
+                </span>
                 <div class="gateway-info">
                   <strong class="gateway-name">{{ app.name }}</strong>
                   <span class="gateway-type">{{ app.type }}</span>
@@ -587,7 +589,9 @@ const cols: DataTableColumns<Group> = [
               :class="{ active: isAppSelected(formEdit, app.id) }"
             >
               <div class="gateway-card-header" @click="toggleAppSelection(formEdit, app.id)">
-                <n-checkbox :checked="isAppSelected(formEdit, app.id)" @update:checked="toggleAppSelection(formEdit, app.id)" />
+                <span @click.stop>
+                  <n-checkbox :checked="isAppSelected(formEdit, app.id)" @update:checked="toggleAppSelection(formEdit, app.id)" />
+                </span>
                 <div class="gateway-info">
                   <strong class="gateway-name">{{ app.name }}</strong>
                   <span class="gateway-type">{{ app.type }}</span>
