@@ -7,7 +7,7 @@
 #   make lint        运行静态代码检查
 #   make bundle      打包发布包（自包含当前平台）
 #   make bundle-all  打包全平台发布包
-#   make plugins     构建内置示例外部插件（south-simulator / north-webhook）到 plugins/
+#   make plugins     构建内置 v2 外部插件（south-simulator / south-http / south-s7 / south-mqtt / north-webhook / north-influxdb）到 plugins/
 #   make clean       清理编译产物
 
 GO ?= go
@@ -59,6 +59,10 @@ plugins:
 	./plugins/south-simulator --print-manifest > plugins/south-simulator.json
 	CGO_ENABLED=0 $(GO) build -ldflags="$(LDFLAGS)" -o plugins/south-http ./cmd/plugins/south-http
 	./plugins/south-http --print-manifest > plugins/south-http.json
+	CGO_ENABLED=0 $(GO) build -ldflags="$(LDFLAGS)" -o plugins/south-s7 ./cmd/plugins/south-s7
+	./plugins/south-s7 --print-manifest > plugins/south-s7.json
+	CGO_ENABLED=0 $(GO) build -ldflags="$(LDFLAGS)" -o plugins/south-mqtt ./cmd/plugins/south-mqtt
+	./plugins/south-mqtt --print-manifest > plugins/south-mqtt.json
 	CGO_ENABLED=0 $(GO) build -ldflags="$(LDFLAGS)" -o plugins/north-webhook ./cmd/plugins/north-webhook
 	./plugins/north-webhook --print-manifest > plugins/north-webhook.json
 	CGO_ENABLED=0 $(GO) build -ldflags="$(LDFLAGS)" -o plugins/north-influxdb ./cmd/plugins/north-influxdb

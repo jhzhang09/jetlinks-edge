@@ -2,7 +2,21 @@
 
 All notable engineering milestones and architectural upgrades on top of baseline tag `v0.5.1-baseline` (`10b97f0`).
 
-## Phase 5 — Protocol Expansion, Edge Rule Depth & Production Ops Hardening
+## Phase 6 & 7 Core — Siemens S7 / MQTT Southbound Plugins & SQLite Online Snapshot Backups
+
+### External v2 Plugins
+- **`cmd/plugins/south-s7` (`siemens-s7`)**: Added zero-dependency pure-Go ISO-on-TCP (RFC 1006 TPKT + COTP + S7comm) v2 southbound driver supporting `DB`/`M`/`I`/`Q` areas, TSAP calculation/override, negotiated PDU chunking (`[240, 960]`), batched reads/writes, `ro` write rejection, `ValidateTag`, and single auto-reconnect retry.
+- **`cmd/plugins/south-mqtt` (`mqtt-sub`)**: Added v2 MQTT southbound subscriber plugin (`paho.mqtt.golang`) supporting `+`/`#` wildcard matching, optional JSONPath extraction, `subscribe` push mode via `host.PushValues`, cached `ReadTags` with `staleAfterSec` expiry, `writeTopic`/`writeTemplate` write-back (rejecting `ro`), and `ValidateTag`.
+- Updated `Makefile` `plugins` target, `plugins/README.md`, `docs/external-plugins.md`, `docs/roadmap.md`, and extended `internal/externalplugin/plugins_e2e_test.go` to build and test all 6 v2 plugins (4 southbound + 2 northbound).
+
+### SQLite Online Snapshot Backups
+- Added `internal/store/backup.go` with `CreateBackup` (`VACUUM INTO ?` + `PRAGMA quick_check;` integrity verification + `maxKeep` pruning), `ListBackups`, `ResolveBackupPath` (strict filename regex + directory containment check), and `DeleteBackup`.
+- Added admin `BackupHandler` (`internal/web/handler/backup.go`) exposing `GET/POST /api/v1/storage/backups` and `GET/DELETE /api/v1/storage/backups/:name`.
+- Added `StorageBackupInfo` API client helpers, `zh`/`en` localization keys, and the「数据备份」snapshot management modal in `web/src/views/DashboardView.vue`.
+
+---
+
+## Phase 5 (`df7d59c`) — Protocol Expansion, Edge Rule Depth & Production Ops Hardening
 
 ### External v2 Plugins
 - **`cmd/plugins/south-http` (`http-poller`)**: Added v2 HTTP/REST JSON polling plugin with per-endpoint request coalescing, dot/bracket JSONPath extraction, Bearer/Basic/Header auth, `ValidateTag`, and templated HTTP write-back (rejecting `ro` tags).

@@ -2,13 +2,17 @@ package externalplugin
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -46,6 +50,8 @@ func TestBuiltExternalPluginsE2E(t *testing.T) {
 
 	buildAndManifest("github.com/jhzhang09/jetlinks-edge/cmd/plugins/south-simulator", "south-simulator", "south-simulator.json")
 	buildAndManifest("github.com/jhzhang09/jetlinks-edge/cmd/plugins/south-http", "south-http", "south-http.json")
+	buildAndManifest("github.com/jhzhang09/jetlinks-edge/cmd/plugins/south-s7", "south-s7", "south-s7.json")
+	buildAndManifest("github.com/jhzhang09/jetlinks-edge/cmd/plugins/south-mqtt", "south-mqtt", "south-mqtt.json")
 	buildAndManifest("github.com/jhzhang09/jetlinks-edge/cmd/plugins/north-webhook", "north-webhook", "north-webhook.json")
 	buildAndManifest("github.com/jhzhang09/jetlinks-edge/cmd/plugins/north-influxdb", "north-influxdb", "north-influxdb.json")
 
@@ -61,8 +67,8 @@ func TestBuiltExternalPluginsE2E(t *testing.T) {
 	if errs := mgr.Errors(); len(errs) > 0 {
 		t.Fatalf("unexpected plugin load errors: %+v", errs)
 	}
-	if len(cs.DriverTypes) != 2 {
-		t.Fatalf("expected 2 driver plugins loaded, got %+v", cs)
+	if len(cs.DriverTypes) != 4 {
+		t.Fatalf("expected 4 driver plugins loaded, got %+v", cs)
 	}
 	if len(cs.NorthTypes) != 2 {
 		t.Fatalf("expected 2 north plugins loaded, got %+v", cs)
@@ -272,4 +278,196 @@ func TestBuiltExternalPluginsE2E(t *testing.T) {
 	if influxLine == "" || influxLine != "plant_e2e,device_id=d-e2e,group_id=g-http,product_id=p-e2e temp=31.4 1700000000000" {
 		t.Fatalf("unexpected influxdb line: %q", influxLine)
 	}
+
+	// ---- Exercise south-s7 via v2 driver adapter ----
+	s7Host, s7Port := startE2EMockS7Server(t)
+	s7Drv, err := drivers.CreateLifecycle(ctx, "siemens-s7", core.DriverConfig{
+		GroupID: "s7-conn",
+		Config: map[string]interface{}{
+			"host":      s7Host,
+			"port":      s7Port,
+			"rack":      0,
+			"slot":      1,
+			"timeoutMs": 3000,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateLifecycle siemens-s7: %v", err)
+	}
+	defer func() { _ = s7Drv.Disconnect() }()
+	if err := s7Drv.Connect(ctx); err != nil {
+		t.Fatalf("siemens-s7 Connect: %v", err)
+	}
+	s7Tag := core.Tag{
+		ID:      "s7-t1",
+		Name:    "speed",
+		Address: "DB1.DBW0",
+		Type:    core.TypeInt16,
+		Access:  core.AccessRW,
+	}
+	if err := s7Drv.(core.TagWriter).WriteTag(ctx, s7Tag, 1234); err != nil {
+		t.Fatalf("siemens-s7 WriteTag: %v", err)
+	}
+	s7Vals, err := s7Drv.(core.TagReader).ReadTags(ctx, []core.Tag{s7Tag})
+	if err != nil || len(s7Vals) != 1 || s7Vals[0].Quality != core.QualityGood {
+		t.Fatalf("siemens-s7 ReadTags failed: %+v, err=%v", s7Vals, err)
+	}
+	if got, ok := s7Vals[0].Value.(float64); !ok || got != 1234 {
+		t.Fatalf("siemens-s7 ReadTags expected 1234, got %T(%v)", s7Vals[0].Value, s7Vals[0].Value)
+	}
+
+	// ---- Exercise south-mqtt instantiation & ValidateTag (no external broker) ----
+	mqttDrv, err := drivers.CreateLifecycle(ctx, "mqtt-sub", core.DriverConfig{
+		GroupID: "mqtt-conn",
+		Config: map[string]interface{}{
+			"broker": "tcp://127.0.0.1:1883",
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateLifecycle mqtt-sub: %v", err)
+	}
+	defer func() { _ = mqttDrv.Disconnect() }()
+	mqttValidator := mqttDrv.(core.TagValidator)
+	if err := mqttValidator.ValidateTag(core.Tag{
+		Name:   "temp",
+		Type:   core.TypeFloat64,
+		Access: core.AccessRO,
+		Config: map[string]interface{}{
+			"topic":    "factory/line1/+/telemetry",
+			"jsonPath": "data.temp",
+		},
+	}); err != nil {
+		t.Fatalf("mqtt-sub ValidateTag valid tag failed: %v", err)
+	}
+	if err := mqttValidator.ValidateTag(core.Tag{
+		Name:   "bad",
+		Type:   core.TypeFloat64,
+		Access: core.AccessRO,
+		Config: map[string]interface{}{},
+	}); err == nil {
+		t.Fatal("mqtt-sub ValidateTag expected error for missing topic")
+	}
+}
+
+func startE2EMockS7Server(t *testing.T) (string, int) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	var (
+		mu  sync.Mutex
+		db1 = make([]byte, 64)
+	)
+	readTPKT := func(r io.Reader) ([]byte, error) {
+		var hdr [4]byte
+		if _, err := io.ReadFull(r, hdr[:]); err != nil {
+			return nil, err
+		}
+		total := int(binary.BigEndian.Uint16(hdr[2:4]))
+		if total < 4 {
+			return nil, io.ErrUnexpectedEOF
+		}
+		payload := make([]byte, total-4)
+		if _, err := io.ReadFull(r, payload); err != nil {
+			return nil, err
+		}
+		return payload, nil
+	}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				if _, err := readTPKT(c); err != nil {
+					return
+				}
+				cc := []byte{
+					0x03, 0x00, 0x00, 0x16,
+					0x11, 0xD0, 0x00, 0x01, 0x00, 0x01, 0x00,
+					0xC0, 0x01, 0x0A,
+					0xC1, 0x02, 0x01, 0x00,
+					0xC2, 0x02, 0x01, 0x01,
+				}
+				if _, err := c.Write(cc); err != nil {
+					return
+				}
+				for {
+					cotp, err := readTPKT(c)
+					if err != nil || len(cotp) < 13 {
+						return
+					}
+					s7 := cotp[int(cotp[0])+1:]
+					pduRef := binary.BigEndian.Uint16(s7[4:6])
+					paramLen := int(binary.BigEndian.Uint16(s7[6:8]))
+					dataLen := int(binary.BigEndian.Uint16(s7[8:10]))
+					params := s7[10 : 10+paramLen]
+					data := s7[10+paramLen : 10+paramLen+dataLen]
+
+					var respParams, respData []byte
+					switch params[0] {
+					case 0xF0: // Setup Communication
+						respParams = []byte{0xF0, 0x00, 0x00, 0x01, 0x00, 0x01, 0x01, 0xE0} // 480
+					case 0x04: // ReadVar (single DB1 item)
+						spec := params[2:14]
+						length := int(binary.BigEndian.Uint16(spec[4:6]))
+						bitOff := int(spec[9])<<16 | int(spec[10])<<8 | int(spec[11])
+						byteOff := bitOff / 8
+						respParams = []byte{0x04, 0x01}
+						mu.Lock()
+						if byteOff+length <= len(db1) {
+							bitLen := uint16(length * 8)
+							respData = append(respData, 0xFF, 0x04, byte(bitLen>>8), byte(bitLen))
+							respData = append(respData, db1[byteOff:byteOff+length]...)
+						} else {
+							respData = append(respData, 0x05, 0x00, 0x00, 0x00)
+						}
+						mu.Unlock()
+					case 0x05: // WriteVar (single DB1 item)
+						spec := params[2:14]
+						length := int(binary.BigEndian.Uint16(spec[4:6]))
+						bitOff := int(spec[9])<<16 | int(spec[10])<<8 | int(spec[11])
+						byteOff := bitOff / 8
+						payload := data[4 : 4+length]
+						respParams = []byte{0x05, 0x01}
+						mu.Lock()
+						if byteOff+length <= len(db1) {
+							copy(db1[byteOff:byteOff+length], payload)
+							respData = []byte{0xFF}
+						} else {
+							respData = []byte{0x05}
+						}
+						mu.Unlock()
+					}
+
+					total := 4 + 3 + 12 + len(respParams) + len(respData)
+					pkt := make([]byte, total)
+					pkt[0] = 0x03
+					binary.BigEndian.PutUint16(pkt[2:4], uint16(total))
+					pkt[4] = 0x02
+					pkt[5] = 0xF0
+					pkt[6] = 0x80
+					pkt[7] = 0x32
+					pkt[8] = 0x03
+					binary.BigEndian.PutUint16(pkt[11:13], pduRef)
+					binary.BigEndian.PutUint16(pkt[13:15], uint16(len(respParams)))
+					binary.BigEndian.PutUint16(pkt[15:17], uint16(len(respData)))
+					copy(pkt[19:], respParams)
+					copy(pkt[19+len(respParams):], respData)
+					if _, err := c.Write(pkt); err != nil {
+						return
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	return host, port
 }

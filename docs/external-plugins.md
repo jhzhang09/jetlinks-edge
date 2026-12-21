@@ -145,10 +145,12 @@ v2 北向支持的 **Host Call**：
 - 南向插件实现 `pluginsdk.DriverInstance`（可选实现 `TagWriter`、`BatchTagWriter`、`TagValidator`、`GroupSyncer`、`NodeBrowser`、`FunctionInvoker`），调用 `pluginsdk.ServeDriver(ctx, factory)`。
 - 北向插件实现 `pluginsdk.NorthInstance`（可选实现 `BindingAware`），调用 `pluginsdk.ServeNorth(ctx, factory)`。
 
-仓库自带四个可直接运行的示例插件：
+仓库自带六个可直接运行的示例插件：
 
 - `cmd/plugins/south-simulator`（南向波形仿真插件 `simulator`）
 - `cmd/plugins/south-http`（南向 HTTP/REST 轮询插件 `http-poller`）
+- `cmd/plugins/south-s7`（南向西门子 S7Comm 插件 `siemens-s7`）
+- `cmd/plugins/south-mqtt`（南向 MQTT 订阅插件 `mqtt-sub`）
 - `cmd/plugins/north-webhook`（北向 HTTP Webhook 插件 `http-webhook`）
 - `cmd/plugins/north-influxdb`（北向 InfluxDB Line Protocol 插件 `influxdb-line`）
 

@@ -48,6 +48,9 @@ type User struct {
 // Store 是存储实现，对外暴露 gorm 风格的接口 + core.Store 接口。
 type Store struct {
 	db             *gorm.DB
+	driver         string
+	dsn            string
+	backupDir      string
 	mu             sync.Mutex
 	jwtSecret      string
 	tokenTTL       time.Duration
@@ -72,12 +75,21 @@ func New(cfg config.StorageConfig) (*Store, error) {
 		db  *gorm.DB
 		err error
 	)
-	switch strings.ToLower(cfg.Driver) {
-	case "sqlite", "":
+	drv := strings.ToLower(strings.TrimSpace(cfg.Driver))
+	if drv == "" {
+		drv = "sqlite"
+	}
+	backupDir := ""
+	switch drv {
+	case "sqlite":
 		// 自动创建父目录（排除内存库 URI）
+		isMemory := strings.HasPrefix(cfg.DSN, ":memory:") || strings.HasPrefix(cfg.DSN, "file:")
 		dir := filepath.Dir(cfg.DSN)
-		if dir != "" && dir != "." && !strings.HasPrefix(cfg.DSN, ":memory:") && !strings.HasPrefix(cfg.DSN, "file:") {
+		if dir != "" && dir != "." && !isMemory {
 			_ = os.MkdirAll(dir, 0755)
+		}
+		if !isMemory && cfg.DSN != "" {
+			backupDir = filepath.Join(dir, "backups")
 		}
 		db, err = gorm.Open(sqlite.Open(cfg.DSN), gormCfg)
 		if err == nil {
@@ -97,6 +109,7 @@ func New(cfg config.StorageConfig) (*Store, error) {
 			}
 		}
 	case "postgres", "postgresql":
+		drv = "postgres"
 		db, err = gorm.Open(postgres.Open(cfg.DSN), gormCfg)
 	default:
 		return nil, fmt.Errorf("unsupported storage driver: %s", cfg.Driver)
@@ -106,6 +119,9 @@ func New(cfg config.StorageConfig) (*Store, error) {
 	}
 	return &Store{
 		db:             db,
+		driver:         drv,
+		dsn:            cfg.DSN,
+		backupDir:      backupDir,
 		auditRetention: 30 * 24 * time.Hour,
 		auditMaxRows:   5000,
 	}, nil

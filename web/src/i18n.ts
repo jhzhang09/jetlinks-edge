@@ -817,6 +817,22 @@ const zh: Record<string, string> = {
   'dash.diff_tags': '点位',
   'dash.diff_templates': '设备模板',
   'dash.diff_rules': '边缘规则',
+  // Phase 6/7 数据备份快照
+  'dash.backups': '数据备份',
+  'backup.title': 'SQLite 在线快照备份',
+  'backup.create': '创建快照',
+  'backup.refresh': '刷新',
+  'backup.unsupported': '当前存储引擎（{driver}）不支持 SQLite 在线快照备份。',
+  'backup.empty': '暂无备份快照',
+  'backup.created': '快照 {name} 已创建并校验通过',
+  'backup.deleted': '快照已删除',
+  'backup.delete_confirm': '确认删除备份快照“{name}”吗？此操作无法撤销。',
+  'backup.download': '下载',
+  'backup.col_name': '文件名',
+  'backup.col_size': '大小',
+  'backup.col_time': '创建时间',
+  'backup.col_actions': '操作',
+  'backup.hint': '基于 SQLite 原生 VACUUM INTO 创建一致性在线快照，并自动执行完整性校验（最多保留 10 份）。',
 }
 
 const en: Record<string, string> = {
@@ -1622,6 +1638,22 @@ const en: Record<string, string> = {
   'dash.diff_tags': 'Tags',
   'dash.diff_templates': 'Templates',
   'dash.diff_rules': 'Rules',
+  // Phase 6/7 SQLite snapshot backups
+  'dash.backups': 'Backups',
+  'backup.title': 'SQLite Online Snapshots',
+  'backup.create': 'Create Snapshot',
+  'backup.refresh': 'Refresh',
+  'backup.unsupported': 'Online snapshot backup is not supported for storage driver "{driver}".',
+  'backup.empty': 'No snapshot backups yet',
+  'backup.created': 'Snapshot {name} created and verified',
+  'backup.deleted': 'Snapshot deleted',
+  'backup.delete_confirm': 'Delete snapshot "{name}"? This action cannot be undone.',
+  'backup.download': 'Download',
+  'backup.col_name': 'File Name',
+  'backup.col_size': 'Size',
+  'backup.col_time': 'Created At',
+  'backup.col_actions': 'Actions',
+  'backup.hint': 'Creates a consistent online snapshot via SQLite VACUUM INTO and verifies integrity (retains up to 10 snapshots).',
 }
 
 const messages: Record<Lang, Record<string, string>> = { zh, en }

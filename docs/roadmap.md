@@ -24,7 +24,7 @@
 - 补齐 `DiskQueue` 检查器（摘要、预览、单消费者安全补发、清空）与指标键名修复。
 - 完成 Vite/Rolldown 分包优化，消除大体积 chunk 构建警告。
 
-### Phase 5 — 协议扩展、规则深度增强与生产运维加固（当前）
+### Phase 5 — 协议扩展、规则深度增强与生产运维加固 (`df7d59c`)
 - 新增两个 v2 外部插件：
   - `south-http`（HTTP/REST JSON 轮询、同端点请求合并、JSONPath 取值、Bearer/Basic/Header 认证与 HTTP 回写）
   - `north-influxdb`（InfluxDB Line Protocol 编码、精度/额外标签、事件标签、按绑定覆盖 measurement 与重试策略）
@@ -37,13 +37,23 @@
   - `POST /api/v1/config/import?dryRun=true` 差异预览（`merge` / `replace`），修复控制台导入弹窗缺失问题
   - `GET /api/v1/diagnostics/bundle` 一键导出脱敏离线诊断支持包（运行态、配置、队列摘要、插件状态与错误、活动告警、规则运行态与近期审计）
 
+### Phase 6 — 工业与物联网南向协议扩展（当前）
+- 新增 `south-s7`（`siemens-s7`）纯 Go 零依赖西门子 S7Comm v2 南向插件：实现 ISO-on-TCP（RFC 1006 TPKT + COTP + S7comm）、`DB`/`M`/`I`/`Q` 地址解析、TSAP 配置与协商 PDU 分片读写、批量写入及断线自动重连。
+- 新增 `south-mqtt`（`mqtt-sub`）MQTT 订阅 v2 南向插件：支持 `+`/`#` 通配符匹配、可选 JSONPath 提取、`subscribe` 主动推送、`ReadTags` 缓存与过期判定及 `writeTopic`/`writeTemplate` 回写发布。
+- 更新 `Makefile` 与 E2E 测试，覆盖全部 6 个内置 v2 外部插件（4 南向 + 2 北向）。
+
+### Phase 7 核心 — SQLite 在线快照备份管理（当前）
+- 新增基于 SQLite `VACUUM INTO` + `PRAGMA quick_check;` 校验的在线一致性快照备份能力，支持自动留存清理（`maxKeep`）与严格路径穿越防护。
+- 新增管理员接口 `GET/POST /api/v1/storage/backups`、`GET/DELETE /api/v1/storage/backups/:name`。
+- 在控制台 `DashboardView.vue` 新增「数据备份」快照管理弹窗（创建、刷新、下载、删除确认及非 SQLite 驱动提示）。
+
 ---
 
-## 后续规划（Phase 6+）
+## 后续规划（Phase 7 进阶+）
 
 | 阶段 | 方向 | 关键内容 |
 |---|---|---|
-| Phase 6 | 工业协议矩阵扩展 | 基于 `pkg/pluginsdk` 或内置驱动扩展 Siemens S7、IEC-104、BACnet/IP 等常用工业协议 |
-| Phase 7 | 数据可靠性与备份恢复 | SQLite 在线快照备份/恢复接口、定时留存策略与边缘节点高可用主备方案 |
+| Phase 6 进阶 | 更多工业协议 | 基于 `pkg/pluginsdk` 或内置驱动扩展 IEC-104、BACnet/IP 等常用工业协议 |
+| Phase 7 进阶 | 备份恢复与高可用 | 在线快照恢复/回滚、定时自动备份留存策略与边缘节点高可用主备方案 |
 | Phase 8 | 边缘集群与远程运维 | 多节点统一纳管、配置模板下发、插件与主程序远程灰度升级（OTA） |
 | 可选 | 多用户 RBAC | 按需开启精细化角色权限体系（只读/运维/管理员与资源级隔离） |

@@ -728,6 +728,39 @@ export async function downloadDiagnosticBundle() {
   URL.revokeObjectURL(url)
 }
 
+export interface StorageBackupInfo {
+  name: string
+  sizeBytes: number
+  createdAt: string
+}
+
+export function listStorageBackups() {
+  return http
+    .get('/storage/backups')
+    .then((r: any) => r.data as { supported: boolean; driver: string; items: StorageBackupInfo[] })
+}
+
+export function createStorageBackup() {
+  return http.post('/storage/backups').then((r: any) => r.data as StorageBackupInfo)
+}
+
+export async function downloadStorageBackup(name: string) {
+  const resp = await http.get(`/storage/backups/${encodeURIComponent(name)}`, { responseType: 'blob' })
+  const blob = resp.data instanceof Blob ? resp.data : new Blob([resp.data], { type: 'application/octet-stream' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = name
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  URL.revokeObjectURL(url)
+}
+
+export function deleteStorageBackup(name: string) {
+  return http.delete(`/storage/backups/${encodeURIComponent(name)}`).then((r: any) => r.data)
+}
+
 export interface AlarmRecord {
   id: string
   dedupeKey: string

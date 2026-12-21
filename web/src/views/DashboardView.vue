@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { NButton, NForm, NFormItem, NInput, NModal, NSelect, useMessage } from 'naive-ui'
+import { NButton, NForm, NFormItem, NInput, NModal, NSelect, NSpace, NSpin, useDialog, useMessage } from 'naive-ui'
 import { useOperations } from '@/composables/useOperations'
 import { useI18n } from '@/i18n'
 import OpsTrendChart from '@/components/OpsTrendChart.vue'
@@ -10,13 +10,19 @@ import {
   exportGatewayConfig,
   importGatewayConfig,
   downloadDiagnosticBundle,
+  listStorageBackups,
+  createStorageBackup,
+  downloadStorageBackup,
+  deleteStorageBackup,
   type ConfigImportDryRunResult,
-  type GatewayConfigBundle
+  type GatewayConfigBundle,
+  type StorageBackupInfo
 } from '@/api'
 
 const router = useRouter()
 const { t } = useI18n()
 const msg = useMessage()
+const dialog = useDialog()
 const { data, error, connectedConnections, enabledConnections, connectedGroups, enabledGroups, connectedNorth, enabledNorth, criticalAlarms, overallHealth, history, refresh } = useOperations()
 const warningAlarms = computed(() => data.value.alarms.filter(item => item.severity === 'warning').length)
 const ioCount = computed(() => data.value.groups.reduce((total, group) => total + Object.entries(group.stats || {}).reduce((sum, [key, value]) => key.startsWith('ok.') ? sum + value : sum, 0), 0))
@@ -67,6 +73,78 @@ async function onExportDiagnostics() {
   } finally {
     exportingDiag.value = false
   }
+}
+
+const showBackups = ref(false)
+const backupsLoading = ref(false)
+const backupCreating = ref(false)
+const backupSupported = ref(true)
+const backupDriver = ref('sqlite')
+const backups = ref<StorageBackupInfo[]>([])
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 B'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+async function loadBackups() {
+  backupsLoading.value = true
+  try {
+    const res = await listStorageBackups()
+    backupSupported.value = res.supported
+    backupDriver.value = res.driver || 'sqlite'
+    backups.value = res.items || []
+  } catch (err: any) {
+    msg.error(err?.response?.data?.error || err?.message || t('common.load_failed'))
+  } finally {
+    backupsLoading.value = false
+  }
+}
+
+function openBackupsModal() {
+  showBackups.value = true
+  void loadBackups()
+}
+
+async function onCreateBackup() {
+  backupCreating.value = true
+  try {
+    const info = await createStorageBackup()
+    msg.success(t('backup.created').replace('{name}', info.name))
+    await loadBackups()
+  } catch (err: any) {
+    msg.error(err?.response?.data?.error || err?.message || t('common.save_failed'))
+  } finally {
+    backupCreating.value = false
+  }
+}
+
+async function onDownloadBackup(name: string) {
+  try {
+    await downloadStorageBackup(name)
+  } catch (err: any) {
+    msg.error(err?.response?.data?.error || err?.message || t('common.load_failed'))
+  }
+}
+
+function onDeleteBackup(name: string) {
+  dialog.warning({
+    title: t('gw.action_del'),
+    content: t('backup.delete_confirm').replace('{name}', name),
+    positiveText: t('tags.confirm'),
+    negativeText: t('conn.cancel'),
+    onPositiveClick: async () => {
+      try {
+        await deleteStorageBackup(name)
+        msg.success(t('backup.deleted'))
+        await loadBackups()
+      } catch (err: any) {
+        msg.error(err?.response?.data?.error || err?.message || t('common.delete_failed'))
+      }
+    }
+  })
 }
 
 function openImportModal() {
@@ -169,6 +247,7 @@ function getPluginStyle(type: string) {
         <button class="ops-button" :disabled="exporting" @click="onExportConfig">{{ t('dash.export_config') }}</button>
         <button class="ops-button" @click="openImportModal">{{ t('dash.import_config') }}</button>
         <button class="ops-button" :disabled="exportingDiag" @click="onExportDiagnostics">{{ t('dash.export_diagnostics') }}</button>
+        <button class="ops-button" @click="openBackupsModal">{{ t('dash.backups') }}</button>
         <button class="ops-button primary" @click="router.push('/topology')">{{ t('dash.quick_ops') }}</button>
       </div>
     </div>
@@ -347,6 +426,52 @@ function getPluginStyle(type: string) {
           </tbody>
         </table>
       </div>
+    </n-modal>
+
+    <n-modal
+      v-model:show="showBackups"
+      class="ops-dialog ops-dialog-wide"
+      preset="dialog"
+      :title="t('backup.title')"
+    >
+      <p style="margin: 0 0 10px; font-size: 12.5px; color: var(--muted);">{{ t('backup.hint') }}</p>
+      <div v-if="!backupSupported" class="ops-info" style="margin-bottom: 10px;">
+        <p>{{ t('backup.unsupported').replace('{driver}', backupDriver) }}</p>
+      </div>
+      <div style="display: flex; justify-content: flex-end; gap: 8px; margin-bottom: 12px;">
+        <n-button size="small" :loading="backupsLoading" @click="loadBackups">{{ t('backup.refresh') }}</n-button>
+        <n-button size="small" type="primary" :disabled="!backupSupported" :loading="backupCreating" @click="onCreateBackup">
+          {{ t('backup.create') }}
+        </n-button>
+      </div>
+      <n-spin :show="backupsLoading">
+        <div v-if="backups.length" class="ops-table-card">
+          <table class="ops-table">
+            <thead>
+              <tr>
+                <th>{{ t('backup.col_name') }}</th>
+                <th>{{ t('backup.col_size') }}</th>
+                <th>{{ t('backup.col_time') }}</th>
+                <th>{{ t('backup.col_actions') }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="b in backups" :key="b.name">
+                <td class="ops-mono">{{ b.name }}</td>
+                <td class="ops-mono">{{ formatBytes(b.sizeBytes) }}</td>
+                <td class="ops-mono">{{ time(b.createdAt) }}</td>
+                <td>
+                  <n-space size="small" :wrap="false">
+                    <n-button size="tiny" type="info" @click="onDownloadBackup(b.name)">{{ t('backup.download') }}</n-button>
+                    <n-button size="tiny" type="error" @click="onDeleteBackup(b.name)">{{ t('gw.action_del') }}</n-button>
+                  </n-space>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div v-else class="ops-empty">{{ t('backup.empty') }}</div>
+      </n-spin>
     </n-modal>
   </div>
 </template>

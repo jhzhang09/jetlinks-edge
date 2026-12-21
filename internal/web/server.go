@@ -131,6 +131,7 @@ func NewWithOptions(cfg *config.Config, st *store.Store, runner *core.Runner, pl
 	statusH := handler.NewStatusHandler(runner, st)
 	connectionH := handler.NewConnectionHandler(runner, st)
 	diagnosticsH := handler.NewDiagnosticsHandler(opts.Version, runner, st, plugins, opts.Alarms, opts.Rules)
+	backupH := handler.NewBackupHandler(st)
 	var pluginH *handler.PluginHandler
 	if plugins != nil {
 		pluginH = handler.NewPluginHandler(plugins, runner)
@@ -228,6 +229,10 @@ func NewWithOptions(cfg *config.Config, st *store.Store, runner *core.Runner, pl
 			authGroup.GET("/config/export", middleware.RequireRole("admin"), configIOH.Export)
 			authGroup.POST("/config/import", middleware.RequireRole("admin"), configIOH.Import)
 			authGroup.GET("/diagnostics/bundle", middleware.RequireRole("admin"), diagnosticsH.Bundle)
+			authGroup.GET("/storage/backups", middleware.RequireRole("admin"), backupH.List)
+			authGroup.POST("/storage/backups", middleware.RequireRole("admin"), backupH.Create)
+			authGroup.GET("/storage/backups/:name", middleware.RequireRole("admin"), backupH.Download)
+			authGroup.DELETE("/storage/backups/:name", middleware.RequireRole("admin"), backupH.Delete)
 
 			// 持久化告警与本地联动规则引擎
 			authGroup.GET("/alarms", alarmH.List)
