@@ -1,0 +1,29 @@
+[Unit]
+Description=JetLinks Edge Industrial Gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=jetlinks
+Group=jetlinks
+WorkingDirectory=/opt/jetlinks-edge
+ExecStart=/opt/jetlinks-edge/jetlinks-edge -c /opt/jetlinks-edge/config.yaml
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+
+StandardOutput=journal
+StandardError=journal
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/jetlinks-edge/data /opt/jetlinks-edge/plugins
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

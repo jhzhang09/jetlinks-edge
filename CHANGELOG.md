@@ -2,7 +2,22 @@
 
 All notable engineering milestones and architectural upgrades on top of baseline tag `v0.5.1-baseline` (`10b97f0`).
 
-## Phase 7 Completion — Scheduled Backups, Safe Restore, Web Plugin Bundles & Release Bundling
+## Linux Deployment, Upgrade & Release Packaging
+
+### Installer, Upgrader & Systemd Hardening
+- **`scripts/install.sh`**: Now installs all bundled official v2 plugins into `${PREFIX}/plugins/`, grants `ReadWritePaths=${PREFIX}/data ${PREFIX}/plugins` under `ProtectSystem=strict`, auto-adds the service user to `dialout`/`uucp` for Modbus RTU serial access, symlinks `/usr/local/bin/jetlinks-edge`, retains `scripts/` for uninstall/upgrade, supports idempotent config-preserving upgrades (stopping before binary replacement with `.prev` backup), and probes `/healthz` after startup.
+- **`scripts/uninstall.sh`**: Removes the `/usr/local/bin/jetlinks-edge` symlink when pointing at `${PREFIX}/jetlinks-edge` and fixes `--keep-data` by removing `userdel -r`.
+- **`scripts/get.sh`**: Added POSIX-sh one-line Linux installer/upgrader with `amd64`/`arm64` detection, `--version`/`--repo`/`--mirror` options, strict SHA-256 verification against `sha256sums.txt`, and forwarded `install.sh` flags.
+
+### Multi-Arch Docker & Native Packages
+- **`Dockerfile`**: Switched to fast Buildx cross-arch builds (`$BUILDPLATFORM`, `$TARGETOS`/`$TARGETARCH`) bundling all 6 official v2 plugins and exposing writable `VOLUME ["/app/data", "/app/plugins"]`.
+- **`docker-compose.yml`**: Replaced read-only `./plugins:/app/plugins:ro` host bind with named volume `jetlinks-edge-plugins`, preserving bundled plugins while keeping Web plugin upload writable; enabled default `backup_interval: 24h` env vars.
+- **`packaging/` & `.github/workflows/release.yml`**: Added `nfpm` `.deb`/`.rpm` packaging (`conffiles`/`noreplace` config protection, systemd unit, serial-group drop-in, random first-install credentials) and a multi-arch (`linux/amd64,linux/arm64`) GHCR Docker publish job.
+- **`README.md`**: Documented one-line install/upgrade, GHCR Docker, `.deb`/`.rpm`, corrected offline bundle paths, new env vars, and linked `docs/roadmap.md`.
+
+---
+
+## Phase 7 Completion (`e5c2c9a`) — Scheduled Backups, Safe Restore, Web Plugin Bundles & Release Bundling
 
 ### SQLite Reliability Closure
 - Added `storage.backup_interval` and `storage.backup_max_keep` config options (`internal/config/config.go`, `config.yaml`) and background `StartBackupScheduler` in `cmd/jetlinks-edge/main.go`.

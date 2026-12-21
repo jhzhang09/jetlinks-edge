@@ -1,25 +1,26 @@
-
-
-# 启动 JetLinks Edge 容器，挂载数据卷。
+# 启动 JetLinks Edge 容器，持久化数据目录与可写插件目录。
 # 启动后访问：http://localhost:7001
-# 默认账号：admin / admin123（如需生产加固可通过环境变量覆盖）
+# 默认账号：admin / admin123（生产环境请务必设置 JETLINKS_EDGE_JWT_SECRET 与 JETLINKS_EDGE_ADMIN_PASSWORD 并开启 production）
 services:
   jetlinks-edge:
     build: .
-    image: jetlinks-edge:local
+    image: ${JETLINKS_EDGE_IMAGE:-jetlinks-edge:local}
     container_name: jetlinks-edge
     restart: unless-stopped
     ports:
       - "7001:7001"
     volumes:
       - jetlinks-edge-data:/app/data
-      - ./plugins:/app/plugins:ro
+      - jetlinks-edge-plugins:/app/plugins
     environment:
       JETLINKS_EDGE_WEB_ADDR: "0.0.0.0:7001"
-      JETLINKS_EDGE_WEB_PRODUCTION: "false"
+      JETLINKS_EDGE_WEB_PRODUCTION: "${JETLINKS_EDGE_WEB_PRODUCTION:-false}"
       JETLINKS_EDGE_WEB_JWT_SECRET: "${JETLINKS_EDGE_JWT_SECRET:-jetlinks-edge-default-secret-change-me}"
       JETLINKS_EDGE_WEB_DEFAULT_PASSWORD: "${JETLINKS_EDGE_ADMIN_PASSWORD:-admin123}"
-      JETLINKS_EDGE_LOG_LEVEL: "info"
+      JETLINKS_EDGE_STORAGE_BACKUP_INTERVAL: "${JETLINKS_EDGE_STORAGE_BACKUP_INTERVAL:-24h}"
+      JETLINKS_EDGE_STORAGE_BACKUP_MAX_KEEP: "${JETLINKS_EDGE_STORAGE_BACKUP_MAX_KEEP:-10}"
+      JETLINKS_EDGE_LOG_LEVEL: "${JETLINKS_EDGE_LOG_LEVEL:-info}"
 
 volumes:
   jetlinks-edge-data:
+  jetlinks-edge-plugins:

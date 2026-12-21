@@ -7,10 +7,11 @@ on:
 
 permissions:
   contents: write
+  packages: write
 
 jobs:
   # 验证：确保打 tag 的 main 已经过 lint、race test、frontend build
-  # release job 强依赖此 job，verify 失败则不发版
+  # release 与 docker job 强依赖此 job，verify 失败则不发版
   verify:
     name: Verify
     runs-on: ubuntu-latest
@@ -25,14 +26,12 @@ jobs:
         with:
           # 读 web/package.json 的 engines.node 字段（当前 ">=18"），
           # 自动选择满足约束的最新 LTS Node 版本。
-          # 与 setup-go 读 go.mod 同样的"单一来源"模式，避免硬编码脱节。
           node-version-file: web/package.json
           cache: npm
           cache-dependency-path: web/package-lock.json
 
       # Build frontend 必须先于 golangci-lint：web/embed.go 用
-      # //go:embed all:dist 嵌入前端资源，typecheck 阶段要求 web/dist
-      # 必须存在。如果 lint 在 build 之前跑，会报 typecheck 错误。
+      # //go:embed all:dist 嵌入前端资源，typecheck 阶段要求 web/dist 必须存在。
       - name: Build frontend
         working-directory: web
         run: |
@@ -77,9 +76,30 @@ jobs:
           VERSION: ${{ github.ref_name }}
         run: bash scripts/build-bundle.sh --all
 
+      - name: Install nfpm
+        run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.1
+
+      - name: Build .deb and .rpm packages
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VER="${TAG#v}"
+          STAGE=$(mktemp -d)
+          trap 'rm -rf "$STAGE"' EXIT
+          for ARCH in amd64 arm64; do
+            tar -xzf "deployments/edge-bundle-linux-${ARCH}.tar.gz" -C "$STAGE"
+            BUNDLE_DIR="${STAGE}/edge-bundle-linux-${ARCH}"
+            chmod 0644 "${BUNDLE_DIR}/plugins/"*.json "${BUNDLE_DIR}/plugins/"*.md 2>/dev/null || true
+            NFPM_VERSION="${VER}" NFPM_ARCH="${ARCH}" BUNDLE_DIR="${BUNDLE_DIR}" \
+              nfpm package -f packaging/nfpm.yaml -p deb -t "deployments/jetlinks-edge_${VER}_${ARCH}.deb"
+            NFPM_VERSION="${VER}" NFPM_ARCH="${ARCH}" BUNDLE_DIR="${BUNDLE_DIR}" \
+              nfpm package -f packaging/nfpm.yaml -p rpm -t "deployments/jetlinks-edge_${VER}_${ARCH}.rpm"
+          done
+
       - name: Generate checksums
         working-directory: deployments
-        run: sha256sum *.tar.gz > sha256sums.txt
+        run: sha256sum *.tar.gz *.deb *.rpm > sha256sums.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
@@ -87,4 +107,46 @@ jobs:
           generate_release_notes: true
           files: |
             deployments/*.tar.gz
+            deployments/*.deb
+            deployments/*.rpm
             deployments/sha256sums.txt
+
+  docker:
+    name: Build & Push Multi-Arch Image
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            VERSION=${{ github.ref_name }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

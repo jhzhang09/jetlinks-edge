@@ -1,0 +1,33 @@
+# JetLinks Edge 生产配置文件（由 .deb/.rpm 安装脚本在首次安装时自动生成随机密钥与密码）。
+web:
+  addr: "0.0.0.0:7001"
+  production: true
+  jwt_secret: "__JWT_SECRET__"
+  token_ttl: 24h
+  default_user: admin
+  default_password: "__ADMIN_PASSWORD__"
+  static_dir: ""
+  trusted_proxies: []
+  metrics_mode: localhost
+
+log:
+  level: info
+  output: stdout
+
+storage:
+  driver: sqlite
+  dsn: "/opt/jetlinks-edge/data/jetlinks-edge.db"
+  queue_dir: "/opt/jetlinks-edge/data/queue"
+  max_queue_bytes: 67108864
+  backup_interval: 24h
+  backup_max_keep: 10
+
+collector:
+  max_concurrency: 100
+  read_timeout: 3s
+  write_timeout: 3s
+  reconnect_delay: 5s
+
+plugins:
+  enabled: true
+  directory: "/opt/jetlinks-edge/plugins"

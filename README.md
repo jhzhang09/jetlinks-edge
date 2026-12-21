@@ -129,81 +129,86 @@ jetlinks-edge/
 
 ---
 
-## 快速开始
+## 快速开始（Linux 生产部署首选）
 
-### 方式 1：本地编译与运行（推荐）
+### 方式 1：一行在线安装 / 无损升级（最推荐）
 
-项目 Makefile 已将前端编译、静态资源内嵌打包与后端编译深度集成，**一步即可完成全栈构建**：
+自动识别 `linux/amd64` / `linux/arm64`、拉取最新 GitHub Release、校验 `sha256sums.txt`、安装主程序与 6 个官方 v2 插件、配置串口权限与 systemd 沙箱并执行 `/healthz` 探活；重复执行自动进入无损升级模式（保留现有 `config.yaml` 与 `data/`）：
 
 ```bash
-# 1. 一键构建（自动安装前端依赖、打包前端资源并内嵌编译 Go 二进制）
-make build
+# 安装最新版本（默认目录 /opt/jetlinks-edge，端口 7001）
+curl -fsSL https://raw.githubusercontent.com/jhzhang09/jetlinks-edge/main/scripts/get.sh | sudo sh
 
-# 2. 启动服务（读取 config.yaml 默认配置启动）
-make run
+# 可选：指定版本或端口（支持 --mirror 指定下载加速前缀）
+curl -fsSL https://raw.githubusercontent.com/jhzhang09/jetlinks-edge/main/scripts/get.sh | sudo sh -s -- --version v1.0.0 --port 8080
 ```
 
-* 启动后，浏览器访问控制台：**http://localhost:7001**
-* 请使用配置或环境变量指定的管理员账号与密码登录（未开启 `production` 模式时，默认初始用户名和密码由 `JETLINKS_EDGE_WEB_DEFAULT_USER` / `JETLINKS_EDGE_WEB_DEFAULT_PASSWORD` 决定）。
+### 方式 2：Docker / GHCR 多架构镜像
 
-### 方式 2：开发调试模式（前后端热更新）
-
-```bash
-# 同时拉起后端服务（:7001）与前端 Vite 开发服务（:5173，自动代理 /api 流量）
-make dev
-```
-前端热重载开发访问：**http://localhost:5173**。
-
-### 方式 3：Docker 一键部署
+GitHub Release 自动构建并推送 `linux/amd64` 与 `linux/arm64` 镜像至 GHCR（无需拉源码或本地编译，内置 6 个官方 v2 插件）：
 
 ```bash
-# 构建本地 Docker 镜像并启动容器
-make docker
+# 直接拉起容器（数据目录与插件目录均持久化且可写）
+docker run -d --name jetlinks-edge --restart unless-stopped \
+  -p 7001:7001 \
+  -v jetlinks-edge-data:/app/data \
+  -v jetlinks-edge-plugins:/app/plugins \
+  ghcr.io/jhzhang09/jetlinks-edge:latest
+
+# 或使用仓库自带 docker-compose.yml（支持 JETLINKS_EDGE_IMAGE 覆盖镜像地址）
 docker compose up -d
-
-# 查看实时运行日志
 docker compose logs -f
 ```
 
----
+### 方式 3：原生 `.deb` / `.rpm` 系统包（内网工控机首选）
 
-## 生产部署方案
-
-### 方案 A：自包含 Bundle 一键安装（最推荐）
-
-适合工控机、工业网关盒子、树莓派等各类 Linux 生产环境，生成约 **7MB ~ 20MB** 的极简自包含包：
+从 [GitHub Releases](https://github.com/jhzhang09/jetlinks-edge/releases) 下载对应架构的包：
 
 ```bash
-# 1. 本地打包（生成 deployments/edge-bundle.tar.gz，自动检测 UPX 进行极限压缩）
+# Debian / Ubuntu / 国产统信等
+sudo apt install ./jetlinks-edge_<version>_amd64.deb
+
+# CentOS / RHEL / Rocky / openEuler 等
+sudo rpm -Uvh jetlinks-edge_<version>_amd64.rpm
+```
+
+系统包自动保护 `/opt/jetlinks-edge/config.yaml`（`conffiles` / `noreplace`），注册 `jetlinks-edge.service` 并内置 6 个官方 v2 插件。
+
+### 方式 4：离线自包含 Bundle 安装
+
+```bash
+# 1. 本地打包（生成 deployments/edge-bundle.tar.gz，自动包含 6 个官方 v2 插件）
 make bundle
 
-# 2. 拷贝至目标边缘设备
-scp deployments/edge-bundle.tar.gz user@edge-box:/tmp/
-
-# 3. 目标机器上一键安装（自动配置绝对路径、创建专用用户、注册 Systemd 守护进程与看门狗）
+# 2. 拷贝至目标 Linux 服务器并解压安装（全平台包目录名为 edge-bundle-linux-amd64）
+scp deployments/edge-bundle-linux-amd64.tar.gz user@edge-box:/tmp/
 ssh user@edge-box
-tar -xzf /tmp/edge-bundle.tar.gz -C /opt/
-cd /opt/edge-bundle
+tar -xzf /tmp/edge-bundle-linux-amd64.tar.gz -C /opt/
+cd /opt/edge-bundle-linux-amd64
 sudo ./scripts/install.sh
 ```
 
 **生产运维常用命令**：
 ```bash
-sudo systemctl status  jetlinks-edge    # 检查服务状态
-sudo systemctl restart jetlinks-edge    # 重启网关服务
-journalctl -u jetlinks-edge -f          # 实时查看输出日志
+sudo systemctl status  jetlinks-edge              # 检查服务状态
+sudo systemctl restart jetlinks-edge              # 重启服务
+journalctl -u jetlinks-edge -f                    # 实时查看日志
+jetlinks-edge restore -c /opt/jetlinks-edge/config.yaml <backup.db>  # 离线恢复 SQLite 快照
+sudo /opt/jetlinks-edge/scripts/uninstall.sh --keep-data             # 卸载并保留数据与配置
 ```
 
-如需卸载，运行 `sudo /opt/edge-bundle/scripts/uninstall.sh`（支持 `--keep-data` 参数保留数据）。
-
-### 方案 B：全平台跨架构打包与 UPX 瘦身
+### 方式 5：本地源码构建与开发调试
 
 ```bash
-# 本地编译全部主流平台架构（linux-amd64/arm64/armv7, darwin-amd64/arm64, windows-amd64）
-make bundle-all
+# 一键全栈构建并运行
+make build
+make run
 
-# 或使用 Docker 容器化打包（免除本地跨平台交叉编译与 UPX 工具链依赖）
-make bundle-all-docker
+# 开发模式（后端 :7001 + 前端 Vite 热重载 :5173）
+make dev
+
+# 跨平台发布打包（可选 make bundle-all-docker）
+make bundle-all
 ```
 
 ---
@@ -226,10 +231,13 @@ make bundle-all-docker
 | `JETLINKS_EDGE_WEB_DEFAULT_PASSWORD` | `admin123` | 首次初始化默认管理员密码 |
 | `JETLINKS_EDGE_WEB_STATIC_DIR` | `""` | 前端静态目录（留空表示启用内嵌模式；填路径用于外挂调试） |
 | `JETLINKS_EDGE_WEB_TRUSTED_PROXIES` | `[]` | 反向代理 CIDR 白名单（防 X-Forwarded-For 伪造绕过限流） |
+| `JETLINKS_EDGE_WEB_METRICS_MODE` | `open`（安装模板默认 `localhost`） | `/metrics` 访问控制：`open` / `localhost` / `private` / `auth` |
 | `JETLINKS_EDGE_LOG_LEVEL` | `info` | 日志级别：`debug` / `info` / `warn` / `error` |
 | `JETLINKS_EDGE_LOG_OUTPUT` | `stdout` | 日志输出目标：`stdout` 或 `file:/path/to/log` |
 | `JETLINKS_EDGE_STORAGE_DRIVER` | `sqlite` | 存储引擎：`sqlite`（纯 Go 零依赖）或 `postgres` |
 | `JETLINKS_EDGE_STORAGE_DSN` | `data/jetlinks-edge.db` | 数据库路径（相对路径自动以可执行程序所在目录为基准） |
+| `JETLINKS_EDGE_STORAGE_BACKUP_INTERVAL` | `0s`（生产模板默认 `24h`） | SQLite 自动在线快照备份周期（`0s` 为仅手动备份） |
+| `JETLINKS_EDGE_STORAGE_BACKUP_MAX_KEEP` | `10` | SQLite 快照最多保留份数 |
 | `JETLINKS_EDGE_COLLECTOR_MAX_CONCURRENCY` | `100` | 采集调度器最大并发任务数 |
 | `JETLINKS_EDGE_COLLECTOR_READ_TIMEOUT` | `3s` | 南向单次点位读取超时时间 |
 | `JETLINKS_EDGE_COLLECTOR_WRITE_TIMEOUT` | `3s` | 南向单次点位写入超时时间 |
@@ -284,21 +292,29 @@ make lint    # 运行 golangci-lint 深度代码分析
 
 ## 路线图 (Roadmap)
 
+完整演进记录与后续规划见 [docs/roadmap.md](docs/roadmap.md)。
+
 - [x] **v0.5.0 / v0.5.1-baseline**：
   - 进程级外部独立插件热插拔架构（v1）与插件中心
   - 实时拓扑图视觉分层与动态数据流动画
   - 纯 Go SQLite 架构解耦，支持无 CGO 全平台编译
-- [x] **Phase 1 ~ Phase 3（架构重构与工业网关增强）**：
-  - 核心管线化（偏置 `bias` / 死区 `deadband` / 变化上送 / 心跳周期 / 值映射 `valueMap`）、`ValueCache` 与 `EventBus`
-  - 断网本地 SQLite `DiskQueue` Store-and-Forward 离线缓存与恢复重放
+- [x] **Phase 1 ~ Phase 3（安全加固、管线化与工业网关增强）**：
+  - JWT `TokenVersion` 吊销、登录限流、可信代理与安全响应头
+  - 核心管线化（偏置 `bias` / 死区 `deadband` / 变化上送 / 心跳周期 / 值映射 `valueMap`）、`ValueCache`、`EventBus` 与 SQLite `DiskQueue` 断网续传
   - 北向 `BindingSchema` 每绑定私有配置、Modbus FC16 批量写合并、OPC UA `subscribe` 订阅模式与单请求批量写
   - 多路复用外部插件协议 `jetlinks-edge-plugin/v2`（共享进程池 + 双向 Host Call + 崩溃自恢复重建）
-  - 设备物模型模板库与 `addressOffset` 批量实例化、CSV/JSON 批量点位导入预演（`?dryRun=true`）与导出
-  - 整包配置导出/导入（`merge` / `replace`）、持久化告警中心（Ack/Resolve）、本地边缘联动规则引擎（`?dryRun` 试算）
-  - SSE 一次性 Ticket 实时点位流、南向抓包 TX/RX RingBuffer 诊断与 Prometheus `/metrics`
+  - 设备物模型模板库、`addressOffset` 实例化、CSV/JSON 批量点位导入预演与导出、整包配置导入导出、持久化告警中心、边缘联动规则引擎
+  - SSE 一次性 Ticket 实时点位流、TX/RX 报文抓包诊断与 Prometheus `/metrics`
+- [x] **Phase 4 ~ Phase 7（插件生态、通用写控、数据可靠性与 Linux 交付）**：
+  - 零外部依赖 `pkg/pluginsdk` 与 6 个官方 v2 插件随包/随镜像交付：`south-simulator`、`south-http`、`south-s7`、`south-mqtt`、`north-webhook`、`north-influxdb`
+  - 本地历史趋势查询/导出、`DiskQueue` 检查与安全补发、规则条件与 `emit_event` 联动增强、配置导入 `?dryRun=true` 差异预览与一键脱敏诊断包
+  - 通用点位写控（`WriteMin`/`WriteMax` 边界校验、脉冲写入与取消安全复位、写后立即回读并推送 SSE、`TagWriteModal.vue`）及 Modbus FC15 线圈合并写 / `forceSingleWriteFC16`
+  - SQLite 定时自动快照与 Prometheus 指标、快照上传校验、带 `pre-restore` 保护点的在线原子恢复与离线 `jetlinks-edge restore` 命令、Web 插件包上传与卸载
+  - Linux 一键安装/升级（`scripts/get.sh`）、GHCR 多架构镜像（`linux/amd64`、`linux/arm64`）、`.deb`/`.rpm` 安装包与带安全加固的 `systemd` 服务
 - [ ] **后续规划**：
-  - Siemens S7 原生驱动（需要现场设备后再做，不提交未验证协议栈）
-  - Sparkplug B 北向工业标准协议支持
+  - IEC-104、BACnet/IP 等更多工业协议插件
+  - 节点高可用部署、多节点统一纳管与远程灰度升级（OTA）
+  - 按需提供精细化多用户 RBAC 权限体系
 
 ---
 

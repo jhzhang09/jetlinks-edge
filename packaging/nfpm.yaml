@@ -1,0 +1,40 @@
+name: jetlinks-edge
+arch: ${NFPM_ARCH}
+platform: linux
+version: ${NFPM_VERSION}
+section: net
+priority: optional
+maintainer: JetLinks Edge Maintainers <opensource@jetlinks.org>
+description: JetLinks Edge industrial IoT gateway with built-in Web console and official v2 plugins
+homepage: https://github.com/jhzhang09/jetlinks-edge
+license: Apache-2.0
+
+contents:
+  - src: ${BUNDLE_DIR}/bin/jetlinks-edge
+    dst: /opt/jetlinks-edge/jetlinks-edge
+    file_info:
+      mode: 0755
+
+  - src: /opt/jetlinks-edge/jetlinks-edge
+    dst: /usr/local/bin/jetlinks-edge
+    type: symlink
+
+  - src: ${BUNDLE_DIR}/plugins/
+    dst: /opt/jetlinks-edge/plugins/
+    file_info:
+      mode: 0755
+
+  - src: packaging/jetlinks-edge.service
+    dst: /lib/systemd/system/jetlinks-edge.service
+    file_info:
+      mode: 0644
+
+  - src: packaging/config.yaml
+    dst: /opt/jetlinks-edge/config.yaml
+    type: config|noreplace
+    file_info:
+      mode: 0600
+
+scripts:
+  postinstall: packaging/postinstall.sh
+  preremove: packaging/preremove.sh
