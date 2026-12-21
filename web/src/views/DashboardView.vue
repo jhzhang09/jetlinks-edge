@@ -15,7 +15,7 @@ const { data, error, connectedConnections, enabledConnections, connectedGroups, 
 const warningAlarms = computed(() => data.value.alarms.filter(item => item.severity === 'warning').length)
 const ioCount = computed(() => data.value.groups.reduce((total, group) => total + Object.entries(group.stats || {}).reduce((sum, [key, value]) => key.startsWith('ok.') ? sum + value : sum, 0), 0))
 const ioErrors = computed(() => data.value.groups.reduce((total, group) => total + (group.stats?.err || 0), 0))
-const diskQueuePending = computed(() => (data.value.northApps || []).reduce((sum, app) => sum + (app.stats?.diskQueueDepth || 0) + (app.stats?.queueDepth || 0), 0))
+const diskQueuePending = computed(() => (data.value.northApps || []).reduce((sum, app) => sum + (app.stats?.queueDepth ?? app.stats?.diskQueueDepth ?? 0) + (app.stats?.deliveryQueued || 0), 0))
 const eventBusDropped = computed(() => data.value.runtime?.eventBusDropped || 0)
 const health = overallHealth
 const time = formatGoDateTime

@@ -97,7 +97,11 @@ func (h *MetricsHandler) Metrics(c *gin.Context) {
 			buf.WriteString("# HELP jetlinks_edge_north_queue_bytes Current disk queue size in bytes per northbound app.\n")
 			buf.WriteString("# TYPE jetlinks_edge_north_queue_bytes gauge\n")
 			for _, a := range apps {
-				fmt.Fprintf(&buf, "jetlinks_edge_north_queue_bytes{app_id=%q} %d\n", a.ID, a.Stats["diskQueueBytes"])
+				qBytes := a.Stats["queueBytes"]
+				if qBytes == 0 {
+					qBytes = a.Stats["diskQueueBytes"]
+				}
+				fmt.Fprintf(&buf, "jetlinks_edge_north_queue_bytes{app_id=%q} %d\n", a.ID, qBytes)
 			}
 			buf.WriteString("# HELP jetlinks_edge_north_published_total Total messages delivered by northbound app.\n")
 			buf.WriteString("# TYPE jetlinks_edge_north_published_total counter\n")

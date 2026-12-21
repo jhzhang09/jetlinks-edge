@@ -135,3 +135,26 @@ v2 北向支持的 **Host Call**：
 2. 目录监听器自动感知变更并平滑重构注册表；也可在 Web **插件中心** 点击「扫描并应用」，或调用 `POST /api/v1/plugins/reload`（仅 `admin` 角色）。
 3. 若个别插件 Manifest 无效或二进制不可执行，不会阻塞其他正常插件加载；错误原因会记录在 `GET /api/v1/plugins` 的 `errors` 字段并在插件中心高亮提示。
 4. v2 进程异常退出后，共享进程池会在下次调用（或重启恢复周期）自动拉起进程、按顺序重放所有存活实例的 `initInstance` 及对应 `syncGroup` / `registerBinding`。
+
+---
+
+## Go 插件 SDK（`pkg/pluginsdk`）与内置示例插件
+
+项目提供零外部依赖的 Go SDK `pkg/pluginsdk`，封装了 v2 多路复用 NDJSON Stdio RPC、并发请求分发、`instanceId` 隔离、双向 Host Call 与优雅停机：
+
+- 南向插件实现 `pluginsdk.DriverInstance`（可选实现 `TagWriter`、`BatchTagWriter`、`TagValidator`、`GroupSyncer`、`NodeBrowser`、`FunctionInvoker`），调用 `pluginsdk.ServeDriver(ctx, factory)`。
+- 北向插件实现 `pluginsdk.NorthInstance`（可选实现 `BindingAware`），调用 `pluginsdk.ServeNorth(ctx, factory)`。
+
+仓库自带两个可直接运行的示例插件：
+
+- `cmd/plugins/south-simulator`（南向波形仿真插件 `simulator`）
+- `cmd/plugins/north-webhook`（北向 HTTP Webhook 插件 `http-webhook`）
+
+执行以下命令即可一键编译并生成 Manifest 到 `plugins/`：
+
+```bash
+make plugins
+```
+
+随后重启网关或在控制台 **插件中心** 点击「扫描并应用」即可热加载。
+

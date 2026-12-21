@@ -143,3 +143,74 @@ func TestHistoryHandlerListByGroup(t *testing.T) {
 		t.Fatalf("invalid since status = %d, want 400", w.Code)
 	}
 }
+
+func TestHistoryHandlerFilterAndExport(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	st := newTestHistoryStore(t)
+	ctx := context.Background()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := st.InsertHistory(ctx, []core.HistorySample{
+		{GroupID: "g1", TagID: "t1", Name: "temp", ValueJSON: "21.0", Quality: "good", SampledAt: now.Add(-20 * time.Minute)},
+		{GroupID: "g1", TagID: "t1", Name: "temp", ValueJSON: "22.5", Quality: "good", SampledAt: now.Add(-10 * time.Minute)},
+		{GroupID: "g1", TagID: "t1", Name: "temp", ValueJSON: "null", Quality: "bad", Error: "timeout", SampledAt: now.Add(-5 * time.Minute)},
+		{GroupID: "g1", TagID: "t2", Name: "press", ValueJSON: "1.2", Quality: "good", SampledAt: now.Add(-2 * time.Minute)},
+	}); err != nil {
+		t.Fatalf("InsertHistory: %v", err)
+	}
+
+	h := NewHistoryHandler(st)
+	r := gin.New()
+	r.GET("/api/v1/groups/:id/history", h.ListByGroup)
+	r.GET("/api/v1/groups/:id/history/export", h.ExportByGroup)
+
+	// tagId + quality + from/to filter
+	url := "/api/v1/groups/g1/history?tagId=t1&quality=good&from=" + now.Add(-15*time.Minute).Format(time.RFC3339) + "&to=" + now.Add(-8*time.Minute).Format(time.RFC3339)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, url, nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("filtered history code = %d", w.Code)
+	}
+	var body struct {
+		Items []core.HistorySample `json:"items"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(body.Items) != 1 || body.Items[0].Value != 22.5 {
+		t.Fatalf("unexpected filtered items: %+v", body.Items)
+	}
+
+	// CSV export
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/groups/g1/history/export?format=csv&tagId=t1&quality=bad", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("csv export code = %d", w.Code)
+	}
+	if ct := w.Header().Get("Content-Type"); ct != "text/csv; charset=utf-8" {
+		t.Fatalf("unexpected csv content-type: %q", ct)
+	}
+	if got := w.Body.String(); got == "" || got[:9] != "sampledAt" {
+		t.Fatalf("unexpected csv body: %q", got)
+	}
+
+	// JSON export
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/groups/g1/history/export?format=json&tagId=t2", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("json export code = %d", w.Code)
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode json export: %v", err)
+	}
+	if len(body.Items) != 1 || body.Items[0].Name != "press" {
+		t.Fatalf("unexpected json export items: %+v", body.Items)
+	}
+
+	// Bad format
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/groups/g1/history/export?format=xml", nil))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("unsupported format code = %d, want 400", w.Code)
+	}
+}

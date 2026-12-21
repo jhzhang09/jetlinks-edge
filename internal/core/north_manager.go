@@ -508,3 +508,128 @@ func queueFileForApp(dir, id string) (path, legacy string) {
 	}
 	return path, legacy
 }
+
+// InspectNorthAppQueue 返回指定北向应用的内存与磁盘队列快照（支持已停用的离线队列文件只读探测）。
+func (r *Runner) InspectNorthAppQueue(ctx context.Context, appID string, limit int) (*NorthQueueSnapshot, error) {
+	app, err := r.store.GetNorthApp(ctx, appID)
+	if err != nil {
+		return nil, err
+	}
+	if app == nil {
+		return nil, nil
+	}
+	r.mu.RLock()
+	nr := r.northApps[appID]
+	r.mu.RUnlock()
+	if nr != nil {
+		if q, ok := nr.handler.(*queuedNorth); ok {
+			snap := q.InspectQueue(appID, limit)
+			return &snap, nil
+		}
+	}
+
+	snap := NorthQueueSnapshot{
+		AppID:       appID,
+		Running:     nr != nil && nr.handler != nil,
+		Connected:   nr != nil && northConnected(nr.handler),
+		DiskEnabled: r.queueDir != "",
+		Items:       []NorthQueueItem{},
+	}
+	if r.queueDir == "" {
+		return &snap, nil
+	}
+	dbPath, _ := queueFileForApp(r.queueDir, appID)
+	if info, statErr := os.Stat(dbPath); statErr != nil || info.IsDir() {
+		return &snap, nil
+	}
+	dq, openErr := OpenDiskQueue(dbPath, r.maxQueueBytes)
+	if openErr != nil {
+		return nil, openErr
+	}
+	defer func() { _ = dq.Close() }()
+	sum := dq.Summary()
+	snap.DiskDepth = sum.Depth
+	snap.DiskBytes = sum.Bytes
+	snap.OldestAt = sum.OldestAt
+	snap.NewestAt = sum.NewestAt
+	if limit <= 0 {
+		limit = 20
+	} else if limit > 100 {
+		limit = 100
+	}
+	if records, peekErr := dq.PeekBatch(limit); peekErr == nil {
+		for _, rec := range records {
+			snap.Items = append(snap.Items, NorthQueueItem{
+				ID:        rec.ID,
+				GroupID:   rec.Message.GroupID,
+				ProductID: rec.Message.ProductID,
+				DeviceID:  rec.Message.DeviceID,
+				Type:      rec.Message.Type,
+				SizeBytes: rec.SizeBytes,
+				CreatedAt: rec.CreatedAt,
+				Timestamp: rec.Message.Timestamp,
+			})
+		}
+	}
+	return &snap, nil
+}
+
+// FlushNorthAppQueue 触发运行中北向应用的磁盘队列立即补发重放。
+func (r *Runner) FlushNorthAppQueue(ctx context.Context, appID string) (*NorthQueueFlushResult, error) {
+	app, err := r.store.GetNorthApp(ctx, appID)
+	if err != nil {
+		return nil, err
+	}
+	if app == nil {
+		return nil, nil
+	}
+	r.mu.RLock()
+	nr := r.northApps[appID]
+	r.mu.RUnlock()
+	if nr == nil || nr.handler == nil {
+		return nil, fmt.Errorf("north app %s is not running", appID)
+	}
+	q, ok := nr.handler.(*queuedNorth)
+	if !ok {
+		return &NorthQueueFlushResult{Connected: northConnected(nr.handler)}, nil
+	}
+	res, err := q.FlushQueue(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// ClearNorthAppQueue 清空指定北向应用的持久化磁盘队列（支持运行中或已停用实例）。
+func (r *Runner) ClearNorthAppQueue(ctx context.Context, appID string) (int64, bool, error) {
+	app, err := r.store.GetNorthApp(ctx, appID)
+	if err != nil {
+		return 0, false, err
+	}
+	if app == nil {
+		return 0, false, nil
+	}
+	r.mu.RLock()
+	nr := r.northApps[appID]
+	r.mu.RUnlock()
+	if nr != nil {
+		if q, ok := nr.handler.(*queuedNorth); ok {
+			n, cErr := q.ClearQueue()
+			return n, true, cErr
+		}
+	}
+	if r.queueDir == "" {
+		return 0, true, nil
+	}
+	dbPath, _ := queueFileForApp(r.queueDir, appID)
+	if info, statErr := os.Stat(dbPath); statErr != nil || info.IsDir() {
+		return 0, true, nil
+	}
+	dq, openErr := OpenDiskQueue(dbPath, r.maxQueueBytes)
+	if openErr != nil {
+		return 0, true, openErr
+	}
+	defer func() { _ = dq.Close() }()
+	n, cErr := dq.Clear()
+	return n, true, cErr
+}

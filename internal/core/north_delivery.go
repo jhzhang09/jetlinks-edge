@@ -13,7 +13,51 @@ const (
 	northDeliveryAttempts       = 5
 	northDeliveryAttemptTimeout = 10 * time.Second
 	northDefaultReplayInterval  = 2 * time.Second
+	northManualFlushBatchLimit  = 100
 )
+
+// NorthQueueItem 表示磁盘队列中的一条待补发消息预览。
+type NorthQueueItem struct {
+	ID        int64     `json:"id"`
+	GroupID   string    `json:"groupId"`
+	ProductID string    `json:"productId,omitempty"`
+	DeviceID  string    `json:"deviceId,omitempty"`
+	Type      string    `json:"type"`
+	SizeBytes int64     `json:"sizeBytes"`
+	CreatedAt time.Time `json:"createdAt"`
+	Timestamp time.Time `json:"timestamp"`
+}
+
+// NorthQueueSnapshot 描述北向应用内存与磁盘队列的实时快照。
+type NorthQueueSnapshot struct {
+	AppID           string           `json:"appId"`
+	Running         bool             `json:"running"`
+	Connected       bool             `json:"connected"`
+	DiskEnabled     bool             `json:"diskEnabled"`
+	DiskDepth       int64            `json:"diskDepth"`
+	DiskBytes       int64            `json:"diskBytes"`
+	MemoryQueued    int64            `json:"memoryQueued"`
+	Enqueued        int64            `json:"enqueued"`
+	Delivered       int64            `json:"delivered"`
+	Failed          int64            `json:"failed"`
+	Dropped         int64            `json:"dropped"`
+	DiskSpilled     int64            `json:"diskSpilled"`
+	DiskReplayed    int64            `json:"diskReplayed"`
+	OldestAt        *time.Time       `json:"oldestAt,omitempty"`
+	NewestAt        *time.Time       `json:"newestAt,omitempty"`
+	Items           []NorthQueueItem `json:"items"`
+}
+
+// NorthQueueFlushResult 描述一次手动触发补发重放的执行结果。
+type NorthQueueFlushResult struct {
+	Replayed  int64 `json:"replayed"`
+	Remaining int64 `json:"remaining"`
+	Connected bool  `json:"connected"`
+}
+
+type queueFlushReq struct {
+	reply chan NorthQueueFlushResult
+}
 
 // queuedNorth 为每个北向应用提供独立、有界、可重试的投递队列。
 // 磁盘只由唯一的消费者按出队顺序写入，避免实时消息越过尚未发送的积压。
@@ -23,7 +67,9 @@ type queuedNorth struct {
 	ctx            context.Context
 	cancel         context.CancelFunc
 	queue          chan NorthMessage
+	flushCh        chan queueFlushReq
 	disk           *DiskQueue
+	diskMu         sync.RWMutex
 	replayInterval time.Duration
 	wg             sync.WaitGroup
 
@@ -57,6 +103,7 @@ func newQueuedNorthWithDisk(parent context.Context, target NorthMessageHandler, 
 		ctx:            ctx,
 		cancel:         cancel,
 		queue:          make(chan NorthMessage, northDeliveryQueueSize),
+		flushCh:        make(chan queueFlushReq, 1),
 		disk:           disk,
 		replayInterval: replayInterval,
 		started:        true,
@@ -74,8 +121,16 @@ func newBufferedQueuedNorth(parent context.Context, target NorthMessageHandler) 
 		ctx:            ctx,
 		cancel:         cancel,
 		queue:          make(chan NorthMessage, northDeliveryQueueSize),
+		flushCh:        make(chan queueFlushReq, 1),
 		replayInterval: northDefaultReplayInterval,
 	}
+}
+
+func (q *queuedNorth) getDisk() *DiskQueue {
+	q.diskMu.RLock()
+	d := q.disk
+	q.diskMu.RUnlock()
+	return d
 }
 
 // SetHandover 在关闭后把仍打到旧队列的上报转给新队列。
@@ -104,7 +159,9 @@ func (q *queuedNorth) startDelivery(disk *DiskQueue) {
 		}
 		return
 	}
+	q.diskMu.Lock()
 	q.disk = disk
+	q.diskMu.Unlock()
 	if q.started {
 		return
 	}
@@ -138,6 +195,32 @@ func (q *queuedNorth) OnMessage(ctx context.Context, message NorthMessage) error
 	}
 }
 
+func (q *queuedNorth) handleFlush(req queueFlushReq) {
+	var replayed int64
+	disk := q.getDisk()
+	connected := northConnected(q.target)
+	if disk != nil && connected {
+		for i := 0; i < northManualFlushBatchLimit; i++ {
+			if q.ctx.Err() != nil || disk.Depth() == 0 || !northConnected(q.target) {
+				break
+			}
+			if !q.replayOne() {
+				break
+			}
+			replayed++
+		}
+	}
+	var remaining int64
+	if disk != nil {
+		remaining = disk.Depth()
+	}
+	req.reply <- NorthQueueFlushResult{
+		Replayed:  replayed,
+		Remaining: remaining,
+		Connected: northConnected(q.target),
+	}
+}
+
 func (q *queuedNorth) run() {
 	defer q.wg.Done()
 	for {
@@ -145,7 +228,14 @@ func (q *queuedNorth) run() {
 			q.spillChannel()
 			return
 		}
-		if q.disk != nil && q.disk.Depth() > 0 && northConnected(q.target) {
+		select {
+		case req := <-q.flushCh:
+			q.handleFlush(req)
+			continue
+		default:
+		}
+		disk := q.getDisk()
+		if disk != nil && disk.Depth() > 0 && northConnected(q.target) {
 			if q.replayOne() {
 				continue
 			}
@@ -160,7 +250,7 @@ func (q *queuedNorth) run() {
 			}
 			continue
 		}
-		if q.disk != nil && !northConnected(q.target) {
+		if disk != nil && !northConnected(q.target) {
 			q.spillChannel()
 			if !q.waitForMessageOrInterval() {
 				q.spillChannel()
@@ -172,6 +262,8 @@ func (q *queuedNorth) run() {
 		case <-q.ctx.Done():
 			q.spillChannel()
 			return
+		case req := <-q.flushCh:
+			q.handleFlush(req)
 		case message := <-q.queue:
 			q.deliverLive(message)
 		}
@@ -184,6 +276,9 @@ func (q *queuedNorth) waitForMessageOrInterval() bool {
 	select {
 	case <-q.ctx.Done():
 		return false
+	case req := <-q.flushCh:
+		q.handleFlush(req)
+		return true
 	case message := <-q.queue:
 		q.spillOne(message)
 		return true
@@ -193,7 +288,8 @@ func (q *queuedNorth) waitForMessageOrInterval() bool {
 }
 
 func (q *queuedNorth) deliverLive(message NorthMessage) {
-	if q.disk != nil && !northConnected(q.target) {
+	disk := q.getDisk()
+	if disk != nil && !northConnected(q.target) {
 		q.spillOne(message)
 		return
 	}
@@ -214,12 +310,12 @@ func (q *queuedNorth) deliverLive(message NorthMessage) {
 			q.spillOne(message)
 			return
 		}
-		if q.disk != nil && !northConnected(q.target) {
+		if disk != nil && !northConnected(q.target) {
 			q.spillOne(message)
 			return
 		}
 		if attempt == northDeliveryAttempts {
-			if q.disk != nil {
+			if disk != nil {
 				q.spillOne(message)
 				return
 			}
@@ -237,10 +333,11 @@ func (q *queuedNorth) deliverLive(message NorthMessage) {
 }
 
 func (q *queuedNorth) replayOne() bool {
-	if q.disk == nil {
+	disk := q.getDisk()
+	if disk == nil {
 		return false
 	}
-	batch, err := q.disk.PeekBatch(1)
+	batch, err := disk.PeekBatch(1)
 	if err != nil || len(batch) == 0 {
 		return err == nil
 	}
@@ -254,7 +351,7 @@ func (q *queuedNorth) replayOne() bool {
 	if err != nil {
 		return false
 	}
-	if err := q.disk.Ack([]int64{rec.ID}); err != nil {
+	if err := disk.Ack([]int64{rec.ID}); err != nil {
 		return false
 	}
 	q.delivered.Add(1)
@@ -263,13 +360,14 @@ func (q *queuedNorth) replayOne() bool {
 }
 
 func (q *queuedNorth) spillOne(message NorthMessage) {
-	if q.disk == nil {
+	disk := q.getDisk()
+	if disk == nil {
 		if q.ctx.Err() == nil {
 			q.failed.Add(1)
 		}
 		return
 	}
-	if err := q.disk.Enqueue(message); err != nil {
+	if err := disk.Enqueue(message); err != nil {
 		q.failed.Add(1)
 		return
 	}
@@ -293,9 +391,86 @@ func (q *queuedNorth) wait(delay time.Duration) bool {
 	select {
 	case <-q.ctx.Done():
 		return false
+	case req := <-q.flushCh:
+		q.handleFlush(req)
+		return true
 	case <-timer.C:
 		return true
 	}
+}
+
+func (q *queuedNorth) InspectQueue(appID string, limit int) NorthQueueSnapshot {
+	if limit <= 0 {
+		limit = 20
+	} else if limit > 100 {
+		limit = 100
+	}
+	snap := NorthQueueSnapshot{
+		AppID:        appID,
+		Running:      true,
+		Connected:    northConnected(q.target),
+		MemoryQueued: int64(len(q.queue)),
+		Enqueued:     q.enqueued.Load(),
+		Delivered:    q.delivered.Load(),
+		Failed:       q.failed.Load(),
+		Dropped:      q.dropped.Load(),
+		DiskSpilled:  q.diskSpilled.Load(),
+		DiskReplayed: q.diskReplayed.Load(),
+		Items:        []NorthQueueItem{},
+	}
+	disk := q.getDisk()
+	if disk == nil {
+		return snap
+	}
+	snap.DiskEnabled = true
+	sum := disk.Summary()
+	snap.DiskDepth = sum.Depth
+	snap.DiskBytes = sum.Bytes
+	snap.OldestAt = sum.OldestAt
+	snap.NewestAt = sum.NewestAt
+	if records, err := disk.PeekBatch(limit); err == nil {
+		snap.Items = make([]NorthQueueItem, 0, len(records))
+		for _, rec := range records {
+			snap.Items = append(snap.Items, NorthQueueItem{
+				ID:        rec.ID,
+				GroupID:   rec.Message.GroupID,
+				ProductID: rec.Message.ProductID,
+				DeviceID:  rec.Message.DeviceID,
+				Type:      rec.Message.Type,
+				SizeBytes: rec.SizeBytes,
+				CreatedAt: rec.CreatedAt,
+				Timestamp: rec.Message.Timestamp,
+			})
+		}
+	}
+	return snap
+}
+
+func (q *queuedNorth) FlushQueue(ctx context.Context) (NorthQueueFlushResult, error) {
+	req := queueFlushReq{reply: make(chan NorthQueueFlushResult, 1)}
+	select {
+	case <-ctx.Done():
+		return NorthQueueFlushResult{}, ctx.Err()
+	case <-q.ctx.Done():
+		return NorthQueueFlushResult{}, q.ctx.Err()
+	case q.flushCh <- req:
+	}
+	select {
+	case <-ctx.Done():
+		return NorthQueueFlushResult{}, ctx.Err()
+	case <-q.ctx.Done():
+		return NorthQueueFlushResult{}, q.ctx.Err()
+	case res := <-req.reply:
+		return res, nil
+	}
+}
+
+func (q *queuedNorth) ClearQueue() (int64, error) {
+	disk := q.getDisk()
+	if disk == nil {
+		return 0, nil
+	}
+	return disk.Clear()
 }
 
 func (q *queuedNorth) Close() error {
@@ -314,8 +489,8 @@ func (q *queuedNorth) Close() error {
 	if lifecycle, ok := q.target.(NorthLifecycle); ok {
 		closeErr = lifecycle.Close()
 	}
-	if q.disk != nil {
-		if err := q.disk.Close(); err != nil && closeErr == nil {
+	if disk := q.getDisk(); disk != nil {
+		if err := disk.Close(); err != nil && closeErr == nil {
 			closeErr = err
 		}
 	}
@@ -338,8 +513,8 @@ func (q *queuedNorth) State() *NorthState {
 	state.Stats["deliveryFailed"] = q.failed.Load()
 	state.Stats["deliveryDropped"] = q.dropped.Load()
 	state.Stats["deliveryQueued"] = int64(len(q.queue))
-	if q.disk != nil {
-		depth, bytes := q.disk.Stats()
+	if disk := q.getDisk(); disk != nil {
+		depth, bytes := disk.Stats()
 		state.Stats["queueDepth"] = depth
 		state.Stats["queueBytes"] = bytes
 		state.Stats["diskSpilled"] = q.diskSpilled.Load()

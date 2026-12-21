@@ -21,18 +21,21 @@ import {
   saveGroupAsTemplate,
   testConnection,
   listHistory,
+  downloadExportHistory,
   listNorthApps,
   type ExtensionDescriptor,
   type Group,
   type Tag,
   type ImportTagsResult,
   type SampleBatch,
-  type HistorySample
+  type HistorySample,
+  type HistoryQuery
 } from '@/api'
 import { useI18n } from '@/i18n'
 import { formatGoDateTime, formatGoTime } from '@/utils/time'
 import { apiErrorMessage } from '@/utils/error'
 import DynamicConfigForm from '@/components/DynamicConfigForm.vue'
+import HistoryTrendChart from '@/components/HistoryTrendChart.vue'
 
 const { t } = useI18n()
 const route = useRoute(); const router = useRouter(); const msg = useMessage(); const dialog = useDialog()
@@ -368,6 +371,10 @@ watch(groupId, () => {
   liveValues.value = {}
   historyRows.value = []
   historyLoaded.value = false
+  historyTagId.value = ''
+  historyRange.value = '1h'
+  historyQuality.value = ''
+  historyLimit.value = 200
   commission.value = { conn: '', read: '', north: '' }
   writeTarget.value = null
   writeValue.value = ''
@@ -573,6 +580,82 @@ async function onRead(id: string) {
 const commission = ref({ conn: '', read: '', north: '' })
 const historyRows = ref<HistorySample[]>([])
 const historyLoaded = ref(false)
+const historyLoading = ref(false)
+const historyExporting = ref(false)
+const historyTagId = ref('')
+const historyRange = ref<'15m' | '1h' | '6h' | '24h' | 'all'>('1h')
+const historyQuality = ref('')
+const historyLimit = ref(200)
+
+const historyTagOptions = computed(() => [
+  { label: t('history.all_tags'), value: '' },
+  ...tags.value.map(item => ({ label: item.name, value: item.id }))
+])
+
+const historyRangeOptions = computed(() => [
+  { label: t('history.range_15m'), value: '15m' },
+  { label: t('history.range_1h'), value: '1h' },
+  { label: t('history.range_6h'), value: '6h' },
+  { label: t('history.range_24h'), value: '24h' },
+  { label: t('history.range_all'), value: 'all' }
+])
+
+const historyQualityOptions = computed(() => [
+  { label: t('history.quality_all'), value: '' },
+  { label: t('tags.quality_good'), value: 'good' },
+  { label: t('tags.quality_bad'), value: 'bad' }
+])
+
+const historyLimitOptions = [
+  { label: '200', value: 200 },
+  { label: '500', value: 500 },
+  { label: '1000', value: 1000 }
+]
+
+const showHistoryTrend = computed(() => {
+  if (!historyRows.value.length) return false
+  if (historyTagId.value) return true
+  const uniqueTags = new Set(historyRows.value.map(item => item.tagId || item.name))
+  return uniqueTags.size === 1
+})
+
+const historyCols = computed(() => [
+  { title: t('tags.tag_name'), key: 'name', width: 160, render: (row: HistorySample) => h('span', { style: 'color:var(--cyan);font-weight:600;font-size:12px' }, row.name) },
+  { title: t('tags.val'), key: 'value', minWidth: 140, render: (row: HistorySample) => h('code', { class: 'ops-mono' }, JSON.stringify(row.value)) },
+  {
+    title: t('tags.quality'),
+    key: 'quality',
+    width: 220,
+    render: (row: HistorySample) => {
+      const children: any[] = [h('span', { class: `ops-state ${row.quality === 'good' ? 'live' : 'err'}` }, qTag(row.quality))]
+      if (row.error) children.push(h('div', { class: 'ops-live-error', title: row.error }, row.error))
+      return h('div', { class: 'ops-live-cell' }, children)
+    }
+  },
+  {
+    title: t('tags.col_update_time'),
+    key: 'sampledAt',
+    width: 190,
+    render: (row: HistorySample) => h('code', { class: 'ops-mono', style: 'color:var(--muted);font-size:11px;' }, formatGoDateTime(row.sampledAt))
+  }
+])
+
+function buildHistoryQuery(limitOverride?: number): HistoryQuery {
+  const query: HistoryQuery = {
+    limit: limitOverride ?? historyLimit.value
+  }
+  if (historyTagId.value) query.tagId = historyTagId.value
+  if (historyQuality.value) query.quality = historyQuality.value
+  const rangeMs: Record<string, number> = {
+    '15m': 15 * 60 * 1000,
+    '1h': 60 * 60 * 1000,
+    '6h': 6 * 60 * 60 * 1000,
+    '24h': 24 * 60 * 60 * 1000
+  }
+  const span = rangeMs[historyRange.value]
+  if (span) query.from = new Date(Date.now() - span).toISOString()
+  return query
+}
 
 function openTrace() {
   const connectionId = group.value?.connectionId
@@ -637,12 +720,26 @@ async function stepNorth() {
 }
 
 async function loadHistory() {
+  historyLoading.value = true
   try {
-    const result = await listHistory(groupId.value, 100)
+    const result = await listHistory(groupId.value, buildHistoryQuery())
     historyRows.value = result.items || []
     historyLoaded.value = true
   } catch (err: any) {
     msg.error(apiErrorMessage(err, t('common.load_failed')))
+  } finally {
+    historyLoading.value = false
+  }
+}
+
+async function onExportHistory(format: 'csv' | 'json') {
+  historyExporting.value = true
+  try {
+    await downloadExportHistory(groupId.value, buildHistoryQuery(2000), format)
+  } catch (err: any) {
+    msg.error(apiErrorMessage(err, t('common.load_failed')))
+  } finally {
+    historyExporting.value = false
   }
 }
 const writeValue = ref(''); const writeTarget = ref<string | null>(null)
@@ -828,27 +925,36 @@ const cols = computed(() => {
     <section class="ops-panel history-panel">
       <header class="ops-panel-header">
         <h2 class="ops-panel-title">{{ t('history.title') }}</h2>
-        <button class="ops-button" @click="loadHistory">{{ t('history.load') }}</button>
+        <div class="history-actions">
+          <button class="ops-button" :disabled="historyExporting" @click="onExportHistory('csv')">{{ t('history.export_csv') }}</button>
+          <button class="ops-button" :disabled="historyExporting" @click="onExportHistory('json')">{{ t('history.export_json') }}</button>
+          <button class="ops-button primary" :disabled="historyLoading" @click="loadHistory">{{ t('history.query') }}</button>
+        </div>
       </header>
       <div class="ops-panel-body">
         <p class="ops-subtitle history-hint">{{ t('history.hint') }}</p>
-        <table v-if="historyRows.length" class="ops-table">
-          <thead><tr><th>{{ t('tags.tag_name') }}</th><th>{{ t('tags.val') }}</th><th>{{ t('tags.quality') }}</th><th>{{ t('tags.col_update_time') }}</th></tr></thead>
-          <tbody>
-            <tr v-for="row in historyRows" :key="row.id">
-              <td>{{ row.name }}</td>
-              <td><code>{{ JSON.stringify(row.value) }}</code></td>
-              <td>
-                <div class="ops-live-cell">
-                  <span :class="`ops-state ${row.quality === 'good' ? 'live' : 'err'}`">{{ qTag(row.quality) }}</span>
-                  <div v-if="row.error" class="ops-live-error">{{ row.error }}</div>
-                </div>
-              </td>
-              <td>{{ formatGoDateTime(row.sampledAt) }}</td>
-            </tr>
-          </tbody>
-        </table>
-        <div v-else-if="historyLoaded" class="small-empty">{{ t('history.empty') }}</div>
+        <div class="history-filter-bar">
+          <n-select v-model:value="historyTagId" :options="historyTagOptions" size="small" :placeholder="t('history.filter_tag')" style="width: 190px;" filterable />
+          <n-select v-model:value="historyRange" :options="historyRangeOptions" size="small" :placeholder="t('history.filter_range')" style="width: 140px;" />
+          <n-select v-model:value="historyQuality" :options="historyQualityOptions" size="small" :placeholder="t('history.filter_quality')" style="width: 130px;" />
+          <n-select v-model:value="historyLimit" :options="historyLimitOptions" size="small" :placeholder="t('history.filter_limit')" style="width: 100px;" />
+          <span v-if="historyLoaded" class="ops-panel-meta">{{ t('common.items_total').replace('{count}', String(historyRows.length)) }}</span>
+        </div>
+        <HistoryTrendChart v-if="showHistoryTrend" :samples="historyRows" />
+        <p v-else-if="historyRows.length" class="history-trend-note">{{ t('history.trend_hint_select') }}</p>
+        <n-spin :show="historyLoading">
+          <div v-if="historyRows.length" class="ops-table-card">
+            <n-data-table
+              :columns="historyCols"
+              :data="historyRows"
+              :bordered="false"
+              :pagination="historyRows.length > 20 ? { pageSize: 20 } : false"
+              size="small"
+              :scroll-x="720"
+            />
+          </div>
+          <div v-else-if="historyLoaded" class="small-empty">{{ t('history.empty') }}</div>
+        </n-spin>
       </div>
     </section>
 
@@ -988,6 +1094,9 @@ const cols = computed(() => {
 .commission-steps > div { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
 .commission-steps span { color: var(--muted); font-size: 13px; }
 .history-hint { margin: 0 0 10px; }
+.history-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.history-filter-bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+.history-trend-note { margin: 0 0 10px; font-size: 12px; color: var(--dim); }
 .tag-search { flex: 1 1 220px; max-width: 340px; }
 .tag-bad-toggle { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
 .ops-actions { flex-wrap: wrap; }

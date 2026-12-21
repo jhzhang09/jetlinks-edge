@@ -2,6 +2,27 @@
 
 All notable engineering milestones and architectural upgrades on top of baseline tag `v0.5.1-baseline` (`10b97f0`).
 
+## Phase 4 — Plugin SDK, Practical v2 Plugins, History Trends, DiskQueue Ops & Build Optimization
+
+### Plugin SDK & External Plugins
+- **Standalone Go Plugin SDK (`pkg/pluginsdk`)**: Added zero-dependency v2 multiplexed NDJSON stdio RPC SDK (`ServeDriver`/`ServeDriverIO`, `ServeNorth`/`ServeNorthIO`, `HostCaller`, optional `TagWriter`, `BatchTagWriter`, `TagValidator`, `GroupSyncer`, `NodeBrowser`, `FunctionInvoker`, `BindingAware`).
+- **Two Practical v2 Plugins**: Added `cmd/plugins/north-webhook` (HTTP/HTTPS Webhook with HMAC-SHA256 `X-JetLinks-Signature`, custom headers, retries skipping 4xx except 429, binding `urlOverride`/`eventName`) and `cmd/plugins/south-simulator` (waveform simulator supporting `sine`/`ramp`/`square`/`random`/`constant`, `ro` write rejection, virtual node browse, subscribe push loop).
+- **Build & E2E**: Added `make plugins` target generating binaries and manifests into gitignored `plugins/`, subprocess E2E test (`internal/externalplugin/plugins_e2e_test.go`), and updated `plugins/README.md` and `docs/external-plugins.md`.
+
+### Local History Trend Analysis & Export
+- Added `HistoryFilter` (`internal/core/history.go`), `QueryHistory` (`internal/store/history.go`), filtered `GET /api/v1/groups/:id/history`, and `GET /api/v1/groups/:id/history/export?format=csv|json`.
+- Added theme-aware `HistoryTrendChart.vue` canvas chart (numeric `min`/`max`/`avg`/`count`, bad-quality markers, crosshair tooltip) and upgraded the Local History panel in `GroupDetailView.vue` with tag/time-range/quality/limit filters, CSV/JSON export, and paginated `n-data-table`.
+
+### DiskQueue Operations Inspector & Control
+- Added `DiskQueue.Summary()` and `DiskQueue.Clear()` (`internal/core/disk_queue.go`), single-consumer-safe `InspectQueue`/`FlushQueue`/`ClearQueue` (`internal/core/north_delivery.go`), and `NorthManager` wrappers avoiding empty queue file creation for offline apps.
+- Added `GET /api/v1/north-apps/:id/queue`, admin `POST /api/v1/north-apps/:id/queue/flush`, and admin `DELETE /api/v1/north-apps/:id/queue`, and fixed `jetlinks_edge_north_queue_bytes` in Prometheus `/metrics`.
+- Fixed queue stat key mappings in `NorthboundView.vue` and `DashboardView.vue`, and added a Queue Inspector modal in `NorthboundView.vue` with KPI strip, manual flush, confirmed clear, and pending message preview.
+
+### Frontend Build
+- Configured `build.rolldownOptions.output.codeSplitting` in `web/vite.config.ts` to split `naive-ui` and `vue-vendor` chunks cleanly.
+
+---
+
 ## Phase 3 — Edge Capabilities, Observability, Templates, Alarms, Rules & Web UI
 
 ### Backend

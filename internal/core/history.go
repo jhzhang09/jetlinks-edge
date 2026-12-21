@@ -21,6 +21,17 @@ type HistorySample struct {
 	SampledAt time.Time `json:"sampledAt" gorm:"index:idx_hist_group_time,priority:2"`
 }
 
+// HistoryFilter 描述本地历史采样查询与导出条件。
+type HistoryFilter struct {
+	GroupID string
+	TagID   string
+	TagName string
+	Quality string
+	From    time.Time
+	To      time.Time
+	Limit   int
+}
+
 // HistoryStore 保存和查询本地历史采样。
 type HistoryStore interface {
 	InsertHistory(ctx context.Context, rows []HistorySample) error

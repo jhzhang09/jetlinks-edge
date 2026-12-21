@@ -6,6 +6,8 @@
 /bin/
 *.test
 *.out
+/plugins/*
+!/plugins/README.md
 
 # 运行时数据
 /data/

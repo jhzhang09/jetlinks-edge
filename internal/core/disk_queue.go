@@ -244,6 +244,55 @@ func (q *DiskQueue) Ack(ids []int64) error {
 	return deleteIDsLocked(q.db, ids)
 }
 
+// DiskQueueSummary 描述持久化磁盘队列的概要统计与时间范围。
+type DiskQueueSummary struct {
+	Depth    int64
+	Bytes    int64
+	OldestAt *time.Time
+	NewestAt *time.Time
+}
+
+// Summary 返回当前磁盘队列积压条数、总字节数及最旧/最新入队时间。
+func (q *DiskQueue) Summary() DiskQueueSummary {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed || q.db == nil {
+		return DiskQueueSummary{}
+	}
+	var (
+		sum      DiskQueueSummary
+		oldestMs sql.NullInt64
+		newestMs sql.NullInt64
+	)
+	_ = q.db.QueryRow(
+		`SELECT COUNT(*), COALESCE(SUM(size_bytes), 0), MIN(created_at), MAX(created_at) FROM queued_messages`,
+	).Scan(&sum.Depth, &sum.Bytes, &oldestMs, &newestMs)
+	if oldestMs.Valid && oldestMs.Int64 > 0 {
+		t := time.UnixMilli(oldestMs.Int64)
+		sum.OldestAt = &t
+	}
+	if newestMs.Valid && newestMs.Int64 > 0 {
+		t := time.UnixMilli(newestMs.Int64)
+		sum.NewestAt = &t
+	}
+	return sum
+}
+
+// Clear 清空持久化磁盘队列并返回删除的消息条数。
+func (q *DiskQueue) Clear() (int64, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed || q.db == nil {
+		return 0, errors.New("disk queue is closed")
+	}
+	res, err := q.db.Exec(`DELETE FROM queued_messages`)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
 // Stats 返回当前积压消息数和占用字节数。
 func (q *DiskQueue) Stats() (depth int64, totalBytes int64) {
 	q.mu.Lock()

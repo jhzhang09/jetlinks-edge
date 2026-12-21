@@ -24,14 +24,32 @@ func (s *Store) InsertHistory(ctx context.Context, rows []core.HistorySample) er
 	return s.db.WithContext(ctx).CreateInBatches(rows, 100).Error
 }
 
-// ListHistory 按采集组返回最近的采样，并还原 JSON 值。
-func (s *Store) ListHistory(ctx context.Context, groupID string, since time.Time, limit int) ([]core.HistorySample, error) {
-	if limit <= 0 || limit > 500 {
+// QueryHistory 按过滤条件返回采集组的历史采样，并还原 JSON 值。
+func (s *Store) QueryHistory(ctx context.Context, filter core.HistoryFilter) ([]core.HistorySample, error) {
+	limit := filter.Limit
+	if limit <= 0 {
 		limit = 200
+	} else if limit > 2000 {
+		limit = 2000
 	}
-	q := s.db.WithContext(ctx).Where("group_id = ?", groupID)
-	if !since.IsZero() {
-		q = q.Where("sampled_at >= ?", since)
+	q := s.db.WithContext(ctx).Model(&core.HistorySample{})
+	if gid := strings.TrimSpace(filter.GroupID); gid != "" {
+		q = q.Where("group_id = ?", gid)
+	}
+	if tid := strings.TrimSpace(filter.TagID); tid != "" {
+		q = q.Where("tag_id = ?", tid)
+	}
+	if name := strings.TrimSpace(filter.TagName); name != "" {
+		q = q.Where("name = ?", name)
+	}
+	if qual := strings.ToLower(strings.TrimSpace(filter.Quality)); qual != "" {
+		q = q.Where("quality = ?", qual)
+	}
+	if !filter.From.IsZero() {
+		q = q.Where("sampled_at >= ?", filter.From)
+	}
+	if !filter.To.IsZero() {
+		q = q.Where("sampled_at <= ?", filter.To)
 	}
 	var rows []core.HistorySample
 	if err := q.Order("sampled_at desc").Limit(limit).Find(&rows).Error; err != nil {
@@ -47,6 +65,15 @@ func (s *Store) ListHistory(ctx context.Context, groupID string, since time.Time
 		}
 	}
 	return rows, nil
+}
+
+// ListHistory 按采集组返回最近的采样，并还原 JSON 值。
+func (s *Store) ListHistory(ctx context.Context, groupID string, since time.Time, limit int) ([]core.HistorySample, error) {
+	return s.QueryHistory(ctx, core.HistoryFilter{
+		GroupID: groupID,
+		From:    since,
+		Limit:   limit,
+	})
 }
 
 // PruneHistory 删除保留期之前的采样。

@@ -128,6 +128,60 @@ export function reloadNorthApp(id: string) {
   return http.post(`/north-apps/${id}/reload`).then((r: any) => r.data)
 }
 
+export interface NorthQueueItem {
+  id: number
+  groupId: string
+  productId?: string
+  deviceId?: string
+  type: string
+  sizeBytes: number
+  createdAt: string
+  timestamp: string
+}
+
+export interface NorthQueueSnapshot {
+  appId: string
+  running: boolean
+  connected: boolean
+  diskEnabled: boolean
+  diskDepth: number
+  diskBytes: number
+  memoryQueued: number
+  enqueued: number
+  delivered: number
+  failed: number
+  dropped: number
+  diskSpilled: number
+  diskReplayed: number
+  oldestAt?: string
+  newestAt?: string
+  items: NorthQueueItem[]
+}
+
+export interface NorthQueueFlushResult {
+  replayed: number
+  remaining: number
+  connected: boolean
+}
+
+export function getNorthAppQueue(id: string, limit = 50) {
+  return http
+    .get(`/north-apps/${encodeURIComponent(id)}/queue`, { params: { limit } })
+    .then((r: any) => r.data as NorthQueueSnapshot)
+}
+
+export function flushNorthAppQueue(id: string) {
+  return http
+    .post(`/north-apps/${encodeURIComponent(id)}/queue/flush`)
+    .then((r: any) => r.data as NorthQueueFlushResult)
+}
+
+export function clearNorthAppQueue(id: string) {
+  return http
+    .delete(`/north-apps/${encodeURIComponent(id)}/queue`)
+    .then((r: any) => r.data as { appId: string; deleted: number })
+}
+
 // ===== Connections =====
 export interface Connection {
   id: string
@@ -259,8 +313,56 @@ export interface HistorySample {
   sampledAt: string
 }
 
-export function listHistory(groupId: string, limit = 100) {
-  return http.get(`/groups/${groupId}/history`, { params: { limit } }).then((r: any) => r.data as { items: HistorySample[] })
+export interface HistoryQuery {
+  tagId?: string
+  tagName?: string
+  quality?: string
+  from?: string
+  to?: string
+  limit?: number
+}
+
+function buildHistoryParams(params: number | HistoryQuery = 200) {
+  const query: Record<string, string | number> = {}
+  if (typeof params === 'number') {
+    query.limit = params
+  } else {
+    query.limit = params.limit ?? 200
+    if (params.tagId?.trim()) query.tagId = params.tagId.trim()
+    if (params.tagName?.trim()) query.tagName = params.tagName.trim()
+    if (params.quality?.trim()) query.quality = params.quality.trim()
+    if (params.from?.trim()) query.from = params.from.trim()
+    if (params.to?.trim()) query.to = params.to.trim()
+  }
+  return query
+}
+
+export function listHistory(groupId: string, params: number | HistoryQuery = 200) {
+  return http
+    .get(`/groups/${encodeURIComponent(groupId)}/history`, { params: buildHistoryParams(params) })
+    .then((r: any) => r.data as { items: HistorySample[] })
+}
+
+export async function downloadExportHistory(
+  groupId: string,
+  params: HistoryQuery = {},
+  format: 'csv' | 'json' = 'csv'
+) {
+  const query = buildHistoryParams({ ...params, limit: params.limit ?? 2000 })
+  query.format = format
+  const resp = await http.get(`/groups/${encodeURIComponent(groupId)}/history/export`, {
+    params: query,
+    responseType: 'blob'
+  })
+  const blob = resp.data instanceof Blob ? resp.data : new Blob([resp.data])
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `history-${groupId}.${format}`
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  URL.revokeObjectURL(url)
 }
 
 export interface AuditEntry {

@@ -7,6 +7,7 @@
 #   make lint        运行静态代码检查
 #   make bundle      打包发布包（自包含当前平台）
 #   make bundle-all  打包全平台发布包
+#   make plugins     构建内置示例外部插件（south-simulator / north-webhook）到 plugins/
 #   make clean       清理编译产物
 
 GO ?= go
@@ -17,7 +18,7 @@ BIN := bin/$(APP)
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
-.PHONY: all build run dev web test lint vet bundle bundle-all docker tidy clean \
+.PHONY: all build run dev web plugins test lint vet bundle bundle-all docker tidy clean \
 	bundle-docker bundle-all-docker
 
 all: build
@@ -49,6 +50,15 @@ dev: build
 	./$(BIN) -c config.yaml & \
 	cd web && npm run dev & \
 	wait
+
+# ---- 外部插件 SDK 示例构建 ----
+
+plugins:
+	@mkdir -p plugins
+	CGO_ENABLED=0 $(GO) build -ldflags="$(LDFLAGS)" -o plugins/south-simulator ./cmd/plugins/south-simulator
+	./plugins/south-simulator --print-manifest > plugins/south-simulator.json
+	CGO_ENABLED=0 $(GO) build -ldflags="$(LDFLAGS)" -o plugins/north-webhook ./cmd/plugins/north-webhook
+	./plugins/north-webhook --print-manifest > plugins/north-webhook.json
 
 # ---- 测试与静态检查 ----
 

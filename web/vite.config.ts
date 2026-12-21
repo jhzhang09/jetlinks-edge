@@ -37,6 +37,16 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     emptyOutDir: true,
-    chunkSizeWarningLimit: 1500
+    chunkSizeWarningLimit: 1500,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            { name: 'naive-ui', test: /node_modules[\\/]naive-ui/ },
+            { name: 'vue-vendor', test: /node_modules[\\/](vue|vue-router|pinia|axios)/ }
+          ]
+        }
+      }
+    }
   }
 })

@@ -120,3 +120,74 @@ func assertStoredNorthPassword(t *testing.T, st *store.Store, id string, expecte
 		t.Fatalf("stored password = %v, want %q", password, expected)
 	}
 }
+
+func TestNorthAppQueueInspectAndClear(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	st, err := store.New(config.StorageConfig{
+		Driver: "sqlite",
+		DSN:    "file:north-queue-handler-test?mode=memory&cache=shared",
+	})
+	if err != nil {
+		t.Fatalf("new store: %v", err)
+	}
+	if err := st.Migrate(); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	north := core.NewNorthRegistry()
+	north.RegisterMessageExtension(core.ExtensionDescriptor{
+		Type:    northHandlerTestType,
+		Name:    "Test North",
+		Version: "1.0.0",
+	}, func(context.Context, string, core.NorthAppConfig) (core.NorthMessageHandler, error) {
+		return northHandlerTestApp{}, nil
+	})
+	runner := core.NewRunner(core.NewDriverRegistry(), north, st, core.RunnerOptions{
+		QueueDir:      t.TempDir(),
+		MaxQueueBytes: 1024 * 1024,
+	})
+	if err := runner.Start(context.Background()); err != nil {
+		t.Fatalf("start runner: %v", err)
+	}
+	t.Cleanup(runner.Stop)
+	h := NewNorthAppHandler(runner)
+
+	_ = invokeNorthAppHandler(t, http.MethodPost, "/north-apps", "", `{
+		"id":"north-q1","name":"North Q1","type":"test-north","enabled":true,"config":{}
+	}`, h.Create)
+
+	r := gin.New()
+	r.GET("/api/v1/north-apps/:id/queue", h.InspectQueue)
+	r.POST("/api/v1/north-apps/:id/queue/flush", h.FlushQueue)
+	r.DELETE("/api/v1/north-apps/:id/queue", h.ClearQueue)
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/north-apps/north-q1/queue", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("inspect queue code = %d body=%s", w.Code, w.Body.String())
+	}
+	var snap core.NorthQueueSnapshot
+	if err := json.Unmarshal(w.Body.Bytes(), &snap); err != nil {
+		t.Fatalf("decode snapshot: %v", err)
+	}
+	if !snap.Running || !snap.DiskEnabled || snap.AppID != "north-q1" {
+		t.Fatalf("unexpected snapshot: %+v", snap)
+	}
+
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/north-apps/north-q1/queue/flush", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("flush queue code = %d body=%s", w.Code, w.Body.String())
+	}
+
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodDelete, "/api/v1/north-apps/north-q1/queue", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("clear queue code = %d body=%s", w.Code, w.Body.String())
+	}
+
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/north-apps/missing/queue", nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("missing inspect code = %d, want 404", w.Code)
+	}
+}

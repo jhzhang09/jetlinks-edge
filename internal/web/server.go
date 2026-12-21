@@ -182,6 +182,9 @@ func NewWithOptions(cfg *config.Config, st *store.Store, runner *core.Runner, pl
 			authGroup.PUT("/north-apps/:id", middleware.RequireRole("admin"), northAppH.Update)
 			authGroup.DELETE("/north-apps/:id", middleware.RequireRole("admin"), northAppH.Delete)
 			authGroup.POST("/north-apps/:id/reload", middleware.RequireRole("admin"), northAppH.Reload)
+			authGroup.GET("/north-apps/:id/queue", northAppH.InspectQueue)
+			authGroup.POST("/north-apps/:id/queue/flush", middleware.RequireRole("admin"), northAppH.FlushQueue)
+			authGroup.DELETE("/north-apps/:id/queue", middleware.RequireRole("admin"), northAppH.ClearQueue)
 
 			authGroup.GET("/groups", groupH.List)
 			authGroup.POST("/groups", middleware.RequireRole("admin"), groupH.Create)
@@ -208,6 +211,7 @@ func NewWithOptions(cfg *config.Config, st *store.Store, runner *core.Runner, pl
 			authGroup.POST("/tags/:id/write", middleware.RequireRole("admin"), tagH.Write)
 			authGroup.GET("/groups/:id/values", tagH.LastValues)
 			authGroup.GET("/groups/:id/history", historyH.ListByGroup)
+			authGroup.GET("/groups/:id/history/export", historyH.ExportByGroup)
 			authGroup.GET("/audit", middleware.RequireRole("admin"), auditH.List)
 
 			// 设备模板

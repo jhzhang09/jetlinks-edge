@@ -314,3 +314,54 @@ func TestQueueFileForAppDoesNotCollideLossyIDs(t *testing.T) {
 		t.Fatalf("safe id path=%q warning=%q", safe, warnedSafe)
 	}
 }
+
+func TestDiskQueueSummaryClearAndQueuedNorthFlush(t *testing.T) {
+	dq, err := OpenDiskQueue(filepath.Join(t.TempDir(), "ops.db"), 1024*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dq.Enqueue(NorthMessage{GroupID: "g1", DeviceID: "d1", Type: "property-report", Timestamp: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	if err := dq.Enqueue(NorthMessage{GroupID: "g1", DeviceID: "d2", Type: "property-report", Timestamp: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+
+	target := &toggleFailNorth{online: false, errMsg: context.DeadlineExceeded}
+	q := newQueuedNorthWithDisk(context.Background(), target, dq, 30*time.Second)
+	defer func() { _ = q.Close() }()
+
+	snap := q.InspectQueue("app-1", 10)
+	if !snap.DiskEnabled || snap.DiskDepth != 2 || snap.OldestAt == nil || snap.NewestAt == nil || len(snap.Items) != 2 {
+		t.Fatalf("unexpected queue snapshot: %+v", snap)
+	}
+	if snap.Items[0].DeviceID != "d1" || snap.Items[1].DeviceID != "d2" {
+		t.Fatalf("unexpected preview order: %+v", snap.Items)
+	}
+
+	// Bring online and manually flush immediately (without waiting for 30s replay interval).
+	target.setOnline(true)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	start := time.Now()
+	res, err := q.FlushQueue(ctx)
+	if err != nil {
+		t.Fatalf("FlushQueue: %v", err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("FlushQueue waited too long (%v), expected immediate wake", time.Since(start))
+	}
+	if !res.Connected || res.Remaining != 0 || q.diskReplayed.Load() != 2 || dq.Depth() != 0 {
+		t.Fatalf("unexpected flush result: %+v diskReplayed=%d depth=%d", res, q.diskReplayed.Load(), dq.Depth())
+	}
+
+	// Enqueue one more message and clear directly.
+	if err := dq.Enqueue(NorthMessage{GroupID: "g1", DeviceID: "d3", Type: "property-report"}); err != nil {
+		t.Fatal(err)
+	}
+	cleared, err := q.ClearQueue()
+	if err != nil || cleared != 1 || dq.Depth() != 0 {
+		t.Fatalf("ClearQueue got (%d, %v), depth=%d", cleared, err, dq.Depth())
+	}
+}

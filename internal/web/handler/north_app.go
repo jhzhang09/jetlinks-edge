@@ -3,6 +3,7 @@ package handler
 import (
 	"fmt"
 	"net/http"
+	"strconv"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -202,4 +203,50 @@ func (h *NorthAppHandler) Reload(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"id": id, "reloaded": true})
+}
+
+// InspectQueue 返回北向应用的内存与磁盘队列状态及待发消息预览。
+func (h *NorthAppHandler) InspectQueue(c *gin.Context) {
+	id := c.Param("id")
+	limit, _ := strconv.Atoi(c.Query("limit"))
+	snap, err := h.runner.InspectNorthAppQueue(c.Request.Context(), id, limit)
+	if err != nil {
+		errResp(c, http.StatusInternalServerError, err)
+		return
+	}
+	if snap == nil {
+		errResp(c, http.StatusNotFound, errNotFound)
+		return
+	}
+	c.JSON(http.StatusOK, snap)
+}
+
+// FlushQueue 触发运行中北向应用立即尝试补发重放磁盘队列中的积压消息。
+func (h *NorthAppHandler) FlushQueue(c *gin.Context) {
+	id := c.Param("id")
+	res, err := h.runner.FlushNorthAppQueue(c.Request.Context(), id)
+	if err != nil {
+		errResp(c, http.StatusBadRequest, err)
+		return
+	}
+	if res == nil {
+		errResp(c, http.StatusNotFound, errNotFound)
+		return
+	}
+	c.JSON(http.StatusOK, res)
+}
+
+// ClearQueue 清空指定北向应用的持久化磁盘队列。
+func (h *NorthAppHandler) ClearQueue(c *gin.Context) {
+	id := c.Param("id")
+	cleared, exists, err := h.runner.ClearNorthAppQueue(c.Request.Context(), id)
+	if err != nil {
+		errResp(c, http.StatusInternalServerError, err)
+		return
+	}
+	if !exists {
+		errResp(c, http.StatusNotFound, errNotFound)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"id": id, "cleared": cleared})
 }
