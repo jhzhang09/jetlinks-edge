@@ -12,11 +12,14 @@ import {
   downloadDiagnosticBundle,
   listStorageBackups,
   createStorageBackup,
+  uploadStorageBackup,
+  restoreStorageBackup,
   downloadStorageBackup,
   deleteStorageBackup,
   type ConfigImportDryRunResult,
   type GatewayConfigBundle,
-  type StorageBackupInfo
+  type StorageBackupInfo,
+  type StorageBackupStatus
 } from '@/api'
 
 const router = useRouter()
@@ -78,9 +81,13 @@ async function onExportDiagnostics() {
 const showBackups = ref(false)
 const backupsLoading = ref(false)
 const backupCreating = ref(false)
+const backupUploading = ref(false)
+const backupRestoring = ref(false)
 const backupSupported = ref(true)
 const backupDriver = ref('sqlite')
+const backupStatus = ref<StorageBackupStatus | null>(null)
 const backups = ref<StorageBackupInfo[]>([])
+const backupFileRef = ref<HTMLInputElement | null>(null)
 
 function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return '0 B'
@@ -89,12 +96,22 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
 }
 
+const backupPolicyText = computed(() => {
+  const st = backupStatus.value
+  const maxKeep = st?.maxKeep || 10
+  if (st && st.backupIntervalSec > 0) {
+    return t('backup.policy_auto').replace('{interval}', String(st.backupIntervalSec)).replace('{max}', String(maxKeep))
+  }
+  return t('backup.policy_manual').replace('{max}', String(maxKeep))
+})
+
 async function loadBackups() {
   backupsLoading.value = true
   try {
     const res = await listStorageBackups()
     backupSupported.value = res.supported
     backupDriver.value = res.driver || 'sqlite'
+    backupStatus.value = res.status || null
     backups.value = res.items || []
   } catch (err: any) {
     msg.error(err?.response?.data?.error || err?.message || t('common.load_failed'))
@@ -108,6 +125,27 @@ function openBackupsModal() {
   void loadBackups()
 }
 
+function triggerUploadBackup() {
+  backupFileRef.value?.click()
+}
+
+async function onPickBackupFile(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  backupUploading.value = true
+  try {
+    const info = await uploadStorageBackup(file)
+    msg.success(t('backup.uploaded').replace('{name}', info.name))
+    await loadBackups()
+  } catch (err: any) {
+    msg.error(err?.response?.data?.error || err?.message || t('common.save_failed'))
+  } finally {
+    backupUploading.value = false
+  }
+}
+
 async function onCreateBackup() {
   backupCreating.value = true
   try {
@@ -119,6 +157,32 @@ async function onCreateBackup() {
   } finally {
     backupCreating.value = false
   }
+}
+
+function onRestoreBackup(name: string) {
+  dialog.warning({
+    title: t('backup.restore'),
+    content: t('backup.restore_confirm').replace('{name}', name),
+    positiveText: t('tags.confirm'),
+    negativeText: t('conn.cancel'),
+    onPositiveClick: async () => {
+      backupRestoring.value = true
+      try {
+        const res = await restoreStorageBackup(name)
+        msg.success(
+          t('backup.restored')
+            .replace('{name}', res.restoredFrom)
+            .replace('{tables}', String(res.tablesRestored))
+            .replace('{pre}', res.preRestoreBackup)
+        )
+        await Promise.all([loadBackups(), refresh()])
+      } catch (err: any) {
+        msg.error(err?.response?.data?.error || err?.message || t('common.save_failed'))
+      } finally {
+        backupRestoring.value = false
+      }
+    }
+  })
 }
 
 async function onDownloadBackup(name: string) {
@@ -434,17 +498,33 @@ function getPluginStyle(type: string) {
       preset="dialog"
       :title="t('backup.title')"
     >
-      <p style="margin: 0 0 10px; font-size: 12.5px; color: var(--muted);">{{ t('backup.hint') }}</p>
+      <p style="margin: 0 0 6px; font-size: 12.5px; color: var(--muted);">{{ t('backup.hint') }}</p>
+      <p style="margin: 0 0 10px; font-size: 12px; color: var(--dim);">
+        {{ backupPolicyText }}
+        <span v-if="backupStatus?.lastBackupAt" style="margin-left: 10px;">
+          {{ t('backup.last_time').replace('{time}', time(backupStatus.lastBackupAt)) }}
+        </span>
+      </p>
       <div v-if="!backupSupported" class="ops-info" style="margin-bottom: 10px;">
         <p>{{ t('backup.unsupported').replace('{driver}', backupDriver) }}</p>
       </div>
+      <input
+        ref="backupFileRef"
+        type="file"
+        accept=".db,.sqlite,.sqlite3"
+        style="display: none;"
+        @change="onPickBackupFile"
+      />
       <div style="display: flex; justify-content: flex-end; gap: 8px; margin-bottom: 12px;">
         <n-button size="small" :loading="backupsLoading" @click="loadBackups">{{ t('backup.refresh') }}</n-button>
+        <n-button size="small" :disabled="!backupSupported" :loading="backupUploading" @click="triggerUploadBackup">
+          {{ t('backup.upload') }}
+        </n-button>
         <n-button size="small" type="primary" :disabled="!backupSupported" :loading="backupCreating" @click="onCreateBackup">
           {{ t('backup.create') }}
         </n-button>
       </div>
-      <n-spin :show="backupsLoading">
+      <n-spin :show="backupsLoading || backupRestoring">
         <div v-if="backups.length" class="ops-table-card">
           <table class="ops-table">
             <thead>
@@ -463,6 +543,7 @@ function getPluginStyle(type: string) {
                 <td>
                   <n-space size="small" :wrap="false">
                     <n-button size="tiny" type="info" @click="onDownloadBackup(b.name)">{{ t('backup.download') }}</n-button>
+                    <n-button size="tiny" type="warning" :disabled="!backupSupported || backupRestoring" @click="onRestoreBackup(b.name)">{{ t('backup.restore') }}</n-button>
                     <n-button size="tiny" type="error" @click="onDeleteBackup(b.name)">{{ t('gw.action_del') }}</n-button>
                   </n-space>
                 </td>

@@ -25,7 +25,12 @@ RUN go mod download
 COPY . .
 COPY --from=web /src/web/dist ./web/dist
 ARG VERSION=dev
-RUN CGO_ENABLED=0 go build -ldflags="-s -w -X main.version=${VERSION}" -o /out/jetlinks-edge ./cmd/jetlinks-edge
+RUN CGO_ENABLED=0 go build -ldflags="-s -w -X main.version=${VERSION}" -o /out/jetlinks-edge ./cmd/jetlinks-edge && \
+    mkdir -p /out/plugins && \
+    for p in south-simulator south-http south-s7 south-mqtt north-webhook north-influxdb; do \
+      CGO_ENABLED=0 go build -ldflags="-s -w -X main.version=${VERSION}" -o "/out/plugins/${p}" "./cmd/plugins/${p}" && \
+      "/out/plugins/${p}" --print-manifest > "/out/plugins/${p}.json"; \
+    done
 
 # ---- 阶段 3：运行时镜像 ----
 FROM alpine:3.20
@@ -34,7 +39,8 @@ WORKDIR /app
 RUN addgroup -g 10001 -S jetlinks && adduser -u 10001 -S -G jetlinks -h /app jetlinks
 COPY --from=go-build /out/jetlinks-edge /app/jetlinks-edge
 COPY config.yaml /app/config.yaml
-COPY plugins /app/plugins
+COPY --from=go-build /out/plugins /app/plugins
+COPY plugins/README.md /app/plugins/README.md
 RUN mkdir -p /app/data && chown -R jetlinks:jetlinks /app
 
 ENV JETLINKS_EDGE_WEB_ADDR=0.0.0.0:7001 \

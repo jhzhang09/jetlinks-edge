@@ -864,6 +864,21 @@ const zh: Record<string, string> = {
   'write.ok_pulse_readback': '脉冲写入完成（已复位为 {reset}），回读值：{value}',
   'write.readback_warn': '写入已成功，但立即回读失败：{error}',
   'write.readonly': '只读',
+  // Phase 7 自动备份/上传恢复与插件包管理
+  'backup.upload': '上传快照',
+  'backup.uploaded': '快照 {name} 已上传并校验通过',
+  'backup.restore': '恢复',
+  'backup.restore_confirm': '确认从快照「{name}」恢复数据库吗？系统会先自动创建 pre-restore 安全保护点，并暂停后重启采集运行态。',
+  'backup.restored': '已从 {name} 恢复（{tables} 张表），原数据已备份为 {pre}',
+  'backup.policy_manual': '策略：仅手动备份 · 最多保留 {max} 份',
+  'backup.policy_auto': '策略：每 {interval}s 自动备份 · 最多保留 {max} 份',
+  'backup.last_time': '最近备份：{time}',
+  'plugins.upload': '上传插件包',
+  'plugins.uploaded': '插件「{name}」已安装并热加载',
+  'plugins.upload_failed': '上传插件包失败',
+  'plugins.uninstall': '卸载',
+  'plugins.uninstall_confirm': '确认卸载外部插件「{name}」（{manifest}）并删除其清单与可执行文件吗？',
+  'plugins.uninstalled': '插件「{name}」已卸载',
 }
 
 const en: Record<string, string> = {
@@ -1716,6 +1731,21 @@ const en: Record<string, string> = {
   'write.ok_pulse_readback': 'Pulse write completed (reset to {reset}), read-back: {value}',
   'write.readback_warn': 'Write succeeded, but immediate read-back failed: {error}',
   'write.readonly': 'RO',
+  // Phase 7 scheduled backups, restore & plugin bundle management
+  'backup.upload': 'Upload Snapshot',
+  'backup.uploaded': 'Snapshot {name} uploaded and verified',
+  'backup.restore': 'Restore',
+  'backup.restore_confirm': 'Restore database from snapshot "{name}"? A pre-restore safety copy will be created first and collection runtime will briefly restart.',
+  'backup.restored': 'Restored from {name} ({tables} tables); previous data saved as {pre}',
+  'backup.policy_manual': 'Policy: Manual only · Keep up to {max}',
+  'backup.policy_auto': 'Policy: Auto every {interval}s · Keep up to {max}',
+  'backup.last_time': 'Last backup: {time}',
+  'plugins.upload': 'Upload Bundle',
+  'plugins.uploaded': 'Plugin "{name}" installed and hot-reloaded',
+  'plugins.upload_failed': 'Failed to upload plugin bundle',
+  'plugins.uninstall': 'Uninstall',
+  'plugins.uninstall_confirm': 'Uninstall external plugin "{name}" ({manifest}) and remove its manifest and binary?',
+  'plugins.uninstalled': 'Plugin "{name}" uninstalled',
 }
 
 const messages: Record<Lang, Record<string, string>> = { zh, en }

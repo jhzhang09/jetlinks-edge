@@ -131,7 +131,7 @@ func NewWithOptions(cfg *config.Config, st *store.Store, runner *core.Runner, pl
 	statusH := handler.NewStatusHandler(runner, st)
 	connectionH := handler.NewConnectionHandler(runner, st)
 	diagnosticsH := handler.NewDiagnosticsHandler(opts.Version, runner, st, plugins, opts.Alarms, opts.Rules)
-	backupH := handler.NewBackupHandler(st)
+	backupH := handler.NewBackupHandler(st, runner, opts.Rules)
 	var pluginH *handler.PluginHandler
 	if plugins != nil {
 		pluginH = handler.NewPluginHandler(plugins, runner)
@@ -163,6 +163,8 @@ func NewWithOptions(cfg *config.Config, st *store.Store, runner *core.Runner, pl
 			if pluginH != nil {
 				authGroup.GET("/plugins", pluginH.List)
 				authGroup.POST("/plugins/reload", middleware.RequireRole("admin"), pluginH.Reload)
+				authGroup.POST("/plugins/upload", middleware.RequireRole("admin"), pluginH.Upload)
+				authGroup.DELETE("/plugins/:manifest", middleware.RequireRole("admin"), pluginH.Delete)
 			}
 
 			// 物理连接通道：独立 CRUD、连通性测试、报文抓包与节点浏览
@@ -231,6 +233,8 @@ func NewWithOptions(cfg *config.Config, st *store.Store, runner *core.Runner, pl
 			authGroup.GET("/diagnostics/bundle", middleware.RequireRole("admin"), diagnosticsH.Bundle)
 			authGroup.GET("/storage/backups", middleware.RequireRole("admin"), backupH.List)
 			authGroup.POST("/storage/backups", middleware.RequireRole("admin"), backupH.Create)
+			authGroup.POST("/storage/backups/upload", middleware.RequireRole("admin"), backupH.Upload)
+			authGroup.POST("/storage/backups/:name/restore", middleware.RequireRole("admin"), backupH.Restore)
 			authGroup.GET("/storage/backups/:name", middleware.RequireRole("admin"), backupH.Download)
 			authGroup.DELETE("/storage/backups/:name", middleware.RequireRole("admin"), backupH.Delete)
 

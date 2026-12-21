@@ -39,6 +39,9 @@ storage:
   # 北向断网续传本地队列目录及单应用磁盘配额（字节，默认 64MiB）。
   queue_dir: data/queue
   max_queue_bytes: 67108864
+  # SQLite 自动在线快照备份周期（如 24h / 6h，0 表示仅手动备份）与最多保留份数。
+  backup_interval: 0s
+  backup_max_keep: 10
 
 collector:
   max_concurrency: 100

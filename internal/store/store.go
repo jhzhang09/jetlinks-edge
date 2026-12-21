@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	// SQLite 驱动使用 glebarez/sqlite（纯 Go 实现）。
@@ -51,6 +52,10 @@ type Store struct {
 	driver         string
 	dsn            string
 	backupDir      string
+	backupInterval time.Duration
+	backupMaxKeep  int
+	backupCreated  atomic.Uint64
+	lastBackupUnix atomic.Int64
 	mu             sync.Mutex
 	jwtSecret      string
 	tokenTTL       time.Duration
@@ -122,6 +127,7 @@ func New(cfg config.StorageConfig) (*Store, error) {
 		driver:         drv,
 		dsn:            cfg.DSN,
 		backupDir:      backupDir,
+		backupMaxKeep:  defaultBackupMaxKeep,
 		auditRetention: 30 * 24 * time.Hour,
 		auditMaxRows:   5000,
 	}, nil

@@ -32,6 +32,15 @@ ALL_PLATFORMS=(
 
 MODE="single"
 OUTPUT_DIR="deployments"
+WITH_PLUGINS=1
+OFFICIAL_PLUGINS=(
+  "south-simulator"
+  "south-http"
+  "south-s7"
+  "south-mqtt"
+  "north-webhook"
+  "north-influxdb"
+)
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -41,6 +50,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --local)
       MODE="single"
+      shift
+      ;;
+    --without-plugins)
+      WITH_PLUGINS=0
       shift
       ;;
     --output)
@@ -180,9 +193,28 @@ build_one() {
   # （前端构建产物已在编译时通过 go:embed 机制直接内嵌进二进制中，无需额外拷贝）
 
   # 复制配置文件（示例）
-	run_with_retries cp config.yaml "$bundle/config.yaml" || return 1
-	run_with_retries mkdir -p "$bundle/plugins" || return 1
-	run_with_retries cp plugins/README.md "$bundle/plugins/README.md" || return 1
+  run_with_retries cp config.yaml "$bundle/config.yaml" || return 1
+  run_with_retries mkdir -p "$bundle/plugins" || return 1
+  run_with_retries cp plugins/README.md "$bundle/plugins/README.md" || return 1
+
+  if [[ "$WITH_PLUGINS" -eq 1 ]]; then
+    local plugin_ext=""
+    if [[ "$os" == "windows" ]]; then
+      plugin_ext=".exe"
+    fi
+    for p in "${OFFICIAL_PLUGINS[@]}"; do
+      echo "    building plugin ${p} (${os}/${arch}) ..."
+      run_with_retries env GOMAXPROCS="$GO_BUILD_PARALLELISM" CGO_ENABLED=0 GOOS="$os" GOARCH="${arch}" go build -buildvcs=false -p "$GO_BUILD_PARALLELISM" -ldflags="-s -w -X main.version=${VERSION}" -o "$bundle/plugins/${p}${plugin_ext}" "./cmd/plugins/${p}" || {
+        echo "    WARN: plugin build failed for ${p} (${os}/${arch})"
+        run_with_retries rm -rf "$bundle" || true
+        return 1
+      }
+      run_with_retries go run "./cmd/plugins/${p}" --print-manifest > "$bundle/plugins/${p}.json" || return 1
+      if [[ "$os" == "windows" ]]; then
+        sed -i.bak "s|\"\\./${p}\"|\"./${p}.exe\"|g" "$bundle/plugins/${p}.json" && rm -f "$bundle/plugins/${p}.json.bak"
+      fi
+    done
+  fi
 
   # README
   local readme
@@ -190,7 +222,7 @@ build_one() {
 JetLinks Edge ${VERSION} — ${os}/${pure_arch}
 ========================================
 
-JetLinks 平台的 Go 语言边缘网关。Modbus TCP 采集 → JetLinks MQTT 上送。
+JetLinks 平台的 Go 语言工业边缘网关。内置 Modbus TCP/RTU、OPC UA 与 JetLinks MQTT / 通用 MQTT；随包附带 6 个官方 v2 外部插件（Siemens S7、MQTT 南向订阅、HTTP 轮询、波形仿真、HTTP Webhook、InfluxDB Line Protocol）。
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   快速开始
@@ -216,6 +248,7 @@ JetLinks 平台的 Go 语言边缘网关。Modbus TCP 采集 → JetLinks MQTT �
 
   bin/${exe_name}           Go 编译后的二进制（已内置静态网页服务，自包含运行）
   config.yaml               配置文件模板（默认开启内嵌前端模式）
+  plugins/                  6 个官方 v2 外部插件及 Manifest（支持热插拔与控制台上传）
   scripts/install.sh        一键安装脚本（需 root）
   scripts/uninstall.sh      一键卸载脚本
   README.txt                本文件
@@ -247,6 +280,8 @@ JetLinks 平台的 Go 语言边缘网关。Modbus TCP 采集 → JetLinks MQTT �
   storage:
     driver: sqlite                 # sqlite 或 postgres
     dsn: "/opt/jetlinks-edge/data/jetlinks-edge.db"
+    backup_interval: 0s            # 例如 24h 开启定时在线快照
+    backup_max_keep: 10            # 最多保留快照份数
 
   log:
     level: info                    # debug / info / warn / error
@@ -258,16 +293,10 @@ JetLinks 平台的 Go 语言边缘网关。Modbus TCP 采集 → JetLinks MQTT �
   1. 登录 Web 管理界面（http://<ip>:7001）
   2. 创建北向应用（“北向应用” → “新建北向应用”）
      填写 JetLinks 平台的 Broker 地址 + gateway 凭据
-  3. 创建采集组（“采集组” → “新增采集组”）
-     选择驱动 modbus-tcp，配置 Modbus 地址和点位
-  4. 在 JetLinks 平台查看设备数据
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-  技术支持
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-  项目地址: https://github.com/jetlinks/jetlinks-community
-  文档目录: docs/
+  3. 创建南向连接并新增采集组（“南向连接” → “采集组”）
+     选择南向插件（如 modbus-tcp / opc-ua / siemens-s7），配置地址与点位
+  4. 离线恢复 SQLite 快照：
+     ./bin/${exe_name} restore -c config.yaml <backup-file.db>
 EOF
   printf '%s\n' "$readme" > "$bundle/README.txt"
 

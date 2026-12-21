@@ -2,7 +2,22 @@
 
 All notable engineering milestones and architectural upgrades on top of baseline tag `v0.5.1-baseline` (`10b97f0`).
 
-## Universal Tag Write Controls & Modbus Write Compatibility
+## Phase 7 Completion — Scheduled Backups, Safe Restore, Web Plugin Bundles & Release Bundling
+
+### SQLite Reliability Closure
+- Added `storage.backup_interval` and `storage.backup_max_keep` config options (`internal/config/config.go`, `config.yaml`) and background `StartBackupScheduler` in `cmd/jetlinks-edge/main.go`.
+- Strengthened `verifySQLiteBackup` with magic-header + `PRAGMA quick_check;` + core table schema verification.
+- Added `SaveUploadedBackup`, safe atomic `RestoreFromBackup` (automatic `pre-restore-*.db` safety copy before single-connection `ATTACH` copy + `AutoMigrate`), and offline CLI `RestoreSQLiteFile` (`jetlinks-edge restore [-c config.yaml] <backup-file.db>`).
+- Extended admin backup API (`POST /api/v1/storage/backups/upload`, `POST /api/v1/storage/backups/:name/restore`, `status` in `GET /api/v1/storage/backups`), exposed `jetlinks_edge_backups_total` and `jetlinks_edge_last_backup_timestamp_seconds` on `/metrics`, and upgraded the「数据备份」modal in `DashboardView.vue` with policy summary, snapshot upload, and confirmed restore.
+
+### External Plugin Management & Out-of-the-Box Delivery
+- Added `InstallBundle` (`.tar.gz`/`.tgz`/`.zip`, zip-slip/symlink/size/entry limits, built-in type conflict guard, atomic manifest commit) and `RemovePlugin` on `externalplugin.Manager` (`internal/externalplugin/install.go`) with unit tests (`install_test.go`).
+- Added admin `POST /api/v1/plugins/upload` and `DELETE /api/v1/plugins/:manifest` endpoints and upgraded `PluginsView.vue` with bundle upload and confirmed uninstall.
+- Updated `scripts/build-bundle.sh` (with `--without-plugins` opt-out and Windows `.exe` manifest rewrite) and `Dockerfile` to compile and bundle all 6 official v2 plugins out of the box.
+
+---
+
+## Universal Tag Write Controls & Modbus Write Compatibility (`b3856f7`)
 
 ### Modbus Protocol Write Compatibility
 - **`pkg/modbuslib/rtu.go`**: Added `WriteMultipleCoilsWithSlaveIDContext` (FC15 `0x0F`, LSB-first packing, quantity `1..1968`) with unit test `TestRTUWriteMultipleCoils`.

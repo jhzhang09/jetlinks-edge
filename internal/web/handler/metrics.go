@@ -145,6 +145,16 @@ func (h *MetricsHandler) Metrics(c *gin.Context) {
 	writeGauge(&buf, "jetlinks_edge_rules_enabled_total", "Number of enabled local edge rules.", float64(enabledRules))
 	writeCounter(&buf, "jetlinks_edge_rules_triggered_total", "Total number of times local edge rules have triggered.", float64(triggeredRules))
 
+	if h.store != nil {
+		bs := h.store.BackupStatus()
+		writeCounter(&buf, "jetlinks_edge_backups_total", "Total number of SQLite snapshot backups created since start.", float64(bs.CreatedTotal))
+		lastTs := float64(0)
+		if bs.LastBackupAt != nil {
+			lastTs = float64(bs.LastBackupAt.Unix())
+		}
+		writeGauge(&buf, "jetlinks_edge_last_backup_timestamp_seconds", "Unix timestamp of the latest SQLite snapshot backup.", lastTs)
+	}
+
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
 	writeGauge(&buf, "go_goroutines", "Number of goroutines that currently exist.", float64(runtime.NumGoroutine()))

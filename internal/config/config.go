@@ -55,10 +55,12 @@ type LogConfig struct {
 
 // StorageConfig 存储配置。
 type StorageConfig struct {
-	Driver        string `mapstructure:"driver"`          // sqlite / postgres
-	DSN           string `mapstructure:"dsn"`             // sqlite 文件路径或 postgres 连接串
-	QueueDir      string `mapstructure:"queue_dir"`       // 北向持久化断网缓存目录
-	MaxQueueBytes int64  `mapstructure:"max_queue_bytes"` // 单个北向应用离线队列磁盘上限
+	Driver         string        `mapstructure:"driver"`          // sqlite / postgres
+	DSN            string        `mapstructure:"dsn"`             // sqlite 文件路径或 postgres 连接串
+	QueueDir       string        `mapstructure:"queue_dir"`       // 北向持久化断网缓存目录
+	MaxQueueBytes  int64         `mapstructure:"max_queue_bytes"` // 单个北向应用离线队列磁盘上限
+	BackupInterval time.Duration `mapstructure:"backup_interval"` // SQLite 自动快照备份间隔（0 表示关闭）
+	BackupMaxKeep  int           `mapstructure:"backup_max_keep"` // 快照最多保留份数
 }
 
 // CollectorConfig 采集器通用配置。
@@ -100,6 +102,8 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("storage.dsn", "data/jetlinks-edge.db")
 	v.SetDefault("storage.queue_dir", "data/queue")
 	v.SetDefault("storage.max_queue_bytes", int64(64*1024*1024))
+	v.SetDefault("storage.backup_interval", "0s")
+	v.SetDefault("storage.backup_max_keep", 10)
 
 	v.SetDefault("collector.max_concurrency", 100)
 	v.SetDefault("collector.read_timeout", "3s")
@@ -188,6 +192,10 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("storage.dsn is required")
 	case c.Storage.MaxQueueBytes < 0:
 		return fmt.Errorf("storage.max_queue_bytes must be non-negative")
+	case c.Storage.BackupInterval < 0:
+		return fmt.Errorf("storage.backup_interval must be non-negative")
+	case c.Storage.BackupMaxKeep < 0:
+		return fmt.Errorf("storage.backup_max_keep must be non-negative")
 	case c.Collector.MaxConcurrency <= 0:
 		return fmt.Errorf("collector.max_concurrency must be greater than zero")
 	case c.Collector.ReadTimeout <= 0:

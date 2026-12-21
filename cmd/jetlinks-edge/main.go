@@ -43,6 +43,14 @@ import (
 var version = "dev"
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "restore" {
+		if err := runRestoreCLI(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "restore failed: %v\n", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+
 	cfgFile := flag.String("c", "config.yaml", "配置文件路径")
 	showVersion := flag.Bool("v", false, "打印版本号并退出")
 	flag.Parse()
@@ -89,6 +97,9 @@ func main() {
 		zap.L().Fatal("migrate store failed", zap.Error(err))
 	}
 	st.SetAuditPolicy(cfg.Web.AuditRetention, cfg.Web.AuditMaxRows)
+	st.SetBackupPolicy(cfg.Storage.BackupInterval, cfg.Storage.BackupMaxKeep)
+	stopBackupScheduler := st.StartBackupScheduler(context.Background())
+	defer stopBackupScheduler()
 	if err := st.SeedDefaultUser(cfg.Web.DefaultUser, cfg.Web.DefaultPassword); err != nil {
 		zap.L().Fatal("seed default user failed", zap.Error(err))
 	}
@@ -200,4 +211,33 @@ func main() {
 	if err := st.Close(); err != nil {
 		zap.L().Warn("close store failed", zap.Error(err))
 	}
+}
+
+func runRestoreCLI(args []string) error {
+	fs := flag.NewFlagSet("restore", flag.ContinueOnError)
+	cfgFile := fs.String("c", "config.yaml", "配置文件路径")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("usage: jetlinks-edge restore [-c config.yaml] <backup-file.db>")
+	}
+	backupPath := fs.Arg(0)
+
+	cfg, err := config.Load(*cfgFile)
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+	if cfg.Storage.Driver != "" && cfg.Storage.Driver != "sqlite" {
+		return fmt.Errorf("offline restore is only supported for sqlite storage (got %q)", cfg.Storage.Driver)
+	}
+	preCopy, err := store.RestoreSQLiteFile(cfg.Storage.DSN, backupPath)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Restored %s -> %s\n", backupPath, cfg.Storage.DSN)
+	if preCopy != "" {
+		fmt.Printf("Pre-restore safety copy saved to %s\n", preCopy)
+	}
+	return nil
 }

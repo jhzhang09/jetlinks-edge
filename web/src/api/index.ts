@@ -71,6 +71,18 @@ export function listExternalPlugins() {
 export function reloadExternalPlugins() {
   return http.post('/plugins/reload').then((r: any) => r.data as { changes: PluginChangeSet; items: ExternalPlugin[]; errors?: Record<string, string> })
 }
+
+export function uploadExternalPlugin(file: File) {
+  const form = new FormData()
+  form.append('file', file)
+  return http.post('/plugins/upload', form, {
+    headers: { 'Content-Type': 'multipart/form-data' }
+  }).then((r: any) => r.data as { installed: ExternalPlugin; changes: PluginChangeSet; items: ExternalPlugin[]; errors?: Record<string, string> })
+}
+
+export function deleteExternalPlugin(manifest: string) {
+  return http.delete(`/plugins/${encodeURIComponent(manifest)}`).then((r: any) => r.data as { removed: string; changes: PluginChangeSet; items: ExternalPlugin[]; errors?: Record<string, string> })
+}
 export function listDriverExtensions() {
   return http.get('/extensions/drivers').then((r: any) => r.data as { items: ExtensionDescriptor[] })
 }
@@ -759,14 +771,41 @@ export interface StorageBackupInfo {
   createdAt: string
 }
 
+export interface StorageBackupStatus {
+  supported: boolean
+  driver: string
+  backupIntervalSec: number
+  maxKeep: number
+  createdTotal: number
+  lastBackupAt?: string
+}
+
+export interface StorageRestoreResponse {
+  restoredFrom: string
+  preRestoreBackup: string
+  tablesRestored: number
+}
+
 export function listStorageBackups() {
   return http
     .get('/storage/backups')
-    .then((r: any) => r.data as { supported: boolean; driver: string; items: StorageBackupInfo[] })
+    .then((r: any) => r.data as { supported: boolean; driver: string; status?: StorageBackupStatus; items: StorageBackupInfo[] })
 }
 
 export function createStorageBackup() {
   return http.post('/storage/backups').then((r: any) => r.data as StorageBackupInfo)
+}
+
+export function uploadStorageBackup(file: File) {
+  const form = new FormData()
+  form.append('file', file)
+  return http.post('/storage/backups/upload', form, {
+    headers: { 'Content-Type': 'multipart/form-data' }
+  }).then((r: any) => r.data as StorageBackupInfo)
+}
+
+export function restoreStorageBackup(name: string) {
+  return http.post(`/storage/backups/${encodeURIComponent(name)}/restore`).then((r: any) => r.data as StorageRestoreResponse)
 }
 
 export async function downloadStorageBackup(name: string) {

@@ -42,18 +42,18 @@
 - 新增 `south-mqtt`（`mqtt-sub`）MQTT 订阅 v2 南向插件：支持 `+`/`#` 通配符匹配、可选 JSONPath 提取、`subscribe` 主动推送、`ReadTags` 缓存与过期判定及 `writeTopic`/`writeTemplate` 回写发布。
 - 更新 `Makefile` 与 E2E 测试，覆盖全部 6 个内置 v2 外部插件（4 南向 + 2 北向）。
 
-### Phase 7 核心 — SQLite 在线快照备份管理（当前）
-- 新增基于 SQLite `VACUUM INTO` + `PRAGMA quick_check;` 校验的在线一致性快照备份能力，支持自动留存清理（`maxKeep`）与严格路径穿越防护。
-- 新增管理员接口 `GET/POST /api/v1/storage/backups`、`GET/DELETE /api/v1/storage/backups/:name`。
-- 在控制台 `DashboardView.vue` 新增「数据备份」快照管理弹窗（创建、刷新、下载、删除确认及非 SQLite 驱动提示）。
+### Phase 7 — SQLite 自动备份、上传恢复、通用写控与插件随包交付（当前）
+- **通用点位写入与 Modbus 写兼容 (`b3856f7`)**：新增 `WriteMin`/`WriteMax` 写入边界校验、脉冲写入（取消安全复位）、写后立即回读与 `EventBus`/SSE 广播、`TagWriteModal.vue`、Modbus RTU/TCP FC15 线圈合并写与 `forceSingleWriteFC16`。
+- **SQLite 数据可靠性闭环**：新增 `storage.backup_interval` / `storage.backup_max_keep` 定时自动快照任务、`jetlinks_edge_backups_total` / `jetlinks_edge_last_backup_timestamp_seconds` Prometheus 指标、快照上传校验（魔数 + `quick_check` + 核心表校验）、带 `pre-restore` 保护点的在线原子恢复（`POST /api/v1/storage/backups/:name/restore`）及离线 CLI 恢复子命令（`jetlinks-edge restore`）。
+- **开箱即用交付与插件热装卸载**：`scripts/build-bundle.sh` 与 `Dockerfile` 默认随包/随镜像构建并内置全部 6 个官方 v2 插件；插件中心支持 Web 上传 `.tar.gz`/`.tgz`/`.zip` 插件包（防路径穿越、防符号链接、防覆盖内置插件）与确认卸载。
 
 ---
 
-## 后续规划（Phase 7 进阶+）
+## 后续规划（Phase 6 进阶 / Phase 8+）
 
 | 阶段 | 方向 | 关键内容 |
 |---|---|---|
-| Phase 6 进阶 | 更多工业协议 | 基于 `pkg/pluginsdk` 或内置驱动扩展 IEC-104、BACnet/IP 等常用工业协议 |
-| Phase 7 进阶 | 备份恢复与高可用 | 在线快照恢复/回滚、定时自动备份留存策略与边缘节点高可用主备方案 |
+| Phase 6 进阶 | 更多工业协议 | 基于 `pkg/pluginsdk` 扩展 IEC-104、BACnet/IP 等常用工业协议 |
+| Phase 7 进阶 | 节点高可用 | 边缘节点主备切换与外部 PostgreSQL 高可用部署指南 |
 | Phase 8 | 边缘集群与远程运维 | 多节点统一纳管、配置模板下发、插件与主程序远程灰度升级（OTA） |
 | 可选 | 多用户 RBAC | 按需开启精细化角色权限体系（只读/运维/管理员与资源级隔离） |

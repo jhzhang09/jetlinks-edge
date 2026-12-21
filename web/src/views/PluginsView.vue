@@ -1,15 +1,24 @@
 <script setup lang="ts">
 import { computed, h, onMounted, ref } from 'vue'
-import { NButton, NDataTable, useMessage, type DataTableColumns } from 'naive-ui'
-import { listExternalPlugins, reloadExternalPlugins, type ExternalPlugin } from '@/api'
+import { NButton, NDataTable, NSpace, useDialog, useMessage, type DataTableColumns } from 'naive-ui'
+import {
+  listExternalPlugins,
+  reloadExternalPlugins,
+  uploadExternalPlugin,
+  deleteExternalPlugin,
+  type ExternalPlugin
+} from '@/api'
 import { useI18n } from '@/i18n'
 
 const { t } = useI18n()
 const message = useMessage()
+const dialog = useDialog()
 const plugins = ref<ExternalPlugin[]>([])
 const loadErrors = ref<Record<string, string>>({})
 const directory = ref('')
 const loading = ref(false)
+const uploading = ref(false)
+const fileInputRef = ref<HTMLInputElement | null>(null)
 
 const driverCount = computed(() => plugins.value.filter(item => item.kind === 'driver').length)
 const northCount = computed(() => plugins.value.filter(item => item.kind === 'north').length)
@@ -42,6 +51,50 @@ async function reload() {
   } finally {
     loading.value = false
   }
+}
+
+function triggerUpload() {
+  fileInputRef.value?.click()
+}
+
+async function onPickBundle(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  uploading.value = true
+  try {
+    const result = await uploadExternalPlugin(file)
+    plugins.value = result.items || []
+    loadErrors.value = result.errors || {}
+    message.success(t('plugins.uploaded').replace('{name}', result.installed?.descriptor?.name || file.name))
+  } catch (error: any) {
+    message.error(error?.response?.data?.error || error?.message || t('plugins.upload_failed'))
+  } finally {
+    uploading.value = false
+  }
+}
+
+function onUninstall(plugin: ExternalPlugin) {
+  dialog.warning({
+    title: t('plugins.uninstall'),
+    content: t('plugins.uninstall_confirm').replace('{name}', plugin.descriptor.name).replace('{manifest}', plugin.manifest),
+    positiveText: t('tags.confirm'),
+    negativeText: t('tags.cancel'),
+    onPositiveClick: async () => {
+      loading.value = true
+      try {
+        const result = await deleteExternalPlugin(plugin.manifest)
+        plugins.value = result.items || []
+        loadErrors.value = result.errors || {}
+        message.success(t('plugins.uninstalled').replace('{name}', plugin.descriptor.name))
+      } catch (error: any) {
+        message.error(error?.response?.data?.error || error?.message || t('common.delete_failed'))
+      } finally {
+        loading.value = false
+      }
+    }
+  })
 }
 
 const columns = computed<DataTableColumns<ExternalPlugin>>(() => [
@@ -89,8 +142,16 @@ const columns = computed<DataTableColumns<ExternalPlugin>>(() => [
   {
     title: t('plugins.manifest'),
     key: 'manifest',
-    width: 220,
+    width: 210,
     render: plugin => h('code', { class: 'ops-mono' }, plugin.manifest)
+  },
+  {
+    title: t('dash.col_actions'),
+    key: 'actions',
+    width: 110,
+    render: plugin => h(NSpace, { size: 'small' }, () => [
+      h(NButton, { class: 'ops-mini-button', size: 'tiny', type: 'error', onClick: () => onUninstall(plugin) }, () => t('plugins.uninstall'))
+    ])
   }
 ])
 
@@ -106,7 +167,15 @@ onMounted(refresh)
         <p class="ops-subtitle">{{ t('plugins.subtitle') }}</p>
       </div>
       <div class="ops-actions">
+        <input
+          ref="fileInputRef"
+          type="file"
+          accept=".tar.gz,.tgz,.zip"
+          style="display: none;"
+          @change="onPickBundle"
+        />
         <n-button class="ops-mini-button" :loading="loading" @click="refresh">{{ t('plugins.refresh') }}</n-button>
+        <n-button class="ops-mini-button" :loading="uploading" @click="triggerUpload">{{ t('plugins.upload') }}</n-button>
         <n-button type="primary" :loading="loading" @click="reload">{{ t('plugins.reload') }}</n-button>
       </div>
     </div>
@@ -126,14 +195,14 @@ onMounted(refresh)
     </div>
 
     <div class="ops-table-card">
-	  <n-data-table :columns="columns" :data="plugins" :loading="loading" :bordered="false" :pagination="false" :scroll-x="960">
-		<template #empty>
-		  <div class="plugin-empty">
-			<strong>{{ t('plugins.empty_title') }}</strong>
-			<span>{{ t('plugins.empty_body') }}</span>
-		  </div>
-		</template>
-	  </n-data-table>
+      <n-data-table :columns="columns" :data="plugins" :loading="loading" :bordered="false" :pagination="false" :scroll-x="1040">
+        <template #empty>
+          <div class="plugin-empty">
+            <strong>{{ t('plugins.empty_title') }}</strong>
+            <span>{{ t('plugins.empty_body') }}</span>
+          </div>
+        </template>
+      </n-data-table>
     </div>
   </div>
 </template>
