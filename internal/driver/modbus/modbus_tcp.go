@@ -72,6 +72,7 @@ type busClient interface {
 	ReadInputRegistersWithSlaveIDContext(ctx context.Context, slaveID byte, addr, quantity uint16) ([]byte, error)
 	ReadHoldingRegistersWithSlaveIDContext(ctx context.Context, slaveID byte, addr, quantity uint16) ([]byte, error)
 	WriteSingleCoilWithSlaveIDContext(ctx context.Context, slaveID byte, addr uint16, value uint16) error
+	WriteMultipleCoilsWithSlaveIDContext(ctx context.Context, slaveID byte, addr uint16, values []bool) error
 	WriteSingleRegisterWithSlaveIDContext(ctx context.Context, slaveID byte, addr uint16, value uint16) error
 	WriteMultipleRegistersWithSlaveIDContext(ctx context.Context, slaveID byte, addr uint16, values []uint16) error
 }
@@ -82,17 +83,18 @@ func openTCPClient(mc ModbusConfig) (busClient, error) {
 
 // ModbusConfig Modbus TCP / RTU 连接配置。TCP 使用 Host/Port，RTU 使用串口参数。
 type ModbusConfig struct {
-	Host        string        `json:"host"`        // 设备 IP
-	Port        int           `json:"port"`        // 端口（默认 502）
-	UnitID      byte          `json:"unitId"`      // 从站号（默认 1）
-	Timeout     time.Duration `json:"timeout"`     // 单次请求超时（默认 3s）
-	IdleTimeout time.Duration `json:"idleTimeout"` // 连接空闲超时（默认 60s）
-	SerialPort  string        `json:"serialPort"`
-	Baud        int           `json:"baud"`
-	DataBits    int           `json:"dataBits"`
-	Parity      string        `json:"parity"`
-	StopBits    int           `json:"stopBits"`
-	FrameDelay  time.Duration `json:"frameDelay"`
+	Host                 string        `json:"host"`                 // 设备 IP
+	Port                 int           `json:"port"`                 // 端口（默认 502）
+	UnitID               byte          `json:"unitId"`               // 从站号（默认 1）
+	Timeout              time.Duration `json:"timeout"`              // 单次请求超时（默认 3s）
+	IdleTimeout          time.Duration `json:"idleTimeout"`          // 连接空闲超时（默认 60s）
+	ForceSingleWriteFC16 bool          `json:"forceSingleWriteFC16"` // 单保持寄存器写也强制使用 FC16
+	SerialPort           string        `json:"serialPort"`
+	Baud                 int           `json:"baud"`
+	DataBits             int           `json:"dataBits"`
+	Parity               string        `json:"parity"`
+	StopBits             int           `json:"stopBits"`
+	FrameDelay           time.Duration `json:"frameDelay"`
 }
 
 // NewDriver 通过注册表工厂函数创建驱动。
@@ -136,6 +138,7 @@ func Descriptor() core.ExtensionDescriptor {
 			{Key: "port", Label: "端口", Type: core.ConfigFieldNumber, Required: true, DefaultValue: 502, Min: numberPointer(1), Max: numberPointer(65535)},
 			{Key: "timeout", Label: "请求超时", Type: core.ConfigFieldText, DefaultValue: "3s", Placeholder: "3s"},
 			{Key: "idleTimeout", Label: "空闲超时", Type: core.ConfigFieldText, DefaultValue: "60s", Placeholder: "60s"},
+			{Key: "forceSingleWriteFC16", Label: "单寄存器强制 FC16", Type: core.ConfigFieldBoolean, DefaultValue: false, Description: "兼容不支持 FC06 的从站，写单个保持寄存器时也使用 FC16 (0x10)"},
 		},
 		ConfigSchema: modbusGroupSchema(),
 		TagSchema:    modbusTagSchema(),
@@ -220,6 +223,7 @@ func parseConfig(m map[string]interface{}) (ModbusConfig, error) {
 	return ModbusConfig{
 		Host: host, Port: port, UnitID: unitID,
 		Timeout: timeout, IdleTimeout: idle,
+		ForceSingleWriteFC16: configBool(m, "forceSingleWriteFC16"),
 	}, nil
 }
 
@@ -710,6 +714,13 @@ type preparedRegWrite struct {
 	words   []uint16
 }
 
+type preparedCoilWrite struct {
+	origIdx int
+	unitID  byte
+	offset  uint16
+	val     bool
+}
+
 type preparedFallbackWrite struct {
 	origIdx int
 	unitID  byte
@@ -718,7 +729,15 @@ type preparedFallbackWrite struct {
 	value   interface{}
 }
 
-// WriteTags 实现 core.BatchTagWriter，对同从站且严格连续的保持寄存器写入合并为 FC16 请求。
+func (d *driverImpl) writeHoldingWord(ctx context.Context, c busClient, unitID byte, offset uint16, word uint16) error {
+	if d.cfg.ForceSingleWriteFC16 {
+		return c.WriteMultipleRegistersWithSlaveIDContext(ctx, unitID, offset, []uint16{word})
+	}
+	return c.WriteSingleRegisterWithSlaveIDContext(ctx, unitID, offset, word)
+}
+
+// WriteTags 实现 core.BatchTagWriter，对同从站且严格连续的保持寄存器写入合并为 FC16 请求，
+// 对同从站且严格连续的线圈写入合并为 FC15 请求。
 func (d *driverImpl) WriteTags(ctx context.Context, writes []core.TagWrite) []core.TagWriteResult {
 	results := make([]core.TagWriteResult, len(writes))
 	if len(writes) == 0 {
@@ -726,6 +745,7 @@ func (d *driverImpl) WriteTags(ctx context.Context, writes []core.TagWrite) []co
 	}
 
 	var regItems []preparedRegWrite
+	var coilItems []preparedCoilWrite
 	var fallback []preparedFallbackWrite
 
 	for i, w := range writes {
@@ -748,6 +768,20 @@ func (d *driverImpl) WriteTags(ctx context.Context, writes []core.TagWrite) []co
 		unitID, err := d.tagUnitID(t)
 		if err != nil {
 			results[i].Error = err
+			continue
+		}
+		if addr.Area == modbuslib.AreaCoil {
+			b, ok := toBool(w.Value)
+			if !ok {
+				results[i].Error = fmt.Errorf("cannot convert %T to coil bool", w.Value)
+				continue
+			}
+			coilItems = append(coilItems, preparedCoilWrite{
+				origIdx: i,
+				unitID:  unitID,
+				offset:  addr.Offset,
+				val:     b,
+			})
 			continue
 		}
 		if addr.Area == modbuslib.AreaHolding {
@@ -784,7 +818,7 @@ func (d *driverImpl) WriteTags(ctx context.Context, writes []core.TagWrite) []co
 		})
 	}
 
-	if len(regItems) == 0 && len(fallback) == 0 {
+	if len(regItems) == 0 && len(coilItems) == 0 && len(fallback) == 0 {
 		return results
 	}
 
@@ -795,6 +829,9 @@ func (d *driverImpl) WriteTags(ctx context.Context, writes []core.TagWrite) []co
 		if err := d.Connect(ctx); err != nil {
 			for _, it := range regItems {
 				results[it.origIdx].Error = err
+			}
+			for _, ci := range coilItems {
+				results[ci.origIdx].Error = err
 			}
 			for _, fb := range fallback {
 				results[fb.origIdx].Error = err
@@ -809,6 +846,9 @@ func (d *driverImpl) WriteTags(ctx context.Context, writes []core.TagWrite) []co
 		connErr := errors.New("modbus: not connected")
 		for _, it := range regItems {
 			results[it.origIdx].Error = connErr
+		}
+		for _, ci := range coilItems {
+			results[ci.origIdx].Error = connErr
 		}
 		for _, fb := range fallback {
 			results[fb.origIdx].Error = connErr
@@ -850,7 +890,7 @@ func (d *driverImpl) WriteTags(ctx context.Context, writes []core.TagWrite) []co
 
 		var writeErr error
 		if len(batchWords) == 1 {
-			writeErr = c.WriteSingleRegisterWithSlaveIDContext(ctx, batchUnit, batchOffset, batchWords[0])
+			writeErr = d.writeHoldingWord(ctx, c, batchUnit, batchOffset, batchWords[0])
 		} else {
 			writeErr = c.WriteMultipleRegistersWithSlaveIDContext(ctx, batchUnit, batchOffset, batchWords)
 		}
@@ -861,6 +901,58 @@ func (d *driverImpl) WriteTags(ctx context.Context, writes []core.TagWrite) []co
 			}
 		} else {
 			d.incOK(modbuslib.AreaHolding)
+		}
+		start = end
+	}
+
+	sort.Slice(coilItems, func(i, j int) bool {
+		if coilItems[i].unitID != coilItems[j].unitID {
+			return coilItems[i].unitID < coilItems[j].unitID
+		}
+		if coilItems[i].offset != coilItems[j].offset {
+			return coilItems[i].offset < coilItems[j].offset
+		}
+		return coilItems[i].origIdx < coilItems[j].origIdx
+	})
+
+	const maxWriteBatchCoils = 1968
+	for start := 0; start < len(coilItems); {
+		batchUnit := coilItems[start].unitID
+		batchOffset := coilItems[start].offset
+		batchVals := []bool{coilItems[start].val}
+		end := start + 1
+		curEnd := batchOffset + 1
+
+		for end < len(coilItems) {
+			next := coilItems[end]
+			if next.unitID != batchUnit || next.offset != curEnd {
+				break
+			}
+			if len(batchVals)+1 > maxWriteBatchCoils {
+				break
+			}
+			batchVals = append(batchVals, next.val)
+			curEnd++
+			end++
+		}
+
+		var writeErr error
+		if len(batchVals) == 1 {
+			var u uint16
+			if batchVals[0] {
+				u = 0xFF00
+			}
+			writeErr = c.WriteSingleCoilWithSlaveIDContext(ctx, batchUnit, batchOffset, u)
+		} else {
+			writeErr = c.WriteMultipleCoilsWithSlaveIDContext(ctx, batchUnit, batchOffset, batchVals)
+		}
+		if writeErr != nil {
+			d.recordIOError(ctx, c, writeErr)
+			for k := start; k < end; k++ {
+				results[coilItems[k].origIdx].Error = writeErr
+			}
+		} else {
+			d.incOK(modbuslib.AreaCoil)
 		}
 		start = end
 	}
@@ -1007,7 +1099,7 @@ func (d *driverImpl) writeOne(ctx context.Context, c busClient, unitID byte, add
 			if err != nil {
 				return err
 			}
-			if err := c.WriteSingleRegisterWithSlaveIDContext(ctx, unitID, addr.Offset, binaryBigEndianU16(bs)); err != nil {
+			if err := d.writeHoldingWord(ctx, c, unitID, addr.Offset, binaryBigEndianU16(bs)); err != nil {
 				d.recordIOError(ctx, c, err)
 				return err
 			}
@@ -1021,7 +1113,7 @@ func (d *driverImpl) writeOne(ctx context.Context, c busClient, unitID byte, add
 			copy(buf, []byte(s))
 			regs := bytesToU16(buf)
 			if len(regs) == 1 {
-				if err := c.WriteSingleRegisterWithSlaveIDContext(ctx, unitID, addr.Offset, regs[0]); err != nil {
+				if err := d.writeHoldingWord(ctx, c, unitID, addr.Offset, regs[0]); err != nil {
 					d.recordIOError(ctx, c, err)
 					return err
 				}
@@ -1041,7 +1133,7 @@ func (d *driverImpl) writeOne(ctx context.Context, c busClient, unitID byte, add
 			copy(buf, rawBytes)
 			regs := bytesToU16(buf)
 			if len(regs) == 1 {
-				if err := c.WriteSingleRegisterWithSlaveIDContext(ctx, unitID, addr.Offset, regs[0]); err != nil {
+				if err := d.writeHoldingWord(ctx, c, unitID, addr.Offset, regs[0]); err != nil {
 					d.recordIOError(ctx, c, err)
 					return err
 				}
@@ -1061,7 +1153,7 @@ func (d *driverImpl) writeOne(ctx context.Context, c busClient, unitID byte, add
 				return err
 			}
 			if size <= 2 {
-				if err := c.WriteSingleRegisterWithSlaveIDContext(ctx, unitID, addr.Offset, binaryBigEndianU16(bs)); err != nil {
+				if err := d.writeHoldingWord(ctx, c, unitID, addr.Offset, binaryBigEndianU16(bs)); err != nil {
 					d.recordIOError(ctx, c, err)
 					return err
 				}

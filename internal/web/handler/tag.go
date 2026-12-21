@@ -53,6 +53,10 @@ func (h *TagHandler) Create(c *gin.Context) {
 	if t.ID == "" {
 		t.ID = uuid.NewString()
 	}
+	if t.WriteMin != nil && t.WriteMax != nil && *t.WriteMin > *t.WriteMax {
+		errResp(c, http.StatusBadRequest, errors.New("writeMin cannot be greater than writeMax"))
+		return
+	}
 	t.GroupID = groupID
 	if t.Access == "" {
 		t.Access = core.AccessRO
@@ -128,6 +132,10 @@ func (h *TagHandler) Update(c *gin.Context) {
 	}
 	t.Name = strings.TrimSpace(t.Name)
 	t.ID = id
+	if t.WriteMin != nil && t.WriteMax != nil && *t.WriteMin > *t.WriteMax {
+		errResp(c, http.StatusBadRequest, errors.New("writeMin cannot be greater than writeMax"))
+		return
+	}
 	t.SyncLegacyToConfig()
 	existing, err := h.store.GetTag(c.Request.Context(), id)
 	if err != nil {
@@ -236,14 +244,21 @@ func (h *TagHandler) Read(c *gin.Context) {
 	c.JSON(http.StatusOK, v)
 }
 
-// Write 主动写点位。
+// Write 主动写点位（支持可选 readBack 立即回读与 pulseMs 脉冲复位）。
 func (h *TagHandler) Write(c *gin.Context) {
 	id := c.Param("id")
 	var req struct {
-		Value interface{} `json:"value"`
+		Value      interface{} `json:"value"`
+		ReadBack   *bool       `json:"readBack"`
+		PulseMs    int         `json:"pulseMs"`
+		PulseReset interface{} `json:"pulseReset"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		errResp(c, http.StatusBadRequest, err)
+		return
+	}
+	if req.PulseMs < 0 || (req.PulseMs > 0 && (req.PulseMs < core.MinPulseDurationMs || req.PulseMs > core.MaxPulseDurationMs)) {
+		errResp(c, http.StatusBadRequest, fmt.Errorf("%w: pulseMs must be 0 or within [%d, %d]", core.ErrInvalidWriteOptions, core.MinPulseDurationMs, core.MaxPulseDurationMs))
 		return
 	}
 	tag, err := h.store.GetTag(c.Request.Context(), id)
@@ -255,13 +270,50 @@ func (h *TagHandler) Write(c *gin.Context) {
 		errResp(c, http.StatusNotFound, errNotFound)
 		return
 	}
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+
+	readBack := true
+	if req.ReadBack != nil {
+		readBack = *req.ReadBack
+	}
+	timeout := 5 * time.Second
+	if req.PulseMs > 0 {
+		timeout = time.Duration(req.PulseMs)*time.Millisecond + 10*time.Second
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
 	defer cancel()
-	if err := h.runner.WriteTag(ctx, tag.GroupID, id, req.Value); err != nil {
-		errResp(c, http.StatusInternalServerError, err)
+
+	res, err := h.runner.WriteTagWithOptions(ctx, tag.GroupID, id, req.Value, core.WriteOptions{
+		ReadBack:   readBack,
+		PulseMs:    req.PulseMs,
+		PulseReset: req.PulseReset,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, core.ErrTagReadOnly):
+			errResp(c, http.StatusForbidden, err)
+		case errors.Is(err, core.ErrWriteOutOfRange), errors.Is(err, core.ErrInvalidWriteOptions):
+			errResp(c, http.StatusBadRequest, err)
+		default:
+			errResp(c, http.StatusInternalServerError, err)
+		}
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"id": id, "written": true, "value": req.Value})
+	resp := gin.H{
+		"id":      id,
+		"written": res.Written,
+		"value":   res.Value,
+	}
+	if res.PulseMs > 0 {
+		resp["pulseMs"] = res.PulseMs
+		resp["resetValue"] = res.ResetValue
+	}
+	if res.ReadBack != nil {
+		resp["readBack"] = res.ReadBack
+	}
+	if res.ReadBackErr != "" {
+		resp["readBackError"] = res.ReadBackErr
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 // LastValues 返回采集组最近一次采集值。

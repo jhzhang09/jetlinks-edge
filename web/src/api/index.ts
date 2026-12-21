@@ -271,9 +271,34 @@ export interface Tag {
   reportOnChange?: boolean
   minReportIntervalMs?: number
   valueMap?: Record<string, string>
+  writeMin?: number | null
+  writeMax?: number | null
   access: 'ro' | 'wo' | 'rw'
   description?: string
   config: Record<string, any>
+}
+
+export interface TagWriteOptions {
+  readBack?: boolean
+  pulseMs?: number
+  pulseReset?: any
+}
+
+export interface TagWriteResponse {
+  id: string
+  written: boolean
+  value: any
+  pulseMs?: number
+  resetValue?: any
+  readBack?: {
+    tagId: string
+    name: string
+    value: any
+    quality: string
+    time: string
+    error?: string
+  }
+  readBackError?: string
 }
 
 export function listTags(groupId: string) {
@@ -291,8 +316,8 @@ export function deleteTag(id: string) {
 export function readTag(id: string) {
   return http.post(`/tags/${id}/read`).then((r: any) => r.data)
 }
-export function writeTag(id: string, value: any) {
-  return http.post(`/tags/${id}/write`, { value }).then((r: any) => r.data)
+export function writeTag(id: string, value: any, options?: TagWriteOptions) {
+  return http.post(`/tags/${id}/write`, { value, ...(options || {}) }).then((r: any) => r.data as TagWriteResponse)
 }
 export function lastValues(groupId: string) {
   return http.get(`/groups/${groupId}/values`).then((r: any) => r.data as Record<string, { value: any; raw?: any; quality: string; error?: string; time: string }>)

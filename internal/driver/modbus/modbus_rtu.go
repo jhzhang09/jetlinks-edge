@@ -37,6 +37,7 @@ func RTUDescriptor() core.ExtensionDescriptor {
 			{Key: "stopBits", Label: "停止位", Type: core.ConfigFieldSelect, DefaultValue: "1", Options: []core.ConfigOption{{Label: "1", Value: "1"}, {Label: "2", Value: "2"}}},
 			{Key: "timeout", Label: "请求超时", Type: core.ConfigFieldText, DefaultValue: "3s", Placeholder: "3s"},
 			{Key: "frameDelay", Label: "帧间静默", Type: core.ConfigFieldText, Required: false, Placeholder: "auto"},
+			{Key: "forceSingleWriteFC16", Label: "单寄存器强制 FC16", Type: core.ConfigFieldBoolean, DefaultValue: false, Description: "兼容不支持 FC06 的从站，写单个保持寄存器时也使用 FC16 (0x10)"},
 		},
 		ConfigSchema: modbusGroupSchema(),
 		TagSchema:    modbusTagSchema(),
@@ -127,15 +128,40 @@ func parseRTUConfig(m map[string]interface{}) (ModbusConfig, error) {
 	}
 	unitID := byte(configInt(m, "unitId", 1))
 	return ModbusConfig{
-		SerialPort: port,
-		Baud:       baud,
-		DataBits:   dataBits,
-		Parity:     parity,
-		StopBits:   stopBits,
-		Timeout:    timeout,
-		FrameDelay: frameDelay,
-		UnitID:     unitID,
+		SerialPort:           port,
+		Baud:                 baud,
+		DataBits:             dataBits,
+		Parity:               parity,
+		StopBits:             stopBits,
+		Timeout:              timeout,
+		FrameDelay:           frameDelay,
+		UnitID:               unitID,
+		ForceSingleWriteFC16: configBool(m, "forceSingleWriteFC16"),
 	}, nil
+}
+
+func configBool(m map[string]interface{}, key string) bool {
+	if m == nil {
+		return false
+	}
+	v, ok := m[key]
+	if !ok || v == nil {
+		return false
+	}
+	switch b := v.(type) {
+	case bool:
+		return b
+	case string:
+		s := strings.ToLower(strings.TrimSpace(b))
+		return s == "true" || s == "1" || s == "yes"
+	case int:
+		return b != 0
+	case int64:
+		return b != 0
+	case float64:
+		return b != 0
+	}
+	return false
 }
 
 func configString(m map[string]interface{}, key string) string {

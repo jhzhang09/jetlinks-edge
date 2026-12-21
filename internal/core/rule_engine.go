@@ -30,6 +30,7 @@ type RuleAction struct {
 	TargetTagID   string      `json:"targetTagId,omitempty"`
 	TargetTagName string      `json:"targetTagName,omitempty"`
 	Value         interface{} `json:"value,omitempty"`
+	PulseMs       int         `json:"pulseMs,omitempty"`
 }
 
 // EdgeRule 表示存储在网关本地的边缘联动规则。
@@ -634,12 +635,18 @@ func (e *RuleEngine) executeActions(ctx context.Context, rule EdgeRule, batch Sa
 				zap.L().Warn("rule write_tag skipped: unresolved targetTagId", zap.String("ruleId", rule.ID))
 				continue
 			}
-			if err := e.runner.WriteTag(ctx, targetGroupID, targetTagID, action.Value); err != nil {
+			var writeErr error
+			if action.PulseMs > 0 {
+				_, writeErr = e.runner.WriteTagWithOptions(ctx, targetGroupID, targetTagID, action.Value, WriteOptions{PulseMs: action.PulseMs})
+			} else {
+				writeErr = e.runner.WriteTag(ctx, targetGroupID, targetTagID, action.Value)
+			}
+			if writeErr != nil {
 				zap.L().Warn("rule write_tag failed",
 					zap.String("ruleId", rule.ID),
 					zap.String("targetGroupId", targetGroupID),
 					zap.String("targetTagId", targetTagID),
-					zap.Error(err))
+					zap.Error(writeErr))
 			}
 
 		case "emit_event":

@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -378,6 +379,213 @@ func (r *Runner) ReadTag(ctx context.Context, groupID, tagID string) (TagValue, 
 	return TagValue{}, errors.New("tag not found")
 }
 
+const (
+	// MinPulseDurationMs 最小脉冲保持时长（毫秒）。
+	MinPulseDurationMs = 10
+	// MaxPulseDurationMs 最大脉冲保持时长（毫秒）。
+	MaxPulseDurationMs = 60000
+)
+
+// WriteOptions 描述单点位主动写入时的可选控制行为（通用能力）。
+type WriteOptions struct {
+	ReadBack   bool        `json:"readBack"`
+	PulseMs    int         `json:"pulseMs"`
+	PulseReset interface{} `json:"pulseReset"`
+}
+
+// WriteResult 描述单点位主动写入的执行结果（含可选脉冲复位值与回读快照）。
+type WriteResult struct {
+	TagID       string      `json:"tagId"`
+	Written     bool        `json:"written"`
+	Value       interface{} `json:"value"`
+	PulseMs     int         `json:"pulseMs,omitempty"`
+	ResetValue  interface{} `json:"resetValue,omitempty"`
+	ReadBack    *TagValue   `json:"readBack,omitempty"`
+	ReadBackErr string      `json:"readBackError,omitempty"`
+}
+
+func validateTagWriteBounds(t Tag, value interface{}) error {
+	if t.WriteMin == nil && t.WriteMax == nil {
+		return nil
+	}
+	num, ok := asFloat64(value)
+	if !ok {
+		return nil
+	}
+	if t.WriteMin != nil && num < *t.WriteMin {
+		return fmt.Errorf("%w: %v < min %v", ErrWriteOutOfRange, num, *t.WriteMin)
+	}
+	if t.WriteMax != nil && num > *t.WriteMax {
+		return fmt.Errorf("%w: %v > max %v", ErrWriteOutOfRange, num, *t.WriteMax)
+	}
+	return nil
+}
+
+func resolvePulseResetValue(t Tag, value interface{}, explicit interface{}) (interface{}, error) {
+	if explicit != nil {
+		return explicit, nil
+	}
+	if b, ok := value.(bool); ok {
+		return !b, nil
+	}
+	if t.Type == TypeBool {
+		switch v := value.(type) {
+		case string:
+			switch strings.ToLower(strings.TrimSpace(v)) {
+			case "true", "1", "yes", "on":
+				return false, nil
+			case "false", "0", "no", "off":
+				return true, nil
+			}
+		case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+			if n, ok := asFloat64(v); ok {
+				return n == 0, nil
+			}
+		}
+		return false, nil
+	}
+	if _, ok := asFloat64(value); ok {
+		return float64(0), nil
+	}
+	return nil, fmt.Errorf("%w: pulseReset is required for tag type %s", ErrInvalidWriteOptions, t.Type)
+}
+
+func (r *Runner) lookupRunningGroupTag(groupID, tagID string) (*groupRuntime, Tag, error) {
+	r.mu.RLock()
+	gr, ok := r.groups[groupID]
+	r.mu.RUnlock()
+	if !ok {
+		return nil, Tag{}, errors.New("group not running")
+	}
+	for _, t := range mergeGroupConfig(gr.group.Tags, gr.group.Config) {
+		if t.ID == tagID {
+			return gr, t, nil
+		}
+	}
+	return gr, Tag{}, errors.New("tag not found")
+}
+
+// WriteTagWithOptions 主动写单个点位，并支持脉冲保持后自动复位与写后立即回读推送 SSE/EventBus。
+func (r *Runner) WriteTagWithOptions(ctx context.Context, groupID, tagID string, value interface{}, opts WriteOptions) (WriteResult, error) {
+	if opts.PulseMs < 0 || (opts.PulseMs > 0 && (opts.PulseMs < MinPulseDurationMs || opts.PulseMs > MaxPulseDurationMs)) {
+		return WriteResult{}, fmt.Errorf("%w: pulseMs must be 0 or within [%d, %d]", ErrInvalidWriteOptions, MinPulseDurationMs, MaxPulseDurationMs)
+	}
+	gr, t, err := r.lookupRunningGroupTag(groupID, tagID)
+	if err != nil {
+		return WriteResult{}, err
+	}
+	if t.Access == AccessRO {
+		return WriteResult{}, ErrTagReadOnly
+	}
+	if err := validateTagWriteBounds(t, value); err != nil {
+		return WriteResult{}, err
+	}
+
+	var resetVal interface{}
+	if opts.PulseMs > 0 {
+		resetVal, err = resolvePulseResetValue(t, value, opts.PulseReset)
+		if err != nil {
+			return WriteResult{}, err
+		}
+		if err := validateTagWriteBounds(t, resetVal); err != nil {
+			return WriteResult{}, fmt.Errorf("pulse reset value invalid: %w", err)
+		}
+	}
+
+	if err := r.WriteTag(ctx, groupID, tagID, value); err != nil {
+		return WriteResult{}, err
+	}
+
+	res := WriteResult{
+		TagID:   tagID,
+		Written: true,
+		Value:   value,
+	}
+
+	if opts.PulseMs > 0 {
+		res.PulseMs = opts.PulseMs
+		res.ResetValue = resetVal
+
+		writeTimeout := r.writeTimeout
+		if writeTimeout <= 0 {
+			writeTimeout = 3 * time.Second
+		}
+
+		timer := time.NewTimer(time.Duration(opts.PulseMs) * time.Millisecond)
+		defer timer.Stop()
+
+		cancelled := false
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			cancelled = true
+		}
+
+		// 安全保障：即使请求上下文在脉冲保持期间被取消，仍使用独立超时上下文尝试复位。
+		resetCtx, cancelReset := context.WithTimeout(context.Background(), writeTimeout)
+		resetErr := r.WriteTag(resetCtx, groupID, tagID, resetVal)
+		cancelReset()
+		if cancelled {
+			if resetErr != nil {
+				return res, fmt.Errorf("pulse canceled (%w); reset failed: %v", ctx.Err(), resetErr)
+			}
+			return res, ctx.Err()
+		}
+		if resetErr != nil {
+			return res, fmt.Errorf("pulse reset write failed: %w", resetErr)
+		}
+	}
+
+	if opts.ReadBack && t.Access != AccessWO {
+		readTimeout := r.readTimeout
+		if readTimeout <= 0 {
+			readTimeout = 3 * time.Second
+		}
+		prevVals := r.valueCache.GetGroupValues(groupID)
+		prev, hadPrev := prevVals[tagID]
+
+		rbCtx, cancelRB := context.WithTimeout(ctx, readTimeout)
+		tv, rbErr := r.ReadTag(rbCtx, groupID, tagID)
+		cancelRB()
+		if rbErr != nil {
+			res.ReadBackErr = rbErr.Error()
+		} else {
+			res.ReadBack = &tv
+			now := tv.Time
+			if now.IsZero() {
+				now = time.Now()
+			}
+			var reportVals, changes []TagValue
+			if tv.Quality == QualityGood {
+				reportVals = []TagValue{tv}
+			}
+			if !hadPrev || !equalValue(prev, tv) {
+				changes = []TagValue{tv}
+			}
+			batch := SampleBatch{
+				GroupID:      gr.group.ID,
+				ConnectionID: gr.group.ConnectionID,
+				Driver:       gr.group.Driver,
+				GroupName:    gr.group.Name,
+				Device:       gr.group.Device,
+				Bindings:     resolveGroupBindings(gr.group),
+				Values:       []TagValue{tv},
+				ReportValues: reportVals,
+				Changes:      changes,
+				Timestamp:    now,
+			}
+			r.eventBus.Publish("group/data/"+gr.group.ID, Event{
+				Topic:     "group/data/" + gr.group.ID,
+				Type:      "batch",
+				Timestamp: now,
+				Payload:   batch,
+			})
+		}
+	}
+
+	return res, nil
+}
+
 // WriteTag 主动写单个点位（供 Web API、规则引擎或北向指令调用）。
 func (r *Runner) WriteTag(ctx context.Context, groupID, tagID string, value interface{}) error {
 	r.mu.RLock()
@@ -399,6 +607,9 @@ func (r *Runner) WriteTag(ctx context.Context, groupID, tagID string, value inte
 		if t.ID == tagID {
 			if t.Access == AccessRO {
 				return ErrTagReadOnly
+			}
+			if err := validateTagWriteBounds(t, value); err != nil {
+				return err
 			}
 			transformed := r.pipeline.TransformWrite(t, value)
 
@@ -447,6 +658,10 @@ func (r *Runner) WriteTags(ctx context.Context, groupID string, tagValues map[st
 		}
 		if t.Access == AccessRO {
 			out = append(out, TagWriteResult{TagID: id, Error: ErrTagReadOnly})
+			continue
+		}
+		if err := validateTagWriteBounds(t, val); err != nil {
+			out = append(out, TagWriteResult{TagID: id, Error: err})
 			continue
 		}
 		batch = append(batch, TagWrite{Tag: t, Value: r.pipeline.TransformWrite(t, val)})

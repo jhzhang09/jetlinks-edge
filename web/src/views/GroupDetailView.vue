@@ -11,7 +11,6 @@ import {
   deleteTag,
   batchTags,
   readTag,
-  writeTag,
   lastValues,
   configDefaults,
   browseOPCUA,
@@ -26,6 +25,7 @@ import {
   type ExtensionDescriptor,
   type Group,
   type Tag,
+  type TagWriteResponse,
   type ImportTagsResult,
   type SampleBatch,
   type HistorySample,
@@ -36,6 +36,7 @@ import { formatGoDateTime, formatGoTime } from '@/utils/time'
 import { apiErrorMessage } from '@/utils/error'
 import DynamicConfigForm from '@/components/DynamicConfigForm.vue'
 import HistoryTrendChart from '@/components/HistoryTrendChart.vue'
+import TagWriteModal from '@/components/TagWriteModal.vue'
 
 const { t } = useI18n()
 const route = useRoute(); const router = useRouter(); const msg = useMessage(); const dialog = useDialog()
@@ -376,8 +377,8 @@ watch(groupId, () => {
   historyQuality.value = ''
   historyLimit.value = 200
   commission.value = { conn: '', read: '', north: '' }
-  writeTarget.value = null
-  writeValue.value = ''
+  writeModalOpen.value = false
+  writeModalTag.value = null
   tagSearch.value = ''
   badTagsOnly.value = false
   stopFallbackPolling()
@@ -742,15 +743,19 @@ async function onExportHistory(format: 'csv' | 'json') {
     historyExporting.value = false
   }
 }
-const writeValue = ref(''); const writeTarget = ref<string | null>(null)
-async function onWrite(id: string) {
-  if (writeTarget.value !== id) { writeTarget.value = id; writeValue.value = ''; return }
-  let val: any = writeValue.value
-  if (val === 'true') val = true; else if (val === 'false') val = false; else if (!isNaN(Number(val)) && val !== '') val = Number(val)
-  try {
-    await writeTag(id, val); msg.success(t('tags.write_ok')); writeTarget.value = null
-  } catch (err: any) {
-    msg.error(apiErrorMessage(err, t('common.save_failed')))
+const writeModalOpen = ref(false)
+const writeModalTag = ref<Tag | null>(null)
+function openWriteModal(tg: Tag) {
+  writeModalTag.value = tg
+  writeModalOpen.value = true
+}
+function onTagWritten(res: TagWriteResponse) {
+  if (!res.readBack) return
+  liveValues.value[res.readBack.tagId] = {
+    value: res.readBack.value,
+    quality: res.readBack.quality,
+    error: res.readBack.error,
+    time: res.readBack.time
   }
 }
 const qTag = (q: string) => t(q === 'good' ? 'tags.quality_good' : 'tags.quality_bad')
@@ -828,27 +833,13 @@ const cols = computed(() => {
     {
       title: t('devices.col_actions'),
       key: 'action',
-      width: 340,
+      width: 260,
       render: (tg: Tag) => h(NSpace, { size: 6, wrap: false, align: 'center' }, () => [
         h(NButton, { class: 'ops-mini-button', size: 'small', onClick: () => startEdit(tg) }, () => t('tags.edit')),
-        h(NButton, { class: 'ops-mini-button', size: 'small', type: 'info', onClick: () => onRead(tg.id) }, () => t('tags.read')),
-        ...(writeTarget.value === tg.id
-          ? [
-              h(NInput, {
-                size: 'small',
-                value: writeValue.value,
-                'onUpdate:value': (v: string) => writeValue.value = v,
-                placeholder: t('tags.val'),
-                onKeyup: (e: KeyboardEvent) => {
-                  if (e.key === 'Enter') onWrite(tg.id)
-                  else if (e.key === 'Escape') writeTarget.value = null
-                },
-                style: 'width:96px'
-              }),
-              h(NButton, { class: 'ops-mini-button', size: 'small', type: 'warning', onClick: () => onWrite(tg.id) }, () => t('tags.confirm')),
-              h(NButton, { class: 'ops-mini-button', size: 'small', onClick: () => { writeTarget.value = null } }, () => '×')
-            ]
-          : [h(NButton, { class: 'ops-mini-button', size: 'small', type: 'warning', onClick: () => onWrite(tg.id) }, () => t('tags.write'))]),
+        h(NButton, { class: 'ops-mini-button', size: 'small', type: 'info', disabled: tg.access === 'wo', onClick: () => onRead(tg.id) }, () => t('tags.read')),
+        ...(tg.access === 'rw' || tg.access === 'wo'
+          ? [h(NButton, { class: 'ops-mini-button', size: 'small', type: 'warning', onClick: () => openWriteModal(tg) }, () => t('tags.write'))]
+          : []),
         h(NButton, { class: 'ops-mini-button', size: 'small', type: 'error', onClick: () => onDelete(tg) }, () => t('tags.del'))
       ])
     }
@@ -978,6 +969,8 @@ const cols = computed(() => {
             <n-form-item :label="t('tag.deadband')"><n-input-number v-model:value="form.deadband" :min="0" :step="0.1" style="width:100%" /></n-form-item>
             <n-form-item :label="t('tag.report_on_change')"><n-switch v-model:value="form.reportOnChange" /></n-form-item>
             <n-form-item :label="t('tag.min_report_ms')"><n-input-number v-model:value="form.minReportIntervalMs" :min="0" style="width:100%" /></n-form-item>
+            <n-form-item :label="t('tags.write_min')"><n-input-number v-model:value="form.writeMin" clearable style="width:100%" /></n-form-item>
+            <n-form-item :label="t('tags.write_max')"><n-input-number v-model:value="form.writeMax" clearable style="width:100%" /></n-form-item>
             <n-form-item class="full" :label="t('tag.value_map')"><n-input v-model:value="createValueMapText" type="textarea" :rows="2" placeholder='{"1":"ON","0":"OFF"}' /></n-form-item>
           </div>
         </div>
@@ -1010,6 +1003,8 @@ const cols = computed(() => {
             <n-form-item :label="t('tag.deadband')"><n-input-number v-model:value="editing!.deadband" :min="0" :step="0.1" style="width:100%" /></n-form-item>
             <n-form-item :label="t('tag.report_on_change')"><n-switch v-model:value="editing!.reportOnChange" /></n-form-item>
             <n-form-item :label="t('tag.min_report_ms')"><n-input-number v-model:value="editing!.minReportIntervalMs" :min="0" style="width:100%" /></n-form-item>
+            <n-form-item :label="t('tags.write_min')"><n-input-number v-model:value="editing!.writeMin" clearable style="width:100%" /></n-form-item>
+            <n-form-item :label="t('tags.write_max')"><n-input-number v-model:value="editing!.writeMax" clearable style="width:100%" /></n-form-item>
             <n-form-item class="full" :label="t('tag.value_map')"><n-input v-model:value="editValueMapText" type="textarea" :rows="2" placeholder='{"1":"ON","0":"OFF"}' /></n-form-item>
           </div>
         </div>
@@ -1083,6 +1078,14 @@ const cols = computed(() => {
         </div>
       </n-spin>
     </n-modal>
+
+    <TagWriteModal
+      v-model:show="writeModalOpen"
+      :tag="writeModalTag"
+      :current-value="writeModalTag ? liveValues[writeModalTag.id]?.value : undefined"
+      :current-quality="writeModalTag ? liveValues[writeModalTag.id]?.quality : undefined"
+      @written="onTagWritten"
+    />
   </div>
 </template>
 

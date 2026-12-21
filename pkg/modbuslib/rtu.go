@@ -422,6 +422,26 @@ func (c *RTUClient) WriteSingleRegisterWithSlaveIDContext(ctx context.Context, s
 	return err
 }
 
+func (c *RTUClient) WriteMultipleCoilsWithSlaveIDContext(ctx context.Context, slaveID byte, addr uint16, values []bool) error {
+	n := uint16(len(values))
+	if n < 1 || n > 1968 {
+		return errors.New("quantity out of range (1-1968)")
+	}
+	byteCount := (int(n) + 7) / 8
+	pdu := make([]byte, 6+byteCount)
+	pdu[0] = 0x0F
+	binary.BigEndian.PutUint16(pdu[1:3], addr)
+	binary.BigEndian.PutUint16(pdu[3:5], n)
+	pdu[5] = byte(byteCount)
+	for i, v := range values {
+		if v {
+			pdu[6+i/8] |= 1 << (uint(i) % 8)
+		}
+	}
+	_, err := c.request(ctx, slaveID, pdu, -1)
+	return err
+}
+
 func (c *RTUClient) WriteMultipleRegistersWithSlaveIDContext(ctx context.Context, slaveID byte, addr uint16, values []uint16) error {
 	n := uint16(len(values))
 	if n < 1 || n > 123 {

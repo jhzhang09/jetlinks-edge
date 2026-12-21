@@ -161,6 +161,13 @@ func (m *mockModbusPLC) handlePDU(uid byte, pdu []byte) []byte {
 			binary.BigEndian.PutUint16(resp[2+int(i)*2:], m.regs[keyU32(uid, start+i)])
 		}
 		return resp
+	case 0x05:
+		addr := binary.BigEndian.Uint16(pdu[1:3])
+		val := binary.BigEndian.Uint16(pdu[3:5])
+		m.coils[keyU32(uid, addr)] = val == 0xFF00
+		out := make([]byte, len(pdu))
+		copy(out, pdu)
+		return out
 	case 0x06:
 		addr := binary.BigEndian.Uint16(pdu[1:3])
 		val := binary.BigEndian.Uint16(pdu[3:5])
@@ -168,6 +175,15 @@ func (m *mockModbusPLC) handlePDU(uid byte, pdu []byte) []byte {
 		out := make([]byte, len(pdu))
 		copy(out, pdu)
 		return out
+	case 0x0F:
+		start := binary.BigEndian.Uint16(pdu[1:3])
+		qty := binary.BigEndian.Uint16(pdu[3:5])
+		data := pdu[6:]
+		for i := uint16(0); i < qty; i++ {
+			bit := (data[i/8] & (1 << (i % 8))) != 0
+			m.coils[keyU32(uid, start+i)] = bit
+		}
+		return pdu[:5]
 	case 0x10:
 		start := binary.BigEndian.Uint16(pdu[1:3])
 		qty := binary.BigEndian.Uint16(pdu[3:5])
@@ -432,5 +448,113 @@ func TestBatchWriteTagsCoalescesContiguousRegistersAndTracesFrames(t *testing.T)
 	}
 	if txFrames[0][7] != 0x10 || txFrames[1][7] != 0x06 {
 		t.Fatalf("expected FC16 then FC06, got 0x%02x then 0x%02x", txFrames[0][7], txFrames[1][7])
+	}
+}
+
+func TestBatchWriteTagsCoalescesContiguousCoilsFC15(t *testing.T) {
+	plc := newMockModbusPLC()
+	host, port := plc.start(t)
+
+	drv, err := NewDriver(context.Background(), "m-coil-batch", core.DriverConfig{
+		Config: map[string]interface{}{"host": host, "port": port, "unitId": 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = drv.Disconnect() }()
+
+	var traceMu sync.Mutex
+	var txFrames [][]byte
+	drv.(core.PacketTracer).SetTraceHook(func(dir string, frame []byte, _ string) {
+		if dir != "tx" {
+			return
+		}
+		traceMu.Lock()
+		txFrames = append(txFrames, append([]byte(nil), frame...))
+		traceMu.Unlock()
+	})
+
+	writes := []core.TagWrite{
+		{Tag: core.Tag{ID: "c1", Name: "c1", Address: "00001", Type: core.TypeBool, Access: core.AccessRW}, Value: true},
+		{Tag: core.Tag{ID: "c3", Name: "c3", Address: "00003", Type: core.TypeBool, Access: core.AccessRW}, Value: true},
+		{Tag: core.Tag{ID: "c2", Name: "c2", Address: "00002", Type: core.TypeBool, Access: core.AccessRW}, Value: false},
+		{Tag: core.Tag{ID: "c9", Name: "c9", Address: "00010", Type: core.TypeBool, Access: core.AccessRW}, Value: true},
+	}
+
+	res := drv.(core.BatchTagWriter).WriteTags(context.Background(), writes)
+	for i, r := range res {
+		if r.Error != nil {
+			t.Fatalf("res[%d] unexpected error: %v", i, r.Error)
+		}
+	}
+
+	traceMu.Lock()
+	if len(txFrames) != 2 {
+		traceMu.Unlock()
+		t.Fatalf("expected 2 TX frames (FC15 + FC05), got %d", len(txFrames))
+	}
+	if txFrames[0][7] != 0x0F || txFrames[1][7] != 0x05 {
+		fc0, fc1 := txFrames[0][7], txFrames[1][7]
+		traceMu.Unlock()
+		t.Fatalf("expected FC15 then FC05, got 0x%02x then 0x%02x", fc0, fc1)
+	}
+	traceMu.Unlock()
+
+	readVals, err := drv.ReadTags(context.Background(), []core.Tag{
+		{ID: "c1", Name: "c1", Address: "00001", Type: core.TypeBool, Access: core.AccessRW},
+		{ID: "c2", Name: "c2", Address: "00002", Type: core.TypeBool, Access: core.AccessRW},
+		{ID: "c3", Name: "c3", Address: "00003", Type: core.TypeBool, Access: core.AccessRW},
+		{ID: "c9", Name: "c9", Address: "00010", Type: core.TypeBool, Access: core.AccessRW},
+	})
+	if err != nil {
+		t.Fatalf("read-back coils failed: %v", err)
+	}
+	want := []bool{true, false, true, true}
+	for i, w := range want {
+		if readVals[i].Value != w {
+			t.Fatalf("coil[%d] = %v, want %v", i, readVals[i].Value, w)
+		}
+	}
+}
+
+func TestForceSingleWriteFC16(t *testing.T) {
+	plc := newMockModbusPLC()
+	host, port := plc.start(t)
+
+	drv, err := NewDriver(context.Background(), "m-fc16", core.DriverConfig{
+		Config: map[string]interface{}{
+			"host":                 host,
+			"port":                 port,
+			"unitId":               1,
+			"forceSingleWriteFC16": true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = drv.Disconnect() }()
+
+	var traceMu sync.Mutex
+	var txFrames [][]byte
+	drv.(core.PacketTracer).SetTraceHook(func(dir string, frame []byte, _ string) {
+		if dir != "tx" {
+			return
+		}
+		traceMu.Lock()
+		txFrames = append(txFrames, append([]byte(nil), frame...))
+		traceMu.Unlock()
+	})
+
+	tag := core.Tag{ID: "r1", Name: "setpoint", Address: "40001", Type: core.TypeUInt16, Access: core.AccessRW}
+	if err := drv.WriteTag(context.Background(), tag, 555); err != nil {
+		t.Fatalf("WriteTag failed: %v", err)
+	}
+	if plc.regs[keyU32(1, 0)] != 555 {
+		t.Fatalf("plc reg[0] = %d, want 555", plc.regs[keyU32(1, 0)])
+	}
+	traceMu.Lock()
+	defer traceMu.Unlock()
+	if len(txFrames) != 1 || txFrames[0][7] != 0x10 {
+		t.Fatalf("expected single FC16 (0x10) frame, got %d frames (%v)", len(txFrames), txFrames)
 	}
 }

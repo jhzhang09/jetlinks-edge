@@ -1098,3 +1098,185 @@ func TestRunnerWriteTagAppliesPipelineInverseTransform(t *testing.T) {
 		t.Fatalf("driver received writeValue = %#v (%T), want ~350", driver.writeValue, driver.writeValue)
 	}
 }
+
+type writeSeqDriver struct {
+	mu      sync.Mutex
+	writes  []interface{}
+	readVal TagValue
+	readErr error
+	reads   int
+}
+
+func (d *writeSeqDriver) Name() string                  { return "seq" }
+func (d *writeSeqDriver) Connect(context.Context) error { return nil }
+func (d *writeSeqDriver) Disconnect() error             { return nil }
+func (d *writeSeqDriver) Status() DriverStatus          { return DriverStatus{Connected: true} }
+func (d *writeSeqDriver) ReadTags(_ context.Context, tags []Tag) ([]TagValue, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.reads++
+	if d.readErr != nil {
+		return nil, d.readErr
+	}
+	v := d.readVal
+	if v.TagID == "" {
+		v.TagID = tags[0].ID
+	}
+	if v.Name == "" {
+		v.Name = tags[0].Name
+	}
+	if v.Quality == "" {
+		v.Quality = QualityGood
+	}
+	return []TagValue{v}, nil
+}
+func (d *writeSeqDriver) WriteTag(_ context.Context, _ Tag, value interface{}) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.writes = append(d.writes, value)
+	return nil
+}
+func (d *writeSeqDriver) snapshotWrites() []interface{} {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]interface{}(nil), d.writes...)
+}
+
+func TestRunnerWriteBounds(t *testing.T) {
+	minVal, maxVal := 0.0, 100.0
+	drv := &writeSeqDriver{}
+	runner := NewRunner(NewDriverRegistry(), NewNorthRegistry(), nil)
+	runner.groups["g1"] = &groupRuntime{
+		group: &Group{
+			ID: "g1",
+			Tags: []Tag{{
+				ID:       "t1",
+				Name:     "pct",
+				Type:     TypeFloat64,
+				Access:   AccessRW,
+				WriteMin: &minVal,
+				WriteMax: &maxVal,
+			}},
+		},
+		connRt: &connectionRuntime{conn: &Connection{ID: "c1"}, driver: drv},
+	}
+
+	if err := runner.WriteTag(context.Background(), "g1", "t1", -1); !errors.Is(err, ErrWriteOutOfRange) {
+		t.Fatalf("expected ErrWriteOutOfRange for -1, got %v", err)
+	}
+	if err := runner.WriteTag(context.Background(), "g1", "t1", 101); !errors.Is(err, ErrWriteOutOfRange) {
+		t.Fatalf("expected ErrWriteOutOfRange for 101, got %v", err)
+	}
+	batchRes := runner.WriteTags(context.Background(), "g1", map[string]interface{}{"t1": 150})
+	if len(batchRes) != 1 || !errors.Is(batchRes[0].Error, ErrWriteOutOfRange) {
+		t.Fatalf("expected WriteTags ErrWriteOutOfRange, got %+v", batchRes)
+	}
+	if err := runner.WriteTag(context.Background(), "g1", "t1", 55.5); err != nil {
+		t.Fatalf("valid WriteTag failed: %v", err)
+	}
+	if ws := drv.snapshotWrites(); len(ws) != 1 || ws[0] != 55.5 {
+		t.Fatalf("unexpected writes: %+v", ws)
+	}
+}
+
+func TestRunnerWriteTagWithOptionsReadBackPulseAndCancelReset(t *testing.T) {
+	drv := &writeSeqDriver{readVal: TagValue{Value: true, Quality: QualityGood}}
+	runner := NewRunner(NewDriverRegistry(), NewNorthRegistry(), nil)
+	runner.groups["g1"] = &groupRuntime{
+		group: &Group{
+			ID:   "g1",
+			Name: "G1",
+			Tags: []Tag{
+				{ID: "b1", Name: "out", Type: TypeBool, Access: AccessRW},
+				{ID: "wo1", Name: "cmd", Type: TypeBool, Access: AccessWO},
+			},
+		},
+		connRt: &connectionRuntime{conn: &Connection{ID: "c1"}, driver: drv},
+	}
+
+	sub, unsub := runner.EventBus().Subscribe("group/data/g1", 8)
+	defer unsub()
+
+	// 1. Read-back publishes SampleBatch and updates ValueCache.
+	res, err := runner.WriteTagWithOptions(context.Background(), "g1", "b1", true, WriteOptions{ReadBack: true})
+	if err != nil {
+		t.Fatalf("WriteTagWithOptions readBack failed: %v", err)
+	}
+	if !res.Written || res.ReadBack == nil || res.ReadBack.Value != true {
+		t.Fatalf("unexpected readBack result: %+v", res)
+	}
+	if cached := runner.LastValues("g1"); cached["b1"].Value != true {
+		t.Fatalf("expected cache updated with read-back value, got %+v", cached)
+	}
+	select {
+	case ev := <-sub:
+		batch, ok := ev.Payload.(SampleBatch)
+		if !ok || batch.GroupID != "g1" || len(batch.Values) != 1 || batch.Values[0].Value != true {
+			t.Fatalf("unexpected SampleBatch event: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for read-back EventBus SampleBatch")
+	}
+
+	// 2. Pulse write writes true -> waits -> writes false.
+	drv.mu.Lock()
+	drv.writes = nil
+	drv.readVal = TagValue{Value: false, Quality: QualityGood}
+	drv.mu.Unlock()
+	start := time.Now()
+	res, err = runner.WriteTagWithOptions(context.Background(), "g1", "b1", true, WriteOptions{PulseMs: 40, ReadBack: true})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("pulse write failed: %v", err)
+	}
+	if elapsed < 35*time.Millisecond {
+		t.Fatalf("pulse elapsed %v < 35ms", elapsed)
+	}
+	if res.PulseMs != 40 || res.ResetValue != false || res.ReadBack == nil || res.ReadBack.Value != false {
+		t.Fatalf("unexpected pulse result: %+v", res)
+	}
+	if ws := drv.snapshotWrites(); len(ws) != 2 || ws[0] != true || ws[1] != false {
+		t.Fatalf("expected writes [true false], got %+v", ws)
+	}
+
+	// 3. Cancellation mid-pulse still attempts safety reset.
+	drv.mu.Lock()
+	drv.writes = nil
+	drv.mu.Unlock()
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	_, err = runner.WriteTagWithOptions(cancelCtx, "g1", "b1", true, WriteOptions{PulseMs: 500})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded on canceled pulse, got %v", err)
+	}
+	if ws := drv.snapshotWrites(); len(ws) != 2 || ws[0] != true || ws[1] != false {
+		t.Fatalf("expected safety reset [true false] after cancel, got %+v", ws)
+	}
+
+	// 4. Write-only tag skips read-back cleanly.
+	drv.mu.Lock()
+	prevReads := drv.reads
+	drv.mu.Unlock()
+	res, err = runner.WriteTagWithOptions(context.Background(), "g1", "wo1", true, WriteOptions{ReadBack: true})
+	if err != nil {
+		t.Fatalf("wo write failed: %v", err)
+	}
+	drv.mu.Lock()
+	afterReads := drv.reads
+	drv.mu.Unlock()
+	if afterReads != prevReads || res.ReadBack != nil {
+		t.Fatalf("expected write-only tag to skip read-back (reads %d->%d, res=%+v)", prevReads, afterReads, res)
+	}
+
+	// 5. Read-back error does not fail the already-completed write.
+	drv.mu.Lock()
+	drv.readErr = errors.New("read timeout")
+	drv.mu.Unlock()
+	res, err = runner.WriteTagWithOptions(context.Background(), "g1", "b1", false, WriteOptions{ReadBack: true})
+	if err != nil {
+		t.Fatalf("write should succeed even if read-back fails, got err=%v", err)
+	}
+	if !res.Written || res.ReadBackErr == "" {
+		t.Fatalf("expected Written=true and non-empty ReadBackErr, got %+v", res)
+	}
+}

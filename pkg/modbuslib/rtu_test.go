@@ -202,3 +202,34 @@ func TestRTUClientConcurrentRequests(t *testing.T) {
 		t.Fatalf("flushes = %d, want %d", port.flushes, workers)
 	}
 }
+
+func TestRTUWriteMultipleCoils(t *testing.T) {
+	// 从站 2，FC15，起始地址 0x0013，数量 10 (0x000A)
+	resp := appendCRC([]byte{0x02, 0x0F, 0x00, 0x13, 0x00, 0x0A})
+	port := &scriptPort{resp: resp}
+	client := newRTUClientOn(port, time.Second)
+
+	// 10 个线圈：bits = 1,0,1,1,0,0,1,1 (0xCD), 1,0 (0x01)
+	vals := []bool{true, false, true, true, false, false, true, true, true, false}
+	if err := client.WriteMultipleCoilsWithSlaveIDContext(context.Background(), 2, 0x0013, vals); err != nil {
+		t.Fatalf("WriteMultipleCoils failed: %v", err)
+	}
+	wantPrefix := []byte{0x02, 0x0F, 0x00, 0x13, 0x00, 0x0A, 0x02, 0xCD, 0x01}
+	wantFrame := appendCRC(wantPrefix)
+	if len(port.written) != len(wantFrame) {
+		t.Fatalf("written len = %d, want %d (%x)", len(port.written), len(wantFrame), port.written)
+	}
+	for i := range wantFrame {
+		if port.written[i] != wantFrame[i] {
+			t.Fatalf("frame[%d] = 0x%02x, want 0x%02x (full=%x)", i, port.written[i], wantFrame[i], port.written)
+		}
+	}
+
+	if err := client.WriteMultipleCoilsWithSlaveIDContext(context.Background(), 2, 0, nil); err == nil {
+		t.Fatal("expected error for empty coil slice")
+	}
+	tooMany := make([]bool, 1969)
+	if err := client.WriteMultipleCoilsWithSlaveIDContext(context.Background(), 2, 0, tooMany); err == nil {
+		t.Fatal("expected error for >1968 coils")
+	}
+}

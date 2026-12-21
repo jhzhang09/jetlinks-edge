@@ -17,6 +17,10 @@ var (
 	ErrTagWriteOnly = errors.New("tag is write-only")
 	// ErrTagReadOnly 表示点位不允许写入。
 	ErrTagReadOnly = errors.New("tag is read-only")
+	// ErrWriteOutOfRange 表示写入值超出点位配置的写入上下限。
+	ErrWriteOutOfRange = errors.New("write value out of configured range")
+	// ErrInvalidWriteOptions 表示写入选项不合法（如脉冲时长越界或缺少复位值）。
+	ErrInvalidWriteOptions = errors.New("invalid write options")
 )
 
 // Store 提供南向连接、采集组、点位和北向应用的持久化访问。

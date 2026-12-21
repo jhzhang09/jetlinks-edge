@@ -21,6 +21,8 @@ type TemplateTag struct {
 	ReportOnChange      bool                   `json:"reportOnChange,omitempty"`
 	MinReportIntervalMs int                    `json:"minReportIntervalMs,omitempty"`
 	ValueMap            map[string]string      `json:"valueMap,omitempty"`
+	WriteMin            *float64               `json:"writeMin,omitempty"`
+	WriteMax            *float64               `json:"writeMax,omitempty"`
 	Access              Access                 `json:"access"`
 	Description         string                 `json:"description,omitempty"`
 	Config              map[string]interface{} `json:"config,omitempty"`
@@ -36,6 +38,14 @@ type DeviceTemplate struct {
 	Tags        []TemplateTag          `json:"tags" gorm:"column:tags_json;serializer:json"`
 	CreatedAt   time.Time              `json:"createdAt"`
 	UpdatedAt   time.Time              `json:"updatedAt"`
+}
+
+func cloneFloat64Ptr(v *float64) *float64 {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
 }
 
 // TemplateTagFromTag 从已有运行点位提取模板点位快照。
@@ -64,6 +74,8 @@ func TemplateTagFromTag(t Tag) TemplateTag {
 		ReportOnChange:      t.ReportOnChange,
 		MinReportIntervalMs: t.MinReportIntervalMs,
 		ValueMap:            valMapCopy,
+		WriteMin:            cloneFloat64Ptr(t.WriteMin),
+		WriteMax:            cloneFloat64Ptr(t.WriteMax),
 		Access:              t.Access,
 		Description:         t.Description,
 		Config:              cfgCopy,
@@ -103,6 +115,8 @@ func (tt TemplateTag) ToTag(groupID, tagID string, addressOffset int) Tag {
 		ReportOnChange:      tt.ReportOnChange,
 		MinReportIntervalMs: tt.MinReportIntervalMs,
 		ValueMap:            valMapCopy,
+		WriteMin:            cloneFloat64Ptr(tt.WriteMin),
+		WriteMax:            cloneFloat64Ptr(tt.WriteMax),
 		Access:              access,
 		Description:         tt.Description,
 		Config:              cfg,

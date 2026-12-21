@@ -2,7 +2,29 @@
 
 All notable engineering milestones and architectural upgrades on top of baseline tag `v0.5.1-baseline` (`10b97f0`).
 
-## Phase 6 & 7 Core — Siemens S7 / MQTT Southbound Plugins & SQLite Online Snapshot Backups
+## Universal Tag Write Controls & Modbus Write Compatibility
+
+### Modbus Protocol Write Compatibility
+- **`pkg/modbuslib/rtu.go`**: Added `WriteMultipleCoilsWithSlaveIDContext` (FC15 `0x0F`, LSB-first packing, quantity `1..1968`) with unit test `TestRTUWriteMultipleCoils`.
+- **`internal/driver/modbus`**:
+  - Added `WriteMultipleCoilsWithSlaveIDContext` to `busClient` and extended `WriteTags` (`BatchTagWriter`) to coalesce strictly contiguous same-unit coil writes into FC15 (`0x0F`), falling back to FC05 (`0x05`) for single coils.
+  - Added `forceSingleWriteFC16` connection option (`ModbusConfig.ForceSingleWriteFC16` + TCP/RTU `ConnectionSchema`) routing all single-register holding writes through FC16 (`0x10`) for slaves that reject FC06 (`0x06`).
+  - Added TCP/RTU tests: `TestBatchWriteTagsCoalescesContiguousCoilsFC15`, `TestForceSingleWriteFC16`, and `TestRTUForceSingleWriteFC16AndCoilBatchFC15`.
+
+### General-Purpose Write Bounds, Read-Back & Pulse Write
+- **`internal/core`**:
+  - Added nullable `WriteMin`/`WriteMax` bounds on `Tag` and `TemplateTag`, enforced in `WriteTag`, `WriteTags`, and `WriteTagWithOptions` (`ErrWriteOutOfRange`).
+  - Added `WriteOptions`, `WriteResult`, and `Runner.WriteTagWithOptions` supporting pulse write (`pulseMs` `10..60000`, auto-reset with independent bounded safety reset context on mid-pulse cancellation) and immediate post-write read-back (skipped for `wo` tags) that updates `ValueCache` and broadcasts a `SampleBatch` to `EventBus` for instant SSE refresh.
+  - Added optional `PulseMs` on `RuleAction` (`write_tag`).
+- **`internal/web/handler/tag.go`**: Validated `writeMin <= writeMax` on tag create/update; extended `POST /api/v1/tags/:id/write` with optional `readBack` (default `true`), `pulseMs`, and `pulseReset`, returning structured `readBack`/`readBackError`/`pulseMs`/`resetValue` and mapping `ErrTagReadOnly` → `403`, `ErrWriteOutOfRange`/`ErrInvalidWriteOptions` → `400`. Added `tag_write_test.go`.
+
+### Web Console
+- Added reusable type-adaptive `TagWriteModal.vue` (bool set/reset buttons, `valueMap` selector with raw override, numeric input + auto slider when bounded, pulse mode presets & reset config, read-back switch, and two-step confirmation guard).
+- Replaced inline text inputs with `TagWriteModal` in `GroupDetailView.vue` (also adding `writeMin`/`writeMax` fields and hiding Write on `ro` tags) and `MonitorView.vue`, with immediate local snapshot patch on `readBack`.
+
+---
+
+## Phase 6 & 7 Core (`f12913b`) — Siemens S7 / MQTT Southbound Plugins & SQLite Online Snapshot Backups
 
 ### External v2 Plugins
 - **`cmd/plugins/south-s7` (`siemens-s7`)**: Added zero-dependency pure-Go ISO-on-TCP (RFC 1006 TPKT + COTP + S7comm) v2 southbound driver supporting `DB`/`M`/`I`/`Q` areas, TSAP calculation/override, negotiated PDU chunking (`[240, 960]`), batched reads/writes, `ro` write rejection, `ValidateTag`, and single auto-reconnect retry.

@@ -67,6 +67,8 @@ type Tag struct {
 	ReportOnChange      bool                   `json:"reportOnChange,omitempty"`          // 仅变化上送
 	MinReportIntervalMs int                    `json:"minReportIntervalMs,omitempty"`     // 心跳最小上报周期(ms)
 	ValueMap            map[string]string      `json:"valueMap,omitempty" gorm:"serializer:json"`
+	WriteMin            *float64               `json:"writeMin,omitempty"`                        // 可选写入下限
+	WriteMax            *float64               `json:"writeMax,omitempty"`                        // 可选写入上限
 	Access              Access                 `json:"access" gorm:"type:varchar(8)"`
 	Description         string                 `json:"description" gorm:"type:varchar(256)"`
 	Config              map[string]interface{} `json:"config" gorm:"-"`

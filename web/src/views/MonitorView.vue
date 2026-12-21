@@ -1,21 +1,22 @@
 <script setup lang="ts">
 import { computed, h, onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { NButton, NDataTable, NInput, NSelect, NSpace, NSwitch, useMessage, type DataTableColumns } from 'naive-ui'
+import { NButton, NDataTable, NInput, NSelect, NSwitch, useMessage, type DataTableColumns } from 'naive-ui'
 import {
   listGroups,
   listTags,
   lastValues,
-  writeTag,
   openValueStream,
   type Group,
   type Tag,
+  type TagWriteResponse,
   type SampleBatch,
   type SampleBatchValue
 } from '@/api'
 import { useI18n } from '@/i18n'
 import { formatGoTime } from '@/utils/time'
 import { apiErrorMessage } from '@/utils/error'
+import TagWriteModal, { type WritableTagTarget } from '@/components/TagWriteModal.vue'
 
 interface MonitorRow {
   key: string
@@ -27,6 +28,10 @@ interface MonitorRow {
   address: string
   type: string
   access: 'ro' | 'wo' | 'rw' | string
+  valueMap?: Record<string, string>
+  writeMin?: number | null
+  writeMax?: number | null
+  description?: string
   value: any
   raw: any
   quality: string
@@ -46,8 +51,25 @@ const badQualityOnly = ref(false)
 const paused = ref(false)
 const sseState = ref<'live' | 'connecting' | 'off'>('connecting')
 
-const writeTarget = ref<string | null>(null)
-const writeInput = ref('')
+const writeModalOpen = ref(false)
+const writeRowKey = ref<string | null>(null)
+const writeTagTarget = computed<WritableTagTarget | null>(() => {
+  if (!writeRowKey.value) return null
+  const r = rowsMap.value[writeRowKey.value]
+  if (!r) return null
+  return {
+    id: r.tagId,
+    name: r.tagName,
+    address: r.address,
+    type: r.type,
+    access: r.access,
+    valueMap: r.valueMap,
+    writeMin: r.writeMin,
+    writeMax: r.writeMax,
+    description: r.description
+  }
+})
+const writeCurrentRow = computed(() => (writeRowKey.value ? rowsMap.value[writeRowKey.value] : null))
 
 let sseSource: EventSource | null = null
 let sseRetry: number | null = null
@@ -91,6 +113,10 @@ function applySampleValue(groupId: string, groupName: string, tv: SampleBatchVal
     address: existing?.address || '—',
     type: existing?.type || '—',
     access: existing?.access || 'ro',
+    valueMap: existing?.valueMap,
+    writeMin: existing?.writeMin,
+    writeMax: existing?.writeMax,
+    description: existing?.description,
     value: tv.value,
     raw: tv.raw,
     quality: tv.quality,
@@ -125,6 +151,10 @@ async function loadMetadataAndSnapshot() {
             address: addr,
             type: tg.type,
             access: tg.access,
+            valueMap: tg.valueMap,
+            writeMin: tg.writeMin,
+            writeMax: tg.writeMax,
+            description: tg.description,
             value: valObj ? valObj.value : undefined,
             raw: valObj ? valObj.raw : undefined,
             quality: valObj ? valObj.quality : 'uncertain',
@@ -217,22 +247,21 @@ onUnmounted(() => {
   closeEventSource(prev)
 })
 
-async function onWriteRow(row: MonitorRow) {
-  if (writeTarget.value !== row.tagId) {
-    writeTarget.value = row.tagId
-    writeInput.value = row.value !== undefined && row.value !== null ? String(row.value) : ''
-    return
-  }
-  let val: any = writeInput.value
-  if (val === 'true') val = true
-  else if (val === 'false') val = false
-  else if (val !== '' && !isNaN(Number(val))) val = Number(val)
-  try {
-    await writeTag(row.tagId, val)
-    msg.success(t('tags.write_ok'))
-    writeTarget.value = null
-  } catch (err: any) {
-    msg.error(apiErrorMessage(err, t('common.save_failed')))
+function openWriteModal(row: MonitorRow) {
+  writeRowKey.value = row.key
+  writeModalOpen.value = true
+}
+
+function onTagWritten(res: TagWriteResponse) {
+  if (!res.readBack || !writeRowKey.value) return
+  const existing = rowsMap.value[writeRowKey.value]
+  if (!existing) return
+  rowsMap.value[writeRowKey.value] = {
+    ...existing,
+    value: res.readBack.value,
+    quality: res.readBack.quality,
+    error: res.readBack.error,
+    time: res.readBack.time
   }
 }
 
@@ -303,26 +332,10 @@ const columns = computed<DataTableColumns<MonitorRow>>(() => [
   {
     title: t('dash.col_actions'),
     key: 'action',
-    width: 220,
+    width: 120,
     render: r => {
-      if (r.access !== 'rw' && r.access !== 'wo') return h('span', { style: 'color: var(--dim); font-size: 12px;' }, 'RO')
-      if (writeTarget.value === r.tagId) {
-        return h(NSpace, { size: 6, wrap: false, align: 'center' }, () => [
-          h(NInput, {
-            size: 'small',
-            value: writeInput.value,
-            'onUpdate:value': (v: string) => { writeInput.value = v },
-            onKeyup: (e: KeyboardEvent) => {
-              if (e.key === 'Enter') void onWriteRow(r)
-              else if (e.key === 'Escape') writeTarget.value = null
-            },
-            style: 'width: 96px;'
-          }),
-          h(NButton, { class: 'ops-mini-button', size: 'small', type: 'warning', onClick: () => onWriteRow(r) }, () => t('tags.confirm')),
-          h(NButton, { class: 'ops-mini-button', size: 'small', onClick: () => { writeTarget.value = null } }, () => '×')
-        ])
-      }
-      return h(NButton, { class: 'ops-mini-button', size: 'small', type: 'warning', onClick: () => onWriteRow(r) }, () => t('monitor.write'))
+      if (r.access !== 'rw' && r.access !== 'wo') return h('span', { style: 'color: var(--dim); font-size: 12px;' }, t('write.readonly'))
+      return h(NButton, { class: 'ops-mini-button', size: 'small', type: 'warning', onClick: () => openWriteModal(r) }, () => t('monitor.write'))
     }
   }
 ])
@@ -372,6 +385,14 @@ const columns = computed<DataTableColumns<MonitorRow>>(() => [
         </template>
       </n-data-table>
     </div>
+
+    <TagWriteModal
+      v-model:show="writeModalOpen"
+      :tag="writeTagTarget"
+      :current-value="writeCurrentRow?.value"
+      :current-quality="writeCurrentRow?.quality"
+      @written="onTagWritten"
+    />
   </div>
 </template>
 
