@@ -2,6 +2,26 @@
 
 All notable engineering milestones and architectural upgrades on top of baseline tag `v0.5.1-baseline` (`10b97f0`).
 
+## Phase 5 — Protocol Expansion, Edge Rule Depth & Production Ops Hardening
+
+### External v2 Plugins
+- **`cmd/plugins/south-http` (`http-poller`)**: Added v2 HTTP/REST JSON polling plugin with per-endpoint request coalescing, dot/bracket JSONPath extraction, Bearer/Basic/Header auth, `ValidateTag`, and templated HTTP write-back (rejecting `ro` tags).
+- **`cmd/plugins/north-influxdb` (`influxdb-line`)**: Added v2 InfluxDB Line Protocol northbound plugin with strict escaping, `org`/`bucket`/`precision`/`token` support, `extraTagsJson`, binding overrides (`measurementOverride`), event tagging, and transient-only retry.
+- Updated `Makefile` `plugins` target, `plugins/README.md`, `docs/external-plugins.md`, and extended `internal/externalplugin/plugins_e2e_test.go` to verify all 4 v2 plugins end-to-end.
+
+### Edge Rule Engine Depth & Event Routing
+- Added `between`, `outside`, `contains`, `changed`, and `delta_gt` operators (with per-rule+group previous good-value tracking and `unknown=true` on missing previous sample) and `EvaluateRuleConditionsWithPrev`.
+- Added message template rendering (`{{rule}}`, `{{ruleId}}`, `{{group}}`, `{{groupId}}`, `{{timestamp}}`, `{{tag.<name>}}`) for `raise_alarm`, `emit_event`, and `log`.
+- Added `emit_event` action and `Runner.EmitGroupEvent` routing `NorthMessage{Type:"event"}` to `jetlinksmqtt` (`/{gwPid}/{gwDid}/child/{childDid}/event/{eventId}`) and generic `mqtt` (preserving `type`, `event`, `data`).
+- Added `GET /api/v1/rules/runtime`, `jetlinks_edge_rules_triggered_total`, fixed `jetlinks_edge_north_queue_depth` metric key mapping, and updated `RulesView.vue` with new operators, `emit_event`, `prevValues` dry-run testing, and a live Runtime status column.
+
+### Production Ops & Diagnostics
+- Added `?dryRun=true` diff preview (`add`/`update`/`remove` ID lists per entity) to `POST /api/v1/config/import`, extracted shared `buildRedactedConfigBundle`, and added the missing config import modal with Diff Preview table in `DashboardView.vue`.
+- Added admin `GET /api/v1/diagnostics/bundle` exporting a redacted offline support bundle (runtime, config, queues, plugins, active alarms, rule runtimes, recent audits) plus Header button in `DashboardView.vue`.
+- Added `docs/roadmap.md` capturing Phases 1–5 and future Phase 6+ direction.
+
+---
+
 ## Phase 4 — Plugin SDK, Practical v2 Plugins, History Trends, DiskQueue Ops & Build Optimization
 
 ### Plugin SDK & External Plugins

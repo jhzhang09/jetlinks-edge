@@ -1,12 +1,18 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { NForm, NFormItem, NInput, NModal, NSelect, useMessage } from 'naive-ui'
+import { NButton, NForm, NFormItem, NInput, NModal, NSelect, useMessage } from 'naive-ui'
 import { useOperations } from '@/composables/useOperations'
 import { useI18n } from '@/i18n'
 import OpsTrendChart from '@/components/OpsTrendChart.vue'
 import { formatGoDateTime } from '@/utils/time'
-import { exportGatewayConfig, importGatewayConfig, type GatewayConfigBundle } from '@/api'
+import {
+  exportGatewayConfig,
+  importGatewayConfig,
+  downloadDiagnosticBundle,
+  type ConfigImportDryRunResult,
+  type GatewayConfigBundle
+} from '@/api'
 
 const router = useRouter()
 const { t } = useI18n()
@@ -21,10 +27,14 @@ const health = overallHealth
 const time = formatGoDateTime
 
 const exporting = ref(false)
+const exportingDiag = ref(false)
 const showImport = ref(false)
 const importing = ref(false)
+const previewing = ref(false)
 const importMode = ref<'merge' | 'replace'>('merge')
 const importText = ref('')
+const importDiff = ref<ConfigImportDryRunResult | null>(null)
+const DIFF_ORDER = ['connections', 'northApps', 'groups', 'bindings', 'tags', 'templates', 'rules']
 
 async function onExportConfig() {
   exporting.value = true
@@ -47,9 +57,22 @@ async function onExportConfig() {
   }
 }
 
+async function onExportDiagnostics() {
+  exportingDiag.value = true
+  try {
+    await downloadDiagnosticBundle()
+    msg.success(t('dash.diagnostics_success'))
+  } catch (err: any) {
+    msg.error(err?.response?.data?.error || err?.message || t('common.load_failed'))
+  } finally {
+    exportingDiag.value = false
+  }
+}
+
 function openImportModal() {
   importMode.value = 'merge'
   importText.value = ''
+  importDiff.value = null
   showImport.value = true
 }
 
@@ -60,8 +83,27 @@ function onSelectImportFile(ev: Event) {
   const reader = new FileReader()
   reader.onload = () => {
     importText.value = String(reader.result || '')
+    importDiff.value = null
   }
   reader.readAsText(file)
+}
+
+async function onPreviewImport() {
+  let bundle: GatewayConfigBundle
+  try {
+    bundle = JSON.parse(importText.value)
+  } catch (err: any) {
+    msg.error(err?.message || 'Invalid JSON')
+    return
+  }
+  previewing.value = true
+  try {
+    importDiff.value = await importGatewayConfig(bundle, importMode.value, { dryRun: true }) as ConfigImportDryRunResult
+  } catch (err: any) {
+    msg.error(err?.response?.data?.error || err?.message || t('common.load_failed'))
+  } finally {
+    previewing.value = false
+  }
 }
 
 async function onImportConfirm() {
@@ -77,6 +119,7 @@ async function onImportConfirm() {
     await importGatewayConfig(bundle, importMode.value)
     msg.success(t('dash.import_success'))
     showImport.value = false
+    importDiff.value = null
     await refresh()
     return true
   } catch (err: any) {
@@ -125,6 +168,7 @@ function getPluginStyle(type: string) {
         <button class="ops-button" @click="router.push('/templates')">{{ t('nav.templates') }}</button>
         <button class="ops-button" :disabled="exporting" @click="onExportConfig">{{ t('dash.export_config') }}</button>
         <button class="ops-button" @click="openImportModal">{{ t('dash.import_config') }}</button>
+        <button class="ops-button" :disabled="exportingDiag" @click="onExportDiagnostics">{{ t('dash.export_diagnostics') }}</button>
         <button class="ops-button primary" @click="router.push('/topology')">{{ t('dash.quick_ops') }}</button>
       </div>
     </div>
@@ -235,6 +279,75 @@ function getPluginStyle(type: string) {
         <tr v-for="group in filteredGroups" :key="group.id" @click="router.push(`/groups/${group.id}`)"><td><b class="state" :class="group.connected ? 'live' : group.enabled ? 'dead' : 'warn'">{{ group.connected ? t('common.online') : group.enabled ? t('common.offline') : t('common.disable') }}</b></td><td class="main-cell">{{ group.name }}</td><td class="ops-mono">{{ group.deviceId || group.id }}</td><td>{{ group.driver }}</td><td>{{ group.intervalMs }} ms</td><td>{{ time(group.lastTime) }}</td><td class="cyan">{{ t('dash.tags_count').replace('{count}', String(group.valueCount)) }}</td><td>{{ t('common.detail') }} ···</td></tr>
       </tbody></table><div v-if="!filteredGroups.length" class="ops-empty">{{ t('dash.empty_groups') }}</div>
     </section>
+
+    <n-modal
+      v-model:show="showImport"
+      class="ops-dialog ops-dialog-wide"
+      preset="dialog"
+      :title="t('dash.import_config')"
+      :positive-text="t('tags.confirm')"
+      :negative-text="t('conn.cancel')"
+      :loading="importing"
+      @positive-click="onImportConfirm"
+    >
+      <n-form label-placement="top" size="small">
+        <n-form-item :label="t('dash.import_mode')">
+          <n-select
+            v-model:value="importMode"
+            :options="[
+              { label: t('dash.import_merge'), value: 'merge' },
+              { label: t('dash.import_replace'), value: 'replace' }
+            ]"
+            @update:value="importDiff = null"
+          />
+        </n-form-item>
+        <div v-if="importMode === 'replace'" class="ops-info" style="margin-bottom: 10px;">
+          <p>{{ t('dash.import_replace_warn') }}</p>
+        </div>
+        <n-form-item :label="t('dash.import_select_file')">
+          <input type="file" accept=".json,application/json" @change="onSelectImportFile" />
+        </n-form-item>
+        <n-form-item :label="t('dash.import_json')">
+          <n-input
+            v-model:value="importText"
+            type="textarea"
+            :rows="8"
+            placeholder='{"version":"1.0","connections":[],"northApps":[],"groups":[]}'
+            @update:value="importDiff = null"
+          />
+        </n-form-item>
+      </n-form>
+
+      <div style="margin-bottom: 12px;">
+        <n-button size="small" :loading="previewing" :disabled="!importText.trim()" @click="onPreviewImport">
+          {{ t('dash.import_dry_run') }}
+        </n-button>
+      </div>
+
+      <div v-if="importDiff" class="ops-panel" style="padding: 10px;">
+        <div style="font-size: 12px; font-weight: 600; margin-bottom: 8px; color: var(--text-strong);">
+          {{ t('dash.import_diff_title') }} ({{ importDiff.mode }})
+        </div>
+        <table class="ops-table">
+          <thead>
+            <tr>
+              <th>{{ t('dash.diff_resource') }}</th>
+              <th>{{ t('dash.diff_add') }}</th>
+              <th>{{ t('dash.diff_update') }}</th>
+              <th>{{ t('dash.diff_remove') }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="key in DIFF_ORDER" :key="key">
+              <td>{{ t('dash.diff_' + key) }}</td>
+              <td :class="importDiff.diff[key]?.add?.length ? 'cyan' : ''">{{ importDiff.diff[key]?.add?.length || 0 }}</td>
+              <td>{{ importDiff.diff[key]?.update?.length || 0 }}</td>
+              <td :style="importDiff.diff[key]?.remove?.length ? 'color: var(--red); font-weight: 600;' : ''">{{ importDiff.diff[key]?.remove?.length || 0 }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </n-modal>
   </div>
 </template>
 

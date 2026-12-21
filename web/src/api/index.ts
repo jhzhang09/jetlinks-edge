@@ -693,8 +693,39 @@ export function exportGatewayConfig() {
   return http.get('/config/export').then((r: any) => r.data as GatewayConfigBundle)
 }
 
-export function importGatewayConfig(bundle: GatewayConfigBundle, mode: 'merge' | 'replace' = 'merge') {
-  return http.post('/config/import', bundle, { params: { mode } }).then((r: any) => r.data)
+export interface ConfigDiffSection {
+  add: string[]
+  update: string[]
+  remove: string[]
+}
+
+export interface ConfigImportDryRunResult {
+  dryRun: boolean
+  mode: 'merge' | 'replace'
+  diff: Record<string, ConfigDiffSection>
+}
+
+export function importGatewayConfig(
+  bundle: GatewayConfigBundle,
+  mode: 'merge' | 'replace' = 'merge',
+  options?: { dryRun?: boolean }
+) {
+  const params: Record<string, any> = { mode }
+  if (options?.dryRun) params.dryRun = 'true'
+  return http.post('/config/import', bundle, { params }).then((r: any) => r.data)
+}
+
+export async function downloadDiagnosticBundle() {
+  const resp = await http.get('/diagnostics/bundle', { responseType: 'blob' })
+  const blob = resp.data instanceof Blob ? resp.data : new Blob([resp.data], { type: 'application/json' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `jetlinks-edge-diagnostics-${new Date().toISOString().slice(0, 10)}.json`
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  URL.revokeObjectURL(url)
 }
 
 export interface AlarmRecord {
@@ -741,13 +772,14 @@ export function resolveAlarm(id: string) {
 
 export interface RuleCondition {
   tagName: string
-  operator: 'gt' | 'gte' | 'lt' | 'lte' | 'eq' | 'neq' | 'bad_quality' | string
+  operator: 'gt' | 'gte' | 'lt' | 'lte' | 'eq' | 'neq' | 'between' | 'outside' | 'contains' | 'changed' | 'delta_gt' | 'bad_quality' | string
   threshold?: any
 }
 
 export interface RuleAction {
-  type: 'raise_alarm' | 'write_tag' | 'log' | string
+  type: 'raise_alarm' | 'write_tag' | 'emit_event' | 'log' | string
   severity?: 'critical' | 'warning' | 'info' | string
+  eventId?: string
   message?: string
   targetGroupId?: string
   targetTagId?: string
@@ -782,11 +814,25 @@ export interface ConditionEvalResult {
 export interface RuleTestResult {
   ruleId: string
   matched: boolean
+  unknown?: boolean
   conditions: ConditionEvalResult[]
+}
+
+export interface RuleRuntimeSnapshot {
+  ruleId: string
+  groupId: string
+  pendingSince?: string
+  lastFired?: string
+  activeAlarm: boolean
+  triggerCount: number
 }
 
 export function listRules() {
   return http.get('/rules').then((r: any) => (r.data.items || []) as EdgeRule[])
+}
+
+export function listRuleRuntimes() {
+  return http.get('/rules/runtime').then((r: any) => r.data as { items: RuleRuntimeSnapshot[]; triggeredTotal: number })
 }
 
 export function getRule(id: string) {
@@ -805,7 +851,10 @@ export function deleteRule(id: string) {
   return http.delete(`/rules/${encodeURIComponent(id)}`).then((r: any) => r.data)
 }
 
-export function testRule(id: string, data?: { groupId?: string; values?: Record<string, any> }) {
+export function testRule(
+  id: string,
+  data?: { groupId?: string; values?: Record<string, any>; prevValues?: Record<string, any> }
+) {
   return http.post(`/rules/${encodeURIComponent(id)}/test`, data || {}).then((r: any) => r.data as RuleTestResult)
 }
 

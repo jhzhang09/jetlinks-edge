@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"go.uber.org/zap"
 )
@@ -93,6 +94,88 @@ func (r *Runner) forwardBatchToNorths(ctx context.Context, batch SampleBatch) {
 				zap.Error(err))
 		}
 	}
+}
+
+// EmitGroupEvent 向采集组绑定的所有运行中北向应用转发一条结构化事件消息（Type="event"）。
+func (r *Runner) EmitGroupEvent(ctx context.Context, groupID, eventID string, data map[string]interface{}) int {
+	if r == nil || groupID == "" {
+		return 0
+	}
+	eventID = strings.TrimSpace(eventID)
+	if eventID == "" {
+		eventID = "rule-event"
+	}
+
+	r.mu.RLock()
+	gr, ok := r.groups[groupID]
+	if !ok || gr == nil || gr.group == nil {
+		r.mu.RUnlock()
+		return 0
+	}
+	g := gr.group
+	bindings := resolveGroupBindings(g)
+	targets := make([]northDeliveryTarget, 0, len(bindings))
+	for _, b := range bindings {
+		nr, exists := r.northApps[b.NorthAppID]
+		if !exists || nr == nil || nr.handler == nil {
+			continue
+		}
+		targets = append(targets, northDeliveryTarget{
+			appID:   b.NorthAppID,
+			handler: nr.handler,
+			binding: b,
+		})
+	}
+	dev := g.Device
+	r.mu.RUnlock()
+
+	if len(targets) == 0 {
+		return 0
+	}
+
+	now := time.Now()
+	payloadData := data
+	if payloadData == nil {
+		payloadData = map[string]interface{}{}
+	}
+
+	r.northCallMu.RLock()
+	defer r.northCallMu.RUnlock()
+	sent := 0
+	for _, target := range targets {
+		prodID := dev.ProductID
+		devID := dev.DeviceID
+		if target.binding.Config != nil {
+			if p, _ := target.binding.Config["productId"].(string); p != "" {
+				prodID = p
+			}
+			if d, _ := target.binding.Config["deviceId"].(string); d != "" {
+				devID = d
+			}
+		}
+		msg := NorthMessage{
+			GroupID:       groupID,
+			ProductID:     prodID,
+			DeviceID:      devID,
+			Type:          "event",
+			Timestamp:     now,
+			BindingConfig: target.binding.Config,
+			Payload: map[string]interface{}{
+				"event": eventID,
+				"data":  payloadData,
+			},
+		}
+		if err := target.handler.OnMessage(ctx, msg); err != nil {
+			zap.L().Warn("north emit event failed",
+				zap.String("groupId", groupID),
+				zap.String("northAppId", target.appID),
+				zap.String("eventId", eventID),
+				zap.Error(err))
+			continue
+		}
+		sent++
+	}
+	return sent
 }
 
 type northDeliveryTarget struct {

@@ -57,8 +57,12 @@ plugins:
 	@mkdir -p plugins
 	CGO_ENABLED=0 $(GO) build -ldflags="$(LDFLAGS)" -o plugins/south-simulator ./cmd/plugins/south-simulator
 	./plugins/south-simulator --print-manifest > plugins/south-simulator.json
+	CGO_ENABLED=0 $(GO) build -ldflags="$(LDFLAGS)" -o plugins/south-http ./cmd/plugins/south-http
+	./plugins/south-http --print-manifest > plugins/south-http.json
 	CGO_ENABLED=0 $(GO) build -ldflags="$(LDFLAGS)" -o plugins/north-webhook ./cmd/plugins/north-webhook
 	./plugins/north-webhook --print-manifest > plugins/north-webhook.json
+	CGO_ENABLED=0 $(GO) build -ldflags="$(LDFLAGS)" -o plugins/north-influxdb ./cmd/plugins/north-influxdb
+	./plugins/north-influxdb --print-manifest > plugins/north-influxdb.json
 
 # ---- 测试与静态检查 ----
 

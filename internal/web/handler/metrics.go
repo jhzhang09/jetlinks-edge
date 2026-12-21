@@ -91,7 +91,11 @@ func (h *MetricsHandler) Metrics(c *gin.Context) {
 			buf.WriteString("# HELP jetlinks_edge_north_queue_depth Current memory/disk pending count per northbound app.\n")
 			buf.WriteString("# TYPE jetlinks_edge_north_queue_depth gauge\n")
 			for _, a := range apps {
-				depth := a.Stats["diskQueueDepth"] + a.Stats["queueDepth"]
+				diskDepth := a.Stats["queueDepth"]
+				if diskDepth == 0 {
+					diskDepth = a.Stats["diskQueueDepth"]
+				}
+				depth := diskDepth + a.Stats["deliveryQueued"]
 				fmt.Fprintf(&buf, "jetlinks_edge_north_queue_depth{app_id=%q} %d\n", a.ID, depth)
 			}
 			buf.WriteString("# HELP jetlinks_edge_north_queue_bytes Current disk queue size in bytes per northbound app.\n")
@@ -133,10 +137,13 @@ func (h *MetricsHandler) Metrics(c *gin.Context) {
 	writeGauge(&buf, "jetlinks_edge_alarms_active_total", "Number of currently active unresolved alarms.", float64(activeAlarms))
 
 	var enabledRules int
+	var triggeredRules uint64
 	if h.rules != nil {
 		enabledRules = h.rules.EnabledCount()
+		triggeredRules = h.rules.TriggeredTotal()
 	}
 	writeGauge(&buf, "jetlinks_edge_rules_enabled_total", "Number of enabled local edge rules.", float64(enabledRules))
+	writeCounter(&buf, "jetlinks_edge_rules_triggered_total", "Total number of times local edge rules have triggered.", float64(triggeredRules))
 
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)

@@ -45,7 +45,9 @@ func TestBuiltExternalPluginsE2E(t *testing.T) {
 	}
 
 	buildAndManifest("github.com/jhzhang09/jetlinks-edge/cmd/plugins/south-simulator", "south-simulator", "south-simulator.json")
+	buildAndManifest("github.com/jhzhang09/jetlinks-edge/cmd/plugins/south-http", "south-http", "south-http.json")
 	buildAndManifest("github.com/jhzhang09/jetlinks-edge/cmd/plugins/north-webhook", "north-webhook", "north-webhook.json")
+	buildAndManifest("github.com/jhzhang09/jetlinks-edge/cmd/plugins/north-influxdb", "north-influxdb", "north-influxdb.json")
 
 	drivers := core.NewDriverRegistry()
 	north := core.NewNorthRegistry()
@@ -59,11 +61,11 @@ func TestBuiltExternalPluginsE2E(t *testing.T) {
 	if errs := mgr.Errors(); len(errs) > 0 {
 		t.Fatalf("unexpected plugin load errors: %+v", errs)
 	}
-	if len(cs.DriverTypes) != 1 || cs.DriverTypes[0] != "simulator" {
-		t.Fatalf("expected simulator driver loaded, got %+v", cs)
+	if len(cs.DriverTypes) != 2 {
+		t.Fatalf("expected 2 driver plugins loaded, got %+v", cs)
 	}
-	if len(cs.NorthTypes) != 1 || cs.NorthTypes[0] != "http-webhook" {
-		t.Fatalf("expected http-webhook north loaded, got %+v", cs)
+	if len(cs.NorthTypes) != 2 {
+		t.Fatalf("expected 2 north plugins loaded, got %+v", cs)
 	}
 
 	// ---- Exercise south-simulator via v2 driver adapter ----
@@ -196,5 +198,78 @@ func TestBuiltExternalPluginsE2E(t *testing.T) {
 	defer mu.Unlock()
 	if gotSig == "" || gotBody["event"] != "sim-telemetry" || gotBody["deviceId"] != "sim-dev-1" {
 		t.Fatalf("unexpected webhook delivery: sig=%q body=%+v", gotSig, gotBody)
+	}
+
+	// ---- Exercise south-http via v2 driver adapter ----
+	httpSourceSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"temp":31.4}}`))
+	}))
+	defer httpSourceSrv.Close()
+
+	httpDrv, err := drivers.CreateLifecycle(ctx, "http-poller", core.DriverConfig{
+		GroupID: "http-conn",
+		Config: map[string]interface{}{
+			"baseUrl":     httpSourceSrv.URL,
+			"defaultPath": "/status",
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateLifecycle http-poller: %v", err)
+	}
+	defer func() { _ = httpDrv.Disconnect() }()
+	if err := httpDrv.Connect(ctx); err != nil {
+		t.Fatalf("http-poller Connect: %v", err)
+	}
+	httpVals, err := httpDrv.(core.TagReader).ReadTags(ctx, []core.Tag{
+		{ID: "ht-1", Name: "temp", Type: core.TypeFloat64, Access: core.AccessRO, Config: map[string]interface{}{"jsonPath": "data.temp"}},
+	})
+	if err != nil || len(httpVals) != 1 || httpVals[0].Quality != core.QualityGood || httpVals[0].Value != 31.4 {
+		t.Fatalf("http-poller ReadTags failed: %+v, err=%v", httpVals, err)
+	}
+
+	// ---- Exercise north-influxdb via v2 north adapter ----
+	var (
+		influxMu   sync.Mutex
+		influxLine string
+	)
+	influxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var buf [4096]byte
+		n, _ := r.Body.Read(buf[:])
+		influxMu.Lock()
+		influxLine = string(buf[:n])
+		influxMu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer influxSrv.Close()
+
+	influxNorth, err := north.CreateMessageHandler(ctx, "influxdb-line", core.NorthAppConfig{
+		AppID: "inf-1",
+		Config: map[string]interface{}{
+			"writeUrl":    influxSrv.URL + "/api/v2/write",
+			"measurement": "plant_e2e",
+			"precision":   "ms",
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateMessageHandler influxdb-line: %v", err)
+	}
+	if lc, ok := influxNorth.(core.NorthLifecycle); ok {
+		defer func() { _ = lc.Close() }()
+	}
+	if err := influxNorth.OnMessage(ctx, core.NorthMessage{
+		GroupID:   "g-http",
+		ProductID: "p-e2e",
+		DeviceID:  "d-e2e",
+		Type:      "property-report",
+		Timestamp: time.UnixMilli(1700000000000),
+		Payload:   map[string]interface{}{"properties": map[string]interface{}{"temp": 31.4}},
+	}); err != nil {
+		t.Fatalf("influxdb-line OnMessage failed: %v", err)
+	}
+	influxMu.Lock()
+	defer influxMu.Unlock()
+	if influxLine == "" || influxLine != "plant_e2e,device_id=d-e2e,group_id=g-http,product_id=p-e2e temp=31.4 1700000000000" {
+		t.Fatalf("unexpected influxdb line: %q", influxLine)
 	}
 }

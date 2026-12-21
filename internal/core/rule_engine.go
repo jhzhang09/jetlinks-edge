@@ -3,6 +3,9 @@ package core
 import (
 	"context"
 	"fmt"
+	"math"
+	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -13,14 +16,15 @@ import (
 // RuleCondition 定义单条点位判断条件。
 type RuleCondition struct {
 	TagName   string      `json:"tagName"`
-	Operator  string      `json:"operator"` // gt, gte, lt, lte, eq, neq, bad_quality
+	Operator  string      `json:"operator"` // gt, gte, lt, lte, eq, neq, between, outside, contains, changed, delta_gt, bad_quality
 	Threshold interface{} `json:"threshold,omitempty"`
 }
 
 // RuleAction 定义规则命中后执行的本地联动动作。
 type RuleAction struct {
-	Type          string      `json:"type"` // raise_alarm, write_tag, log
+	Type          string      `json:"type"` // raise_alarm, write_tag, emit_event, log
 	Severity      string      `json:"severity,omitempty"`
+	EventID       string      `json:"eventId,omitempty"`
 	Message       string      `json:"message,omitempty"`
 	TargetGroupID string      `json:"targetGroupId,omitempty"`
 	TargetTagID   string      `json:"targetTagId,omitempty"`
@@ -62,6 +66,16 @@ type ConditionEvalResult struct {
 	Matched   bool        `json:"matched"`
 }
 
+// RuleRuntimeSnapshot 描述某条规则在特定采集组上的运行态快照。
+type RuleRuntimeSnapshot struct {
+	RuleID       string     `json:"ruleId"`
+	GroupID      string     `json:"groupId"`
+	PendingSince *time.Time `json:"pendingSince,omitempty"`
+	LastFired    *time.Time `json:"lastFired,omitempty"`
+	ActiveAlarm  bool       `json:"activeAlarm"`
+	TriggerCount uint64     `json:"triggerCount"`
+}
+
 type ruleRuntimeKey struct {
 	ruleID  string
 	groupID string
@@ -71,32 +85,35 @@ type ruleRuntimeState struct {
 	pendingSince time.Time
 	lastFired    time.Time
 	activeAlarm  bool
+	triggerCount uint64
 }
 
 // RuleEngine 在边缘本地消费 EventBus 采集样本，执行规则计算与设备联动动作。
 type RuleEngine struct {
-	store     RuleStore
-	runner    *Runner
-	alarms    *AlarmManager
-	bus       *EventBus
-	mu        sync.RWMutex
-	rules     []EdgeRule
-	states    map[ruleRuntimeKey]*ruleRuntimeState
-	unsub     func()
-	wg        sync.WaitGroup
-	ctx       context.Context
-	cancel    context.CancelFunc
-	triggered uint64
+	store      RuleStore
+	runner     *Runner
+	alarms     *AlarmManager
+	bus        *EventBus
+	mu         sync.RWMutex
+	rules      []EdgeRule
+	states     map[ruleRuntimeKey]*ruleRuntimeState
+	prevValues map[ruleRuntimeKey]map[string]TagValue
+	unsub      func()
+	wg         sync.WaitGroup
+	ctx        context.Context
+	cancel     context.CancelFunc
+	triggered  uint64
 }
 
 // NewRuleEngine 构造本地规则引擎。
 func NewRuleEngine(store RuleStore, runner *Runner, alarms *AlarmManager, bus *EventBus) *RuleEngine {
 	return &RuleEngine{
-		store:  store,
-		runner: runner,
-		alarms: alarms,
-		bus:    bus,
-		states: make(map[ruleRuntimeKey]*ruleRuntimeState),
+		store:      store,
+		runner:     runner,
+		alarms:     alarms,
+		bus:        bus,
+		states:     make(map[ruleRuntimeKey]*ruleRuntimeState),
+		prevValues: make(map[ruleRuntimeKey]map[string]TagValue),
 	}
 }
 
@@ -185,6 +202,7 @@ func (e *RuleEngine) Reload(ctx context.Context) error {
 		}
 		removed = append(removed, k)
 		delete(e.states, k)
+		delete(e.prevValues, k)
 	}
 	e.mu.Unlock()
 	for _, key := range removed {
@@ -363,6 +381,47 @@ func (e *RuleEngine) EnabledCount() int {
 	return n
 }
 
+// TriggeredTotal 返回规则引擎启动以来累计触发次数。
+func (e *RuleEngine) TriggeredTotal() uint64 {
+	if e == nil {
+		return 0
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.triggered
+}
+
+// RuntimeSnapshots 返回所有规则在各个采集组上的当前运行态快照。
+func (e *RuleEngine) RuntimeSnapshots() []RuleRuntimeSnapshot {
+	if e == nil {
+		return []RuleRuntimeSnapshot{}
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	out := make([]RuleRuntimeSnapshot, 0, len(e.states))
+	for k, st := range e.states {
+		if st == nil {
+			continue
+		}
+		snap := RuleRuntimeSnapshot{
+			RuleID:       k.ruleID,
+			GroupID:      k.groupID,
+			ActiveAlarm:  st.activeAlarm,
+			TriggerCount: st.triggerCount,
+		}
+		if !st.pendingSince.IsZero() {
+			t := st.pendingSince
+			snap.PendingSince = &t
+		}
+		if !st.lastFired.IsZero() {
+			t := st.lastFired
+			snap.LastFired = &t
+		}
+		out = append(out, snap)
+	}
+	return out
+}
+
 func (e *RuleEngine) evaluateBatch(ctx context.Context, batch SampleBatch) {
 	byName := make(map[string]TagValue, len(batch.Values))
 	for _, v := range batch.Values {
@@ -386,10 +445,25 @@ func (e *RuleEngine) evaluateBatch(ctx context.Context, batch SampleBatch) {
 		if rule.GroupID != "" && rule.GroupID != batch.GroupID {
 			continue
 		}
-		matched, unknown, _ := EvaluateRuleConditions(rule, byName)
 		key := ruleRuntimeKey{ruleID: rule.ID, groupID: batch.GroupID}
 
 		e.mu.Lock()
+		prevCopy := cloneTagValueMap(e.prevValues[key])
+		e.mu.Unlock()
+
+		matched, unknown, _ := EvaluateRuleConditionsWithPrev(rule, byName, prevCopy)
+
+		e.mu.Lock()
+		// 更新上一帧好质量点位值，供 changed / delta_gt 使用。
+		if e.prevValues[key] == nil {
+			e.prevValues[key] = make(map[string]TagValue, len(byName))
+		}
+		for name, tv := range byName {
+			if tv.Quality == QualityGood {
+				e.prevValues[key][name] = tv
+			}
+		}
+
 		st, ok := e.states[key]
 		if !ok {
 			st = &ruleRuntimeState{}
@@ -440,6 +514,7 @@ func (e *RuleEngine) evaluateBatch(ctx context.Context, batch SampleBatch) {
 			continue
 		}
 		st.lastFired = now
+		st.triggerCount++
 		snap := *st
 		e.triggered++
 		e.mu.Unlock()
@@ -449,6 +524,44 @@ func (e *RuleEngine) evaluateBatch(ctx context.Context, batch SampleBatch) {
 	}
 }
 
+func cloneTagValueMap(src map[string]TagValue) map[string]TagValue {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]TagValue, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+// renderRuleMessage 渲染告警/事件/日志消息模板变量：
+// {{rule}}, {{ruleId}}, {{group}}, {{groupId}}, {{timestamp}}, {{tag.<name>}}。
+func renderRuleMessage(tmpl string, rule EdgeRule, batch SampleBatch, byName map[string]TagValue) string {
+	if tmpl == "" {
+		return ""
+	}
+	ts := batch.Timestamp
+	if ts.IsZero() {
+		ts = time.Now()
+	}
+	replacer := strings.NewReplacer(
+		"{{rule}}", rule.Name,
+		"{{ruleId}}", rule.ID,
+		"{{group}}", batch.GroupName,
+		"{{groupId}}", batch.GroupID,
+		"{{timestamp}}", ts.UTC().Format(time.RFC3339),
+	)
+	out := replacer.Replace(tmpl)
+	for name, tv := range byName {
+		placeholder := "{{tag." + name + "}}"
+		if strings.Contains(out, placeholder) {
+			out = strings.ReplaceAll(out, placeholder, fmt.Sprint(tv.Value))
+		}
+	}
+	return out
+}
+
 func (e *RuleEngine) executeActions(ctx context.Context, rule EdgeRule, batch SampleBatch, byName map[string]TagValue, key ruleRuntimeKey) {
 	for _, action := range rule.Actions {
 		switch strings.ToLower(strings.TrimSpace(action.Type)) {
@@ -456,7 +569,7 @@ func (e *RuleEngine) executeActions(ctx context.Context, rule EdgeRule, batch Sa
 			if e.alarms == nil {
 				continue
 			}
-			msg := action.Message
+			msg := renderRuleMessage(action.Message, rule, batch, byName)
 			if msg == "" {
 				msg = fmt.Sprintf("rule %s triggered on group %s", rule.Name, batch.GroupName)
 			}
@@ -529,21 +642,52 @@ func (e *RuleEngine) executeActions(ctx context.Context, rule EdgeRule, batch Sa
 					zap.Error(err))
 			}
 
+		case "emit_event":
+			if e.runner == nil {
+				continue
+			}
+			eventID := strings.TrimSpace(action.EventID)
+			if eventID == "" {
+				eventID = "rule-event"
+			}
+			msg := renderRuleMessage(action.Message, rule, batch, byName)
+			vals := make(map[string]interface{}, len(byName))
+			for name, tv := range byName {
+				if tv.Quality == QualityGood {
+					vals[name] = tv.Value
+				}
+			}
+			data := map[string]interface{}{
+				"ruleId":    rule.ID,
+				"ruleName":  rule.Name,
+				"groupId":   batch.GroupID,
+				"groupName": batch.GroupName,
+				"message":   msg,
+				"values":    vals,
+			}
+			e.runner.EmitGroupEvent(ctx, batch.GroupID, eventID, data)
+
 		case "log":
+			msg := renderRuleMessage(action.Message, rule, batch, byName)
 			zap.L().Info("edge rule triggered",
 				zap.String("ruleId", rule.ID),
 				zap.String("ruleName", rule.Name),
 				zap.String("groupId", batch.GroupID),
-				zap.String("message", action.Message))
+				zap.String("message", msg))
 		}
 	}
 }
 
 // EvaluateRuleConditions 对给定点位快照同步评估规则条件组（支持 dry-run 测试）。
-// matched 为真表示条件成立。unknown 为真表示存在坏质量或无法比较的条件，调用方应保持原告警状态。
+func EvaluateRuleConditions(rule EdgeRule, byName map[string]TagValue) (matched bool, unknown bool, results []ConditionEvalResult) {
+	return EvaluateRuleConditionsWithPrev(rule, byName, nil)
+}
+
+// EvaluateRuleConditionsWithPrev 对当前与上一帧点位快照同步评估规则条件组（支持 changed / delta_gt）。
+// matched 为真表示条件成立。unknown 为真表示存在坏质量、缺少上一帧或无法比较的条件，调用方应保持原告警状态。
 // AND：任一已知为假则 matched 为假；没有已知为假但存在未知时 unknown 为真；全部已知为真才 matched。
 // OR：任一已知为真则 matched；没有已知为真但存在未知时 unknown；全部已知为假才是明确未命中。
-func EvaluateRuleConditions(rule EdgeRule, byName map[string]TagValue) (matched bool, unknown bool, results []ConditionEvalResult) {
+func EvaluateRuleConditionsWithPrev(rule EdgeRule, byName, prevByName map[string]TagValue) (matched bool, unknown bool, results []ConditionEvalResult) {
 	results = make([]ConditionEvalResult, 0, len(rule.Conditions))
 	if len(rule.Conditions) == 0 {
 		return false, false, results
@@ -555,10 +699,17 @@ func EvaluateRuleConditions(rule EdgeRule, byName map[string]TagValue) (matched 
 
 	for _, cond := range rule.Conditions {
 		tv, exists := byName[cond.TagName]
+		var prevPtr *TagValue
+		if prevByName != nil {
+			if p, ok := prevByName[cond.TagName]; ok {
+				cp := p
+				prevPtr = &cp
+			}
+		}
 		oneMatched := false
 		oneKnown := true
 		if exists {
-			oneMatched, oneKnown = evalSingleCondition(cond, tv)
+			oneMatched, oneKnown = evalSingleCondition(cond, tv, prevPtr)
 		}
 		results = append(results, ConditionEvalResult{
 			TagName:   cond.TagName,
@@ -595,7 +746,50 @@ func EvaluateRuleConditions(rule EdgeRule, byName map[string]TagValue) (matched 
 	return true, false, results
 }
 
-func evalSingleCondition(cond RuleCondition, tv TagValue) (matched bool, known bool) {
+func parseRangeThreshold(raw interface{}) (minVal, maxVal float64, ok bool) {
+	switch v := raw.(type) {
+	case string:
+		parts := strings.Split(v, ",")
+		if len(parts) != 2 {
+			return 0, 0, false
+		}
+		lo, err1 := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64)
+		hi, err2 := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)
+		if err1 != nil || err2 != nil {
+			return 0, 0, false
+		}
+		if lo > hi {
+			lo, hi = hi, lo
+		}
+		return lo, hi, true
+	case []interface{}:
+		if len(v) != 2 {
+			return 0, 0, false
+		}
+		lo, ok1 := asFloat64(v[0])
+		hi, ok2 := asFloat64(v[1])
+		if !ok1 || !ok2 {
+			return 0, 0, false
+		}
+		if lo > hi {
+			lo, hi = hi, lo
+		}
+		return lo, hi, true
+	case []float64:
+		if len(v) != 2 {
+			return 0, 0, false
+		}
+		lo, hi := v[0], v[1]
+		if lo > hi {
+			lo, hi = hi, lo
+		}
+		return lo, hi, true
+	default:
+		return 0, 0, false
+	}
+}
+
+func evalSingleCondition(cond RuleCondition, tv TagValue, prev *TagValue) (matched bool, known bool) {
 	op := strings.ToLower(strings.TrimSpace(cond.Operator))
 	if op == "bad_quality" {
 		return tv.Quality != QualityGood, true
@@ -622,6 +816,33 @@ func evalSingleCondition(cond RuleCondition, tv TagValue) (matched bool, known b
 		default:
 			return actualNum <= threshNum, true
 		}
+	case "between", "outside":
+		lo, hi, rOK := parseRangeThreshold(cond.Threshold)
+		if !aNum || !rOK {
+			return false, false
+		}
+		inRange := actualNum >= lo && actualNum <= hi
+		if op == "between" {
+			return inRange, true
+		}
+		return !inRange, true
+	case "contains":
+		needle := fmt.Sprint(cond.Threshold)
+		return strings.Contains(fmt.Sprint(tv.Value), needle), true
+	case "changed":
+		if prev == nil || prev.Quality != QualityGood {
+			return false, false
+		}
+		return !reflect.DeepEqual(prev.Value, tv.Value), true
+	case "delta_gt":
+		if prev == nil || prev.Quality != QualityGood || !aNum || !tNum {
+			return false, false
+		}
+		prevNum, pOK := asFloat64(prev.Value)
+		if !pOK {
+			return false, false
+		}
+		return math.Abs(actualNum-prevNum) > threshNum, true
 	case "eq":
 		if aNum && tNum {
 			return actualNum == threshNum, true

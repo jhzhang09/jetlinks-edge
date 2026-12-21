@@ -144,8 +144,9 @@ func (h *RuleHandler) Test(c *gin.Context) {
 	}
 
 	var req struct {
-		GroupID string                 `json:"groupId"`
-		Values  map[string]interface{} `json:"values"`
+		GroupID    string                 `json:"groupId"`
+		Values     map[string]interface{} `json:"values"`
+		PrevValues map[string]interface{} `json:"prevValues"`
 	}
 	if c.Request.ContentLength > 0 {
 		if err := c.ShouldBindJSON(&req); err != nil {
@@ -173,13 +174,39 @@ func (h *RuleHandler) Test(c *gin.Context) {
 			Time:    time.Now(),
 		}
 	}
+	var prevByName map[string]core.TagValue
+	if len(req.PrevValues) > 0 {
+		prevByName = make(map[string]core.TagValue, len(req.PrevValues))
+		for k, v := range req.PrevValues {
+			prevByName[k] = core.TagValue{
+				Name:    k,
+				Value:   v,
+				Quality: core.QualityGood,
+				Time:    time.Now(),
+			}
+		}
+	}
 
-	matched, unknown, results := core.EvaluateRuleConditions(*rule, byName)
+	matched, unknown, results := core.EvaluateRuleConditionsWithPrev(*rule, byName, prevByName)
 	c.JSON(http.StatusOK, gin.H{
 		"ruleId":     rule.ID,
 		"matched":    matched,
 		"unknown":    unknown,
 		"conditions": results,
+	})
+}
+
+// Runtime 返回所有规则的实时运行态快照与累计触发次数。
+func (h *RuleHandler) Runtime(c *gin.Context) {
+	items := []core.RuleRuntimeSnapshot{}
+	var total uint64
+	if h.engine != nil {
+		items = h.engine.RuntimeSnapshots()
+		total = h.engine.TriggeredTotal()
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"items":          items,
+		"triggeredTotal": total,
 	})
 }
 
@@ -200,14 +227,14 @@ func validateRule(r *core.EdgeRule) error {
 			return fmt.Errorf("conditions[%d].tagName is required", i)
 		}
 		switch strings.ToLower(strings.TrimSpace(cond.Operator)) {
-		case "gt", "gte", "lt", "lte", "eq", "neq", "bad_quality":
+		case "gt", "gte", "lt", "lte", "eq", "neq", "between", "outside", "contains", "changed", "delta_gt", "bad_quality":
 		default:
 			return fmt.Errorf("unsupported condition operator %q", cond.Operator)
 		}
 	}
 	for i, act := range r.Actions {
 		switch strings.ToLower(strings.TrimSpace(act.Type)) {
-		case "raise_alarm", "write_tag", "log":
+		case "raise_alarm", "write_tag", "emit_event", "log":
 		default:
 			return fmt.Errorf("unsupported action type %q at index %d", act.Type, i)
 		}

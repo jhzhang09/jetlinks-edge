@@ -238,3 +238,31 @@ func TestBindingConfigOverridesUploadTopicPayloadFormatAndQoS(t *testing.T) {
 		t.Fatalf("expected overridden QoS=1, got %d", gotQoS)
 	}
 }
+
+func TestBuildUploadPayloadEventFormat(t *testing.T) {
+	a := &app{appID: "app-1", cfg: AppConfig{PayloadFormat: "values"}}
+	raw, err := a.buildUploadPayload(core.NorthMessage{
+		GroupID:   "g1",
+		DeviceID:  "d1",
+		Type:      "event",
+		Timestamp: time.UnixMilli(1700000000000),
+		Payload: map[string]interface{}{
+			"event": "overheat",
+			"data":  map[string]interface{}{"temp": 88.2},
+		},
+	})
+	if err != nil {
+		t.Fatalf("buildUploadPayload event failed: %v", err)
+	}
+	var out map[string]interface{}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out["type"] != "event" || out["event"] != "overheat" {
+		t.Fatalf("unexpected event payload: %s", raw)
+	}
+	dataMap, _ := out["data"].(map[string]interface{})
+	if dataMap["temp"] != 88.2 {
+		t.Fatalf("unexpected event data: %+v", out["data"])
+	}
+}

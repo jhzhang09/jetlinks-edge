@@ -873,14 +873,36 @@ func (a *app) OnMessage(ctx context.Context, msg core.NorthMessage) error {
 	if a.cfg.ProductID == "" || a.cfg.DeviceID == "" || deviceID == "" {
 		return fmt.Errorf("jetlinks: missing gw productId/deviceId or child deviceId")
 	}
-	// 网关+子设备模式：用子设备 topic
-	topic := topicChildPropertiesReport(a.cfg.ProductID, a.cfg.DeviceID, deviceID)
-	payload, err := json.Marshal(map[string]interface{}{
-		"messageId":  uuid.NewString(),
-		"properties": msg.Payload["properties"],
-		"changes":    msg.Payload["changes"],
-		"timestamp":  msg.Timestamp.UnixMilli(),
-	})
+	// 网关+子设备模式：按消息类型选择上报主题
+	var (
+		topic string
+		body  map[string]interface{}
+	)
+	if strings.EqualFold(msg.Type, "event") {
+		eventID := strings.TrimSpace(fmt.Sprint(msg.Payload["event"]))
+		if eventID == "" || eventID == "<nil>" {
+			eventID = "rule-event"
+		}
+		topic = topicChildEvent(a.cfg.ProductID, a.cfg.DeviceID, deviceID, eventID)
+		data := msg.Payload["data"]
+		if data == nil {
+			data = msg.Payload
+		}
+		body = map[string]interface{}{
+			"messageId": uuid.NewString(),
+			"data":      data,
+			"timestamp": msg.Timestamp.UnixMilli(),
+		}
+	} else {
+		topic = topicChildPropertiesReport(a.cfg.ProductID, a.cfg.DeviceID, deviceID)
+		body = map[string]interface{}{
+			"messageId":  uuid.NewString(),
+			"properties": msg.Payload["properties"],
+			"changes":    msg.Payload["changes"],
+			"timestamp":  msg.Timestamp.UnixMilli(),
+		}
+	}
+	payload, err := json.Marshal(body)
 	if err != nil {
 		a.publishFailed.Add(1)
 		return fmt.Errorf("jetlinks encode report: %w", err)
@@ -1026,6 +1048,9 @@ func topicChildRegister(gwProductID, gwDeviceID, childDeviceID string) string {
 }
 func topicChildOnline(gwProductID, gwDeviceID, childDeviceID string) string {
 	return fmt.Sprintf("/%s/%s/child/%s/online", gwProductID, gwDeviceID, childDeviceID)
+}
+func topicChildEvent(gwProductID, gwDeviceID, childDeviceID, eventID string) string {
+	return fmt.Sprintf("/%s/%s/child/%s/event/%s", gwProductID, gwDeviceID, childDeviceID, eventID)
 }
 
 // deviceChildTopics 返回某子设备需要订阅的全部下行主题（按官方协议）。

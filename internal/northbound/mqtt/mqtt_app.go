@@ -594,6 +594,12 @@ func (a *app) buildUploadPayload(msg core.NorthMessage) ([]byte, error) {
 		"deviceId":  msg.DeviceID,
 		"timestamp": msg.Timestamp.UnixMilli(),
 	}
+	if strings.EqualFold(msg.Type, "event") {
+		body["type"] = "event"
+		body["event"] = msg.Payload["event"]
+		body["data"] = msg.Payload["data"]
+		return json.Marshal(body)
+	}
 	if a.resolvePayloadFormat(msg.BindingConfig) == "tags" {
 		if rawTags, exists := msg.Payload["tags"]; exists && rawTags != nil {
 			body["tags"] = rawTags

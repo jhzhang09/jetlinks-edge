@@ -485,3 +485,135 @@ func publishRuleSample(bus *EventBus, at time.Time, quality Quality, value inter
 		},
 	})
 }
+
+type captureEventNorth struct {
+	mu   sync.Mutex
+	msgs []NorthMessage
+}
+
+func (c *captureEventNorth) OnMessage(_ context.Context, msg NorthMessage) error {
+	c.mu.Lock()
+	c.msgs = append(c.msgs, msg)
+	c.mu.Unlock()
+	return nil
+}
+
+func TestRuleEngineNewOperatorsTemplateEmitEventAndSnapshots(t *testing.T) {
+	// 1. Evaluate new operators: between, outside, contains, changed, delta_gt
+	cur := map[string]TagValue{
+		"temp":   {Name: "temp", Value: 25.0, Quality: QualityGood},
+		"status": {Name: "status", Value: "ALARM_OVERHEAT", Quality: QualityGood},
+	}
+	prev := map[string]TagValue{
+		"temp":   {Name: "temp", Value: 20.0, Quality: QualityGood},
+		"status": {Name: "status", Value: "NORMAL", Quality: QualityGood},
+	}
+
+	m, u, _ := EvaluateRuleConditionsWithPrev(EdgeRule{
+		Logic:      "and",
+		Conditions: []RuleCondition{{TagName: "temp", Operator: "between", Threshold: "20,30"}},
+	}, cur, prev)
+	if !m || u {
+		t.Fatalf("between want (true,false), got (%v,%v)", m, u)
+	}
+	m, u, _ = EvaluateRuleConditionsWithPrev(EdgeRule{
+		Logic:      "and",
+		Conditions: []RuleCondition{{TagName: "temp", Operator: "outside", Threshold: []interface{}{20.0, 24.0}}},
+	}, cur, prev)
+	if !m || u {
+		t.Fatalf("outside want (true,false), got (%v,%v)", m, u)
+	}
+	m, u, _ = EvaluateRuleConditionsWithPrev(EdgeRule{
+		Logic:      "and",
+		Conditions: []RuleCondition{{TagName: "status", Operator: "contains", Threshold: "OVERHEAT"}},
+	}, cur, prev)
+	if !m || u {
+		t.Fatalf("contains want (true,false), got (%v,%v)", m, u)
+	}
+	// changed/delta_gt without prev must return unknown=true
+	m, u, _ = EvaluateRuleConditionsWithPrev(EdgeRule{
+		Logic:      "and",
+		Conditions: []RuleCondition{{TagName: "temp", Operator: "changed"}},
+	}, cur, nil)
+	if m || !u {
+		t.Fatalf("changed without prev want (false,true), got (%v,%v)", m, u)
+	}
+	m, u, _ = EvaluateRuleConditionsWithPrev(EdgeRule{
+		Logic:      "and",
+		Conditions: []RuleCondition{{TagName: "temp", Operator: "delta_gt", Threshold: 3.0}},
+	}, cur, prev)
+	if !m || u {
+		t.Fatalf("delta_gt want (true,false), got (%v,%v)", m, u)
+	}
+
+	// 2. Message template rendering
+	batch := SampleBatch{
+		GroupID: "g1", GroupName: "Line-1", Timestamp: time.Unix(1700000000, 0).UTC(),
+	}
+	rendered := renderRuleMessage("{{rule}}@{{group}}({{groupId}}): temp={{tag.temp}}", EdgeRule{ID: "r1", Name: "Hot"}, batch, cur)
+	want := "Hot@Line-1(g1): temp=25"
+	if rendered != want {
+		t.Fatalf("renderRuleMessage = %q, want %q", rendered, want)
+	}
+
+	// 3. End-to-end emit_event + RuntimeSnapshots + TriggeredTotal
+	northCap := &captureEventNorth{}
+	runner := &Runner{
+		groups: map[string]*groupRuntime{
+			"g1": {group: &Group{ID: "g1", Name: "Line-1", NorthAppID: "n1", Device: DeviceConfig{ProductID: "p1", DeviceID: "d1"}}},
+		},
+		northApps: map[string]*northAppRuntime{
+			"n1": {handler: northCap},
+		},
+	}
+	ruleStore := &memRuleStore{rules: map[string]EdgeRule{
+		"r-ev": {
+			ID:      "r-ev",
+			Name:    "TempJump",
+			Enabled: true,
+			GroupID: "g1",
+			Logic:   "and",
+			Conditions: []RuleCondition{
+				{TagName: "temp", Operator: "delta_gt", Threshold: 4.0},
+			},
+			Actions: []RuleAction{
+				{Type: "emit_event", EventID: "temp-jump", Message: "jump to {{tag.temp}} on {{group}}"},
+			},
+		},
+	}}
+	bus := NewEventBus()
+	engine := NewRuleEngine(ruleStore, runner, nil, bus)
+	if err := engine.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Stop()
+
+	// First sample primes prevValues (no false trigger).
+	publishRuleSample(bus, time.Now(), QualityGood, 20.0)
+	time.Sleep(30 * time.Millisecond)
+	if engine.TriggeredTotal() != 0 {
+		t.Fatalf("expected 0 triggers on first sample, got %d", engine.TriggeredTotal())
+	}
+	// Second sample jumps by +10 > 4 -> triggers emit_event.
+	publishRuleSample(bus, time.Now().Add(time.Second), QualityGood, 30.0)
+	waitUntilCond(t, time.Second, func() bool {
+		northCap.mu.Lock()
+		defer northCap.mu.Unlock()
+		return len(northCap.msgs) == 1
+	}, "expected emit_event message to be forwarded to northbound app")
+
+	northCap.mu.Lock()
+	evMsg := northCap.msgs[0]
+	northCap.mu.Unlock()
+	if evMsg.Type != "event" || evMsg.Payload["event"] != "temp-jump" {
+		t.Fatalf("unexpected event message: %+v", evMsg)
+	}
+	dataMap, _ := evMsg.Payload["data"].(map[string]interface{})
+	if dataMap["message"] != "jump to 30 on G1" {
+		t.Fatalf("unexpected event message template output: %+v", dataMap)
+	}
+	snaps := engine.RuntimeSnapshots()
+	if len(snaps) != 1 || snaps[0].TriggerCount != 1 || engine.TriggeredTotal() != 1 {
+		t.Fatalf("unexpected runtime snapshots: %+v total=%d", snaps, engine.TriggeredTotal())
+	}
+}

@@ -297,3 +297,28 @@ func TestDescriptorBindingSchemaAndBindingAwareNorth(t *testing.T) {
 		t.Fatalf("expected offline publish for bind-d1, got %v", fc.published)
 	}
 }
+
+func TestOnMessageEventTopic(t *testing.T) {
+	a := &app{
+		cfg: AppConfig{ProductID: "gw-p", DeviceID: "gw-d"},
+	}
+	fc := &fakeMQTTClient{connected: true}
+	a.client = fc
+
+	err := a.OnMessage(context.Background(), core.NorthMessage{
+		GroupID:   "g1",
+		DeviceID:  "child-9",
+		Type:      "event",
+		Timestamp: time.UnixMilli(1700000000000),
+		Payload: map[string]interface{}{
+			"event": "overtemp",
+			"data":  map[string]interface{}{"temp": 99.1},
+		},
+	})
+	if err != nil {
+		t.Fatalf("OnMessage event failed: %v", err)
+	}
+	if len(fc.published) != 1 || fc.published[0] != "/gw-p/gw-d/child/child-9/event/overtemp" {
+		t.Fatalf("expected event topic, got %v", fc.published)
+	}
+}

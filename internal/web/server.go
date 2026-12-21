@@ -57,9 +57,10 @@ type Server struct {
 
 // ServerOptions 定义可选运行时依赖（保留 New 兼容签名）。
 type ServerOptions struct {
-	Auth   *auth.Service
-	Alarms *core.AlarmManager
-	Rules  *core.RuleEngine
+	Version string
+	Auth    *auth.Service
+	Alarms  *core.AlarmManager
+	Rules   *core.RuleEngine
 }
 
 // New 创建 Web 服务。
@@ -129,6 +130,7 @@ func NewWithOptions(cfg *config.Config, st *store.Store, runner *core.Runner, pl
 	historyH := handler.NewHistoryHandler(st)
 	statusH := handler.NewStatusHandler(runner, st)
 	connectionH := handler.NewConnectionHandler(runner, st)
+	diagnosticsH := handler.NewDiagnosticsHandler(opts.Version, runner, st, plugins, opts.Alarms, opts.Rules)
 	var pluginH *handler.PluginHandler
 	if plugins != nil {
 		pluginH = handler.NewPluginHandler(plugins, runner)
@@ -222,9 +224,10 @@ func NewWithOptions(cfg *config.Config, st *store.Store, runner *core.Runner, pl
 			authGroup.DELETE("/templates/:id", middleware.RequireRole("admin"), templateH.Delete)
 			authGroup.POST("/templates/:id/apply", middleware.RequireRole("admin"), templateH.Apply)
 
-			// 配置整包导出/导入
+			// 配置整包导出/导入与离线诊断支持包
 			authGroup.GET("/config/export", middleware.RequireRole("admin"), configIOH.Export)
 			authGroup.POST("/config/import", middleware.RequireRole("admin"), configIOH.Import)
+			authGroup.GET("/diagnostics/bundle", middleware.RequireRole("admin"), diagnosticsH.Bundle)
 
 			// 持久化告警与本地联动规则引擎
 			authGroup.GET("/alarms", alarmH.List)
@@ -232,6 +235,7 @@ func NewWithOptions(cfg *config.Config, st *store.Store, runner *core.Runner, pl
 			authGroup.POST("/alarms/:id/resolve", middleware.RequireRole("admin"), alarmH.Resolve)
 
 			authGroup.GET("/rules", ruleH.List)
+			authGroup.GET("/rules/runtime", ruleH.Runtime)
 			authGroup.GET("/rules/:id", ruleH.Get)
 			authGroup.POST("/rules", middleware.RequireRole("admin"), ruleH.Create)
 			authGroup.PUT("/rules/:id", middleware.RequireRole("admin"), ruleH.Update)

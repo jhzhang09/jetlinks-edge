@@ -166,9 +166,10 @@ func main() {
 
 	// 6. 启动 Web 管理服务
 	webServer := web.NewWithOptions(cfg, st, runner, pluginManager, web.ServerOptions{
-		Auth:   authSvc,
-		Alarms: alarmManager,
-		Rules:  ruleEngine,
+		Version: version,
+		Auth:    authSvc,
+		Alarms:  alarmManager,
+		Rules:   ruleEngine,
 	})
 	go func() {
 		if err := webServer.Start(cfg.Web.Addr); err != nil && !errors.Is(err, http.ErrServerClosed) {
