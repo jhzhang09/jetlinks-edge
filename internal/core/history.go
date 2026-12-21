@@ -40,6 +40,15 @@ type AuditEntry struct {
 	ClientIP string    `json:"clientIp" gorm:"type:varchar(64)"`
 }
 
+// AuditFilter 描述审计记录的查询条件。
+type AuditFilter struct {
+	Username string
+	Method   string
+	Path     string
+	Status   int
+	Limit    int
+}
+
 // AuditStore 追加并查询管理操作审计。
 type AuditStore interface {
 	InsertAudit(ctx context.Context, entry *AuditEntry) error

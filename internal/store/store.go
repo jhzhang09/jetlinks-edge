@@ -47,11 +47,15 @@ type User struct {
 
 // Store 是存储实现，对外暴露 gorm 风格的接口 + core.Store 接口。
 type Store struct {
-	db        *gorm.DB
-	mu        sync.Mutex
-	jwtSecret string
-	tokenTTL  time.Duration
-	authSvc   *auth.Service
+	db             *gorm.DB
+	mu             sync.Mutex
+	jwtSecret      string
+	tokenTTL       time.Duration
+	authSvc        *auth.Service
+	auditPruneMu   sync.Mutex
+	lastAuditPrune time.Time
+	auditRetention time.Duration
+	auditMaxRows   int
 }
 
 // New 创建存储实例。
@@ -100,7 +104,11 @@ func New(cfg config.StorageConfig) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
 	}
-	return &Store{db: db}, nil
+	return &Store{
+		db:             db,
+		auditRetention: 30 * 24 * time.Hour,
+		auditMaxRows:   5000,
+	}, nil
 }
 
 // Close 关闭底层数据库连接池。

@@ -43,6 +43,8 @@ type WebConfig struct {
 	TrustedProxies  []string      `mapstructure:"trusted_proxies"`  // 可信反向代理 CIDR；留空时不信任转发来源
 	AllowedOrigins  []string      `mapstructure:"allowed_origins"`  // 生产模式 CORS 白名单；留空仅允许同源访问
 	MetricsMode     string        `mapstructure:"metrics_mode"`     // open / localhost / private / auth
+	AuditRetention  time.Duration `mapstructure:"audit_retention"`  // 操作审计保留时长（0 表示不按时间裁剪）
+	AuditMaxRows    int           `mapstructure:"audit_max_rows"`   // 操作审计最大保留条数（0 表示不限制）
 }
 
 // LogConfig 日志配置。
@@ -88,6 +90,8 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("web.trusted_proxies", []string{})
 	v.SetDefault("web.allowed_origins", []string{})
 	v.SetDefault("web.metrics_mode", "open")
+	v.SetDefault("web.audit_retention", "720h")
+	v.SetDefault("web.audit_max_rows", 5000)
 
 	v.SetDefault("log.level", "info")
 	v.SetDefault("log.output", "stdout")
@@ -198,6 +202,10 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("plugins.directory is required when plugins are enabled")
 	case !validMetricsMode(c.Web.MetricsMode):
 		return fmt.Errorf("web.metrics_mode %q is unsupported (want open, localhost, private, or auth)", c.Web.MetricsMode)
+	case c.Web.AuditRetention < 0:
+		return fmt.Errorf("web.audit_retention must be non-negative")
+	case c.Web.AuditMaxRows < 0:
+		return fmt.Errorf("web.audit_max_rows must be non-negative")
 	case c.Collector.HistoryEnabled && c.Collector.HistoryInterval <= 0:
 		return fmt.Errorf("collector.history_interval must be greater than zero when history is enabled")
 	case c.Collector.HistoryEnabled && c.Collector.HistoryRetention <= 0:

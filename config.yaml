@@ -22,6 +22,9 @@ web:
   # /metrics 访问：open 不鉴权，localhost 只允许本机，private 允许内网，auth 要求登录。
   # 未写这项的旧部署仍按 open 运行。
   metrics_mode: localhost
+  # 操作审计保留策略（设为 0 表示不限制对应维度）。
+  audit_retention: 720h
+  audit_max_rows: 5000
 
 log:
   level: info

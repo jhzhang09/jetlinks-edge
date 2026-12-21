@@ -92,6 +92,7 @@ type ModbusConfig struct {
 	DataBits    int           `json:"dataBits"`
 	Parity      string        `json:"parity"`
 	StopBits    int           `json:"stopBits"`
+	FrameDelay  time.Duration `json:"frameDelay"`
 }
 
 // NewDriver 通过注册表工厂函数创建驱动。
@@ -285,6 +286,9 @@ func (d *driverImpl) Connect(ctx context.Context) error {
 		d.lastError = err.Error()
 		d.lastTime = time.Now()
 		d.mu.Unlock()
+		if d.cfg.SerialPort != "" {
+			return fmt.Errorf("modbus rtu connect: %w", err)
+		}
 		return fmt.Errorf("modbus tcp connect: %w", err)
 	}
 	d.mu.Lock()
@@ -292,10 +296,17 @@ func (d *driverImpl) Connect(ctx context.Context) error {
 	d.lastError = ""
 	d.lastTime = time.Now()
 	d.mu.Unlock()
-	zap.L().Info("modbus tcp connected",
-		zap.String("host", d.cfg.Host),
-		zap.Int("port", d.cfg.Port),
-		zap.Int("unitId", int(d.cfg.UnitID)))
+	if d.cfg.SerialPort != "" {
+		zap.L().Info("modbus rtu connected",
+			zap.String("serialPort", d.cfg.SerialPort),
+			zap.Int("baud", d.cfg.Baud),
+			zap.Int("unitId", int(d.cfg.UnitID)))
+	} else {
+		zap.L().Info("modbus tcp connected",
+			zap.String("host", d.cfg.Host),
+			zap.Int("port", d.cfg.Port),
+			zap.Int("unitId", int(d.cfg.UnitID)))
+	}
 	return nil
 }
 

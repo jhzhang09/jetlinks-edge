@@ -36,6 +36,7 @@ func RTUDescriptor() core.ExtensionDescriptor {
 			{Key: "parity", Label: "校验", Type: core.ConfigFieldSelect, DefaultValue: "none", Options: []core.ConfigOption{{Label: "无", Value: "none"}, {Label: "偶", Value: "even"}, {Label: "奇", Value: "odd"}}},
 			{Key: "stopBits", Label: "停止位", Type: core.ConfigFieldSelect, DefaultValue: "1", Options: []core.ConfigOption{{Label: "1", Value: "1"}, {Label: "2", Value: "2"}}},
 			{Key: "timeout", Label: "请求超时", Type: core.ConfigFieldText, DefaultValue: "3s", Placeholder: "3s"},
+			{Key: "frameDelay", Label: "帧间静默", Type: core.ConfigFieldText, Required: false, Placeholder: "auto"},
 		},
 		ConfigSchema: modbusGroupSchema(),
 		TagSchema:    modbusTagSchema(),
@@ -67,12 +68,13 @@ func NewRTUDriver(ctx context.Context, name string, cfg core.DriverConfig) (core
 
 func openRTUClient(mc ModbusConfig) (busClient, error) {
 	return modbuslib.NewRTUClient(modbuslib.RTUConfig{
-		Port:     mc.SerialPort,
-		Baud:     mc.Baud,
-		DataBits: mc.DataBits,
-		Parity:   mc.Parity,
-		StopBits: mc.StopBits,
-		Timeout:  mc.Timeout,
+		Port:       mc.SerialPort,
+		Baud:       mc.Baud,
+		DataBits:   mc.DataBits,
+		Parity:     mc.Parity,
+		StopBits:   mc.StopBits,
+		Timeout:    mc.Timeout,
+		FrameDelay: mc.FrameDelay,
 	}), nil
 }
 
@@ -111,6 +113,18 @@ func parseRTUConfig(m map[string]interface{}) (ModbusConfig, error) {
 			timeout = parsed
 		}
 	}
+	var frameDelay time.Duration
+	if raw, ok := m["frameDelay"]; ok && raw != nil {
+		if s, isStr := raw.(string); isStr && strings.TrimSpace(s) == "" {
+			frameDelay = 0
+		} else {
+			parsed, good := parseDuration(raw)
+			if !good || parsed < 0 {
+				return ModbusConfig{}, fmt.Errorf("modbus rtu: frameDelay %v is invalid", raw)
+			}
+			frameDelay = parsed
+		}
+	}
 	unitID := byte(configInt(m, "unitId", 1))
 	return ModbusConfig{
 		SerialPort: port,
@@ -119,6 +133,7 @@ func parseRTUConfig(m map[string]interface{}) (ModbusConfig, error) {
 		Parity:     parity,
 		StopBits:   stopBits,
 		Timeout:    timeout,
+		FrameDelay: frameDelay,
 		UnitID:     unitID,
 	}, nil
 }

@@ -88,6 +88,7 @@ func main() {
 	if err := st.Migrate(); err != nil {
 		zap.L().Fatal("migrate store failed", zap.Error(err))
 	}
+	st.SetAuditPolicy(cfg.Web.AuditRetention, cfg.Web.AuditMaxRows)
 	if err := st.SeedDefaultUser(cfg.Web.DefaultUser, cfg.Web.DefaultPassword); err != nil {
 		zap.L().Fatal("seed default user failed", zap.Error(err))
 	}

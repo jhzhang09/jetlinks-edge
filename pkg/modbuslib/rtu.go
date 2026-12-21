@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"time"
 )
 
@@ -14,12 +15,13 @@ import (
 
 // RTUConfig 是 Modbus RTU 串口参数。超时作用于单次请求的读截止时间。
 type RTUConfig struct {
-	Port     string
-	Baud     int
-	DataBits int
-	Parity   string
-	StopBits int
-	Timeout  time.Duration
+	Port       string
+	Baud       int
+	DataBits   int
+	Parity     string
+	StopBits   int
+	Timeout    time.Duration
+	FrameDelay time.Duration
 }
 
 // serialReadWriter 是 RTU 客户端依赖的串口能力。测试用内存端口，现场用系统串口。
@@ -28,13 +30,41 @@ type serialReadWriter interface {
 	SetReadTimeout(time.Duration) error
 }
 
+// inputFlusher 是串口输入缓冲清理能力（go.bug.st/serial.Port 已实现）。
+type inputFlusher interface {
+	ResetInputBuffer() error
+}
+
 // RTUClient 按 Modbus RTU 帧（地址、PDU、CRC16）访问串口从站。
+// 并发安全：通过互斥锁串行化同一串口上的请求。
 type RTUClient struct {
-	cfg     RTUConfig
-	port    serialReadWriter
-	owned   bool
-	timeout time.Duration
-	hook    TraceHook
+	mu          sync.Mutex
+	cfg         RTUConfig
+	port        serialReadWriter
+	owned       bool
+	timeout     time.Duration
+	frameDelay  time.Duration
+	lastFrameAt time.Time
+	hook        TraceHook
+}
+
+func rtuInterFrameDelay(baud int, override time.Duration) time.Duration {
+	if override > 0 {
+		return override
+	}
+	if baud <= 0 {
+		return 0
+	}
+	const minDelay = 1750 * time.Microsecond
+	if baud > 19200 {
+		return minDelay
+	}
+	// Modbus RTU t3.5 = 3.5 个字符时间 * 11 bit/字符 = 38.5 bit / baud。
+	d := time.Duration((38500000+baud-1)/baud) * time.Microsecond
+	if d < minDelay {
+		return minDelay
+	}
+	return d
 }
 
 // NewRTUClient 创建尚未打开串口的 RTU 客户端。
@@ -43,7 +73,11 @@ func NewRTUClient(cfg RTUConfig) *RTUClient {
 	if timeout <= 0 {
 		timeout = 3 * time.Second
 	}
-	return &RTUClient{cfg: cfg, timeout: timeout}
+	return &RTUClient{
+		cfg:        cfg,
+		timeout:    timeout,
+		frameDelay: rtuInterFrameDelay(cfg.Baud, cfg.FrameDelay),
+	}
 }
 
 // newRTUClientOn 把已打开的端口交给客户端，供无硬件测试使用。
@@ -59,21 +93,32 @@ func (c *RTUClient) SetTraceHook(hook TraceHook) {
 	if c == nil {
 		return
 	}
+	c.mu.Lock()
 	c.hook = hook
+	c.mu.Unlock()
 }
 
 // Connected 报告串口是否已经打开。
 func (c *RTUClient) Connected() bool {
-	return c != nil && c.port != nil
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.port != nil
 }
 
 // ConnectContext 打开串口。已经打开时直接复用。
 func (c *RTUClient) ConnectContext(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.port != nil {
 		return nil
 	}
-	if err := ctx.Err(); err != nil {
-		return err
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	port, err := openSerialPort(c.cfg)
 	if err != nil {
@@ -86,14 +131,16 @@ func (c *RTUClient) ConnectContext(ctx context.Context) error {
 
 // Close 关闭由客户端自己打开的串口。
 func (c *RTUClient) Close() error {
-	if c == nil || c.port == nil {
+	if c == nil {
 		return nil
 	}
+	c.mu.Lock()
 	port := c.port
 	owned := c.owned
 	c.port = nil
 	c.owned = false
-	if !owned {
+	c.mu.Unlock()
+	if port == nil || !owned {
 		return nil
 	}
 	return port.Close()
@@ -120,7 +167,7 @@ func appendCRC(frame []byte) []byte {
 	return append(frame, byte(crc), byte(crc>>8))
 }
 
-func (c *RTUClient) emit(direction string, frame []byte) {
+func (c *RTUClient) emitLocked(direction string, frame []byte) {
 	if c == nil || c.hook == nil || len(frame) == 0 {
 		return
 	}
@@ -129,32 +176,61 @@ func (c *RTUClient) emit(direction string, frame []byte) {
 	c.hook(direction, cp)
 }
 
-func (c *RTUClient) request(ctx context.Context, slaveID byte, pdu []byte) ([]byte, error) {
-	if c == nil || c.port == nil {
+func (c *RTUClient) request(ctx context.Context, slaveID byte, pdu []byte, expectedDataBytes int) ([]byte, error) {
+	if c == nil {
 		return nil, errors.New("modbus rtu: port is not open")
 	}
 	if len(pdu) == 0 {
 		return nil, errors.New("modbus rtu: empty pdu")
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.port == nil {
+		return nil, errors.New("modbus rtu: port is not open")
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if c.frameDelay > 0 && !c.lastFrameAt.IsZero() {
+		if wait := c.frameDelay - time.Since(c.lastFrameAt); wait > 0 {
+			timer := time.NewTimer(wait)
+			if ctx != nil {
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, ctx.Err()
+				}
+			} else {
+				<-timer.C
+			}
+			timer.Stop()
+		}
+	}
+	if flusher, ok := c.port.(inputFlusher); ok {
+		_ = flusher.ResetInputBuffer()
 	}
 	frame := appendCRC(append([]byte{slaveID}, pdu...))
-	c.emit("tx", frame)
+	c.emitLocked("tx", frame)
+	defer func() { c.lastFrameAt = time.Now() }()
 	if _, err := c.port.Write(frame); err != nil {
 		return nil, fmt.Errorf("modbus rtu write: %w", err)
 	}
 	timeout := c.timeout
-	if deadline, ok := ctx.Deadline(); ok {
-		if remain := time.Until(deadline); remain > 0 && remain < timeout {
-			timeout = remain
+	if ctx != nil {
+		if deadline, ok := ctx.Deadline(); ok {
+			if remain := time.Until(deadline); remain > 0 && remain < timeout {
+				timeout = remain
+			}
 		}
 	}
-	resp, err := readRTUFrame(c.port, timeout)
+	resp, err := readRTUFrame(c.port, timeout, slaveID, pdu[0], expectedDataBytes)
 	if err != nil {
 		return nil, err
 	}
-	c.emit("rx", resp)
+	c.emitLocked("rx", resp)
 	if resp[0] != slaveID {
 		return nil, errors.New("modbus rtu: unit id mismatch")
 	}
@@ -172,7 +248,12 @@ func (c *RTUClient) request(ctx context.Context, slaveID byte, pdu []byte) ([]by
 	return body[1:], nil
 }
 
-func readRTUFrame(port serialReadWriter, timeout time.Duration) ([]byte, error) {
+const (
+	maxRTUBufBytes  = 1024
+	keepRTUBufBytes = 512
+)
+
+func readRTUFrame(port serialReadWriter, timeout time.Duration, slaveID, reqFC byte, expectedDataBytes int) ([]byte, error) {
 	if timeout <= 0 {
 		timeout = 3 * time.Second
 	}
@@ -190,8 +271,11 @@ func readRTUFrame(port serialReadWriter, timeout time.Duration) ([]byte, error) 
 		n, err := port.Read(tmp)
 		if n > 0 {
 			buf = append(buf, tmp[:n]...)
+			if len(buf) > maxRTUBufBytes {
+				buf = append(buf[:0], buf[len(buf)-keepRTUBufBytes:]...)
+			}
 		}
-		if frame, ok := completeRTUFrame(buf); ok {
+		if frame, ok := extractRTUFrame(buf, slaveID, reqFC, expectedDataBytes); ok {
 			return frame, nil
 		}
 		if err != nil {
@@ -206,21 +290,33 @@ func readRTUFrame(port serialReadWriter, timeout time.Duration) ([]byte, error) 
 	}
 }
 
-func completeRTUFrame(buf []byte) ([]byte, bool) {
-	if len(buf) < 4 {
-		return nil, false
+func extractRTUFrame(buf []byte, slaveID, reqFC byte, expectedDataBytes int) ([]byte, bool) {
+	for i := 0; i <= len(buf)-4; i++ {
+		if buf[i] != slaveID {
+			continue
+		}
+		fc := buf[i+1]
+		if fc != reqFC && fc != reqFC|0x80 {
+			continue
+		}
+		need := expectedRTULength(buf[i:])
+		if need < 4 || i+need > len(buf) {
+			continue
+		}
+		if expectedDataBytes >= 0 && (fc == 0x01 || fc == 0x02 || fc == 0x03 || fc == 0x04) {
+			if int(buf[i+2]) != expectedDataBytes {
+				continue
+			}
+		}
+		frame := buf[i : i+need]
+		crc := CRC16(frame[:need-2])
+		got := binary.LittleEndian.Uint16(frame[need-2:])
+		if crc != got {
+			continue
+		}
+		return append([]byte(nil), frame...), true
 	}
-	need := expectedRTULength(buf)
-	if need < 4 || len(buf) < need {
-		return nil, false
-	}
-	frame := buf[:need]
-	crc := CRC16(frame[:need-2])
-	got := binary.LittleEndian.Uint16(frame[need-2:])
-	if crc != got {
-		return nil, false
-	}
-	return append([]byte(nil), frame...), true
+	return nil, false
 }
 
 func expectedRTULength(buf []byte) int {
@@ -252,11 +348,12 @@ func (c *RTUClient) ReadCoilsWithSlaveIDContext(ctx context.Context, slaveID byt
 	pdu[0] = 0x01
 	binary.BigEndian.PutUint16(pdu[1:3], addr)
 	binary.BigEndian.PutUint16(pdu[3:5], quantity)
-	resp, err := c.request(ctx, slaveID, pdu)
+	want := (int(quantity) + 7) / 8
+	resp, err := c.request(ctx, slaveID, pdu, want)
 	if err != nil {
 		return nil, err
 	}
-	return responseData(resp, (int(quantity)+7)/8)
+	return responseData(resp, want)
 }
 
 func (c *RTUClient) ReadDiscreteInputsWithSlaveIDContext(ctx context.Context, slaveID byte, addr, quantity uint16) ([]byte, error) {
@@ -267,11 +364,12 @@ func (c *RTUClient) ReadDiscreteInputsWithSlaveIDContext(ctx context.Context, sl
 	pdu[0] = 0x02
 	binary.BigEndian.PutUint16(pdu[1:3], addr)
 	binary.BigEndian.PutUint16(pdu[3:5], quantity)
-	resp, err := c.request(ctx, slaveID, pdu)
+	want := (int(quantity) + 7) / 8
+	resp, err := c.request(ctx, slaveID, pdu, want)
 	if err != nil {
 		return nil, err
 	}
-	return responseData(resp, (int(quantity)+7)/8)
+	return responseData(resp, want)
 }
 
 func (c *RTUClient) ReadHoldingRegistersWithSlaveIDContext(ctx context.Context, slaveID byte, addr, quantity uint16) ([]byte, error) {
@@ -282,11 +380,12 @@ func (c *RTUClient) ReadHoldingRegistersWithSlaveIDContext(ctx context.Context, 
 	pdu[0] = 0x03
 	binary.BigEndian.PutUint16(pdu[1:3], addr)
 	binary.BigEndian.PutUint16(pdu[3:5], quantity)
-	resp, err := c.request(ctx, slaveID, pdu)
+	want := int(quantity) * 2
+	resp, err := c.request(ctx, slaveID, pdu, want)
 	if err != nil {
 		return nil, err
 	}
-	return responseData(resp, int(quantity)*2)
+	return responseData(resp, want)
 }
 
 func (c *RTUClient) ReadInputRegistersWithSlaveIDContext(ctx context.Context, slaveID byte, addr, quantity uint16) ([]byte, error) {
@@ -297,11 +396,12 @@ func (c *RTUClient) ReadInputRegistersWithSlaveIDContext(ctx context.Context, sl
 	pdu[0] = 0x04
 	binary.BigEndian.PutUint16(pdu[1:3], addr)
 	binary.BigEndian.PutUint16(pdu[3:5], quantity)
-	resp, err := c.request(ctx, slaveID, pdu)
+	want := int(quantity) * 2
+	resp, err := c.request(ctx, slaveID, pdu, want)
 	if err != nil {
 		return nil, err
 	}
-	return responseData(resp, int(quantity)*2)
+	return responseData(resp, want)
 }
 
 func (c *RTUClient) WriteSingleCoilWithSlaveIDContext(ctx context.Context, slaveID byte, addr uint16, value uint16) error {
@@ -309,7 +409,7 @@ func (c *RTUClient) WriteSingleCoilWithSlaveIDContext(ctx context.Context, slave
 	pdu[0] = 0x05
 	binary.BigEndian.PutUint16(pdu[1:3], addr)
 	binary.BigEndian.PutUint16(pdu[3:5], value)
-	_, err := c.request(ctx, slaveID, pdu)
+	_, err := c.request(ctx, slaveID, pdu, -1)
 	return err
 }
 
@@ -318,7 +418,7 @@ func (c *RTUClient) WriteSingleRegisterWithSlaveIDContext(ctx context.Context, s
 	pdu[0] = 0x06
 	binary.BigEndian.PutUint16(pdu[1:3], addr)
 	binary.BigEndian.PutUint16(pdu[3:5], value)
-	_, err := c.request(ctx, slaveID, pdu)
+	_, err := c.request(ctx, slaveID, pdu, -1)
 	return err
 }
 
@@ -335,6 +435,6 @@ func (c *RTUClient) WriteMultipleRegistersWithSlaveIDContext(ctx context.Context
 	for i, v := range values {
 		binary.BigEndian.PutUint16(pdu[6+i*2:8+i*2], v)
 	}
-	_, err := c.request(ctx, slaveID, pdu)
+	_, err := c.request(ctx, slaveID, pdu, -1)
 	return err
 }

@@ -22,7 +22,7 @@ func openSerialPort(cfg RTUConfig) (serialReadWriter, error) {
 	if dataBits == 0 {
 		dataBits = 8
 	}
-	parity := goserial.NoParity
+	var parity goserial.Parity
 	switch strings.ToLower(strings.TrimSpace(cfg.Parity)) {
 	case "", "none", "n":
 		parity = goserial.NoParity
@@ -33,7 +33,7 @@ func openSerialPort(cfg RTUConfig) (serialReadWriter, error) {
 	default:
 		return nil, fmt.Errorf("modbus rtu: unsupported parity %q", cfg.Parity)
 	}
-	stopBits := goserial.OneStopBit
+	var stopBits goserial.StopBits
 	switch cfg.StopBits {
 	case 0, 1:
 		stopBits = goserial.OneStopBit
