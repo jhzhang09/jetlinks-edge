@@ -24,6 +24,7 @@ import {
   type DeviceTemplate
 } from '@/api'
 import { useI18n } from '@/i18n'
+import { apiErrorMessage } from '@/utils/error'
 import DynamicConfigForm from '@/components/DynamicConfigForm.vue'
 
 const { t } = useI18n()
@@ -38,10 +39,18 @@ const northApps = ref<NorthAppStatus[]>([])
 const templates = ref<DeviceTemplate[]>([])
 const statusMap = ref<Record<string, boolean>>({})
 
-const modeOptions = computed(() => [
-  { label: t('groups.mode_poll'), value: 'poll' },
-  { label: t('groups.mode_subscribe'), value: 'subscribe' }
-])
+function supportsSubscribe(driver?: string): boolean {
+  if (!driver) return false
+  return extensions.value.find(item => item.type === driver)?.capabilities?.includes('subscribe') ?? false
+}
+
+function modeOptionsFor(driver?: string) {
+  const canSub = supportsSubscribe(driver)
+  return [
+    { label: t('groups.mode_poll'), value: 'poll' },
+    { label: t('groups.mode_subscribe'), value: 'subscribe', disabled: !canSub }
+  ]
+}
 
 function bindingSchemaForApp(appId: string) {
   const app = northApps.value.find(a => a.id === appId)
@@ -82,6 +91,7 @@ const formNew = ref<any>({ name: '', description: '', connectionId: '', mode: 'p
 // 编辑
 const showEdit = ref(false)
 const editingId = ref('')
+const originalEditDriver = ref('')
 const formEdit = ref<any>({})
 
 // 从模板创建
@@ -99,13 +109,21 @@ const formTpl = ref<{ templateId: string; connectionId: string; name: string; in
 })
 
 async function refresh() {
-  const r = await listGroups()
-  groups.value = (r.items || []) as Group[]
+  try {
+    const r = await listGroups()
+    groups.value = (r.items || []) as Group[]
+  } catch (err: any) {
+    msg.error(apiErrorMessage(err, t('common.load_failed')))
+  }
 }
 
 async function loadConnections() {
-  const r = await listConnections()
-  connections.value = (r.items || []) as Connection[]
+  try {
+    const r = await listConnections()
+    connections.value = (r.items || []) as Connection[]
+  } catch (err: any) {
+    msg.error(apiErrorMessage(err, t('common.load_failed')))
+  }
 }
 
 const schemaFor = (driver?: string) => extensions.value.find(item => item.type === driver)?.configSchema || []
@@ -125,6 +143,9 @@ function onConnectionChange(form: Partial<Group>, connId: string) {
   if (conn) {
     form.driver = conn.driver
     form.config = configDefaults(schemaFor(conn.driver))
+    if (form.mode === 'subscribe' && !supportsSubscribe(conn.driver)) {
+      form.mode = 'poll'
+    }
   } else {
     form.driver = undefined
     form.config = {}
@@ -151,7 +172,7 @@ async function openFromTemplate() {
   try {
     templates.value = await listTemplates()
   } catch (err: any) {
-    msg.error(err?.response?.data?.error || err?.message || t('common.load_failed'))
+    msg.error(apiErrorMessage(err, t('common.load_failed')))
     return
   }
   const firstTpl = templates.value[0]
@@ -175,6 +196,9 @@ function onSelectTemplate(tplId: string) {
   if (tpl) {
     const compat = connections.value.find(c => c.driver === tpl.driver)
     formTpl.value.connectionId = compat?.id || ''
+    if (formTpl.value.mode === 'subscribe' && !supportsSubscribe(tpl.driver)) {
+      formTpl.value.mode = 'poll'
+    }
     if (!formTpl.value.name) {
       formTpl.value.name = `${tpl.name}-1`
     }
@@ -186,12 +210,17 @@ async function onApplyTemplate() {
     msg.warning(t('devices.required'))
     return false
   }
+  const isPoll = formTpl.value.mode !== 'subscribe'
+  if (isPoll && (formTpl.value.intervalMs === undefined || formTpl.value.intervalMs === null || formTpl.value.intervalMs < 100)) {
+    msg.warning(t('devices.interval') + ' ' + t('gw.required_field'))
+    return false
+  }
   tplLoading.value = true
   try {
     await applyTemplate(formTpl.value.templateId, {
       connectionId: formTpl.value.connectionId,
       name: formTpl.value.name || undefined,
-      intervalMs: formTpl.value.intervalMs,
+      intervalMs: formTpl.value.intervalMs ?? 0,
       mode: formTpl.value.mode,
       addressOffset: formTpl.value.addressOffset || 0,
       device: formTpl.value.productId || formTpl.value.deviceId ? {
@@ -205,7 +234,7 @@ async function onApplyTemplate() {
     loadStatus()
     return true
   } catch (err: any) {
-    msg.error(err?.response?.data?.error || err?.message || t('common.create_failed'))
+    msg.error(apiErrorMessage(err, t('common.create_failed')))
     return false
   } finally {
     tplLoading.value = false
@@ -228,7 +257,6 @@ async function loadStatus() {
   try {
     const { status: stFn } = await import('@/api')
     const s = await stFn()
-    // 逻辑采集组状态，直接以 groupId 作为 key
     for (const [gid, drv] of Object.entries(s.drivers || {})) {
       statusMap.value[gid] = (drv as any)?.connected || false
     }
@@ -295,7 +323,8 @@ async function onCreate() {
     msg.warning(t('devices.required'))
     return false
   }
-  if (formNew.value.intervalMs === undefined || formNew.value.intervalMs === null || formNew.value.intervalMs < 100) {
+  const isPoll = formNew.value.mode !== 'subscribe'
+  if (isPoll && (formNew.value.intervalMs === undefined || formNew.value.intervalMs === null || formNew.value.intervalMs < 100)) {
     msg.warning(t('devices.interval') + ' ' + t('gw.required_field'))
     return false
   }
@@ -307,6 +336,7 @@ async function onCreate() {
   if (!validateConfig(formNew.value.config, schemaFor(formNew.value.driver))) return false
   try {
     const payload = { ...formNew.value }
+    payload.intervalMs = payload.intervalMs ?? 0
     payload.northAppId = bindings.map(b => b.northAppId).join(',')
     payload.bindings = bindings
     payload.device = syncDeviceFromBindings(formNew.value, bindings)
@@ -316,12 +346,11 @@ async function onCreate() {
     await createGroup(payload)
     msg.success(t('devices.registered'))
     showCreate.value = false
-    openCreate()
-    showCreate.value = false
-    refresh()
+    await refresh()
+    loadStatus()
     return true
   } catch (err: any) {
-    msg.error(err?.response?.data?.error || err.message || t('common.create_failed'))
+    msg.error(apiErrorMessage(err, t('common.create_failed')))
     return false
   }
 }
@@ -330,6 +359,7 @@ async function openEdit(id: string) {
   try {
     const g = await getGroup(id)
     editingId.value = id
+    originalEditDriver.value = g.driver || ''
     const appIds = g.bindings?.length
       ? g.bindings.map(b => b.northAppId)
       : (g.northAppId ? g.northAppId.split(',').filter(Boolean) : [])
@@ -344,7 +374,6 @@ async function openEdit(id: string) {
       }
       bindingConfigs[appId] = configDefaults(bindingSchemaForApp(appId), seed)
     }
-    showEdit.value = true
     formEdit.value = {
       name: g.name,
       description: g.description || '',
@@ -358,8 +387,9 @@ async function openEdit(id: string) {
       config: g.config || {},
       device: g.device || { productId: '', deviceId: '' }
     }
+    showEdit.value = true
   } catch (err: any) {
-    msg.error(err.message || t('common.load_failed'))
+    msg.error(apiErrorMessage(err, t('common.load_failed')))
   }
 }
 
@@ -368,7 +398,8 @@ async function onSaveEdit() {
     msg.warning(t('devices.required'))
     return false
   }
-  if (formEdit.value.intervalMs === undefined || formEdit.value.intervalMs === null || formEdit.value.intervalMs < 100) {
+  const isPoll = formEdit.value.mode !== 'subscribe'
+  if (isPoll && (formEdit.value.intervalMs === undefined || formEdit.value.intervalMs === null || formEdit.value.intervalMs < 100)) {
     msg.warning(t('devices.interval') + ' ' + t('gw.required_field'))
     return false
   }
@@ -380,6 +411,7 @@ async function onSaveEdit() {
   if (!validateConfig(formEdit.value.config, schemaFor(formEdit.value.driver))) return false
   try {
     const payload = { ...formEdit.value }
+    payload.intervalMs = payload.intervalMs ?? 0
     payload.northAppId = bindings.map(b => b.northAppId).join(',')
     payload.bindings = bindings
     payload.device = syncDeviceFromBindings(formEdit.value, bindings)
@@ -387,30 +419,30 @@ async function onSaveEdit() {
     delete payload.bindingConfigs
 
     await updateGroup(editingId.value, payload)
-    msg.success(t('devices.reloaded'))
+    msg.success(t('groups.saved'))
     showEdit.value = false
-    refresh()
+    await refresh()
     loadStatus()
     return true
   } catch (err: any) {
-    msg.error(err?.response?.data?.error || err.message || t('common.save_failed'))
+    msg.error(apiErrorMessage(err, t('common.save_failed')))
     return false
   }
 }
 
-function onDelete(id: string) {
+function onDelete(g: Group) {
   dialog.warning({
     title: t('gw.action_del'),
-    content: t('gw.delete_confirm'),
-    positiveText: 'OK',
-    negativeText: 'Cancel',
+    content: t('common.delete_confirm_named').replace('{name}', g.name),
+    positiveText: t('tags.confirm'),
+    negativeText: t('devices.cancel'),
     onPositiveClick: async () => {
       try {
-        await deleteGroup(id)
+        await deleteGroup(g.id)
         msg.success(t('devices.removed'))
         refresh()
       } catch (err: any) {
-        msg.error(err.message || t('common.delete_failed'))
+        msg.error(apiErrorMessage(err, t('common.delete_failed')))
       }
     }
   })
@@ -423,7 +455,7 @@ async function onReload(id: string) {
     refresh()
     loadStatus()
   } catch (err: any) {
-    msg.error(err.message || t('common.reload_failed'))
+    msg.error(apiErrorMessage(err, t('common.reload_failed')))
   }
 }
 
@@ -432,9 +464,18 @@ const enabledCount = computed(() => groups.value.filter(item => item.enabled).le
 const connectedCount = computed(() => groups.value.filter(item => statusMap.value[item.id] === true).length)
 const linkedCount = computed(() => groups.value.filter(item => item.northAppId).length)
 
-const cols: DataTableColumns<Group> = [
+const cols = computed<DataTableColumns<Group>>(() => [
   { title: 'ID', key: 'id', width: 120, render: (g: Group) => h('code', { class: 'ops-mono', style: 'color:var(--amber);font-size:11px' }, g.id.slice(0, 10) + '…') },
-  { title: t('devices.col_name'), key: 'name', minWidth: 140, ellipsis: { tooltip: true }, render: (g: Group) => h('span', { style: 'font-weight:600;color:var(--text-strong);white-space:nowrap;' }, g.name) },
+  {
+    title: t('devices.col_name'),
+    key: 'name',
+    minWidth: 140,
+    ellipsis: { tooltip: true },
+    render: (g: Group) => h('span', {
+      style: 'font-weight:600;color:var(--cyan);white-space:nowrap;cursor:pointer;',
+      onClick: () => router.push(`/groups/${g.id}`)
+    }, g.name)
+  },
   { title: t('devices.connection'), key: 'connectionId', width: 130, render: (g: Group) => h('span', { class: 'ops-tag cyan' }, connLabel(g.connectionId)) },
   { title: t('devices.col_driver'), key: 'driver', width: 100, render: (g: Group) => h('span', { class: 'ops-tag amber' }, g.driver || '--') },
   { title: t('groups.mode'), key: 'mode', width: 95, render: (g: Group) => h('span', { class: 'ops-tag dim' }, g.mode || 'poll') },
@@ -462,11 +503,11 @@ const cols: DataTableColumns<Group> = [
   {
     title: t('devices.col_status'),
     key: 'status',
-    width: 80,
+    width: 90,
     render: (g: Group) => {
-      if (!g.enabled) return h('span', { class: 'ops-state dead' }, t('devices.status_off'))
+      if (!g.enabled) return h('span', { class: 'ops-state dead' }, t('state.disabled'))
       const c = statusMap.value[g.id] === true
-      return h('span', { class: 'ops-state ' + (c ? 'live' : 'dead') }, t(c ? 'devices.status_live' : 'devices.status_off'))
+      return h('span', { class: 'ops-state ' + (c ? 'live' : 'err') }, t(c ? 'state.connected' : 'state.disconnected'))
     }
   },
   {
@@ -477,10 +518,10 @@ const cols: DataTableColumns<Group> = [
       h(NButton, { class: 'ops-mini-button', size: 'small', type: 'info', onClick: () => router.push(`/groups/${g.id}`) }, () => t('devices.action_tags')),
       h(NButton, { class: 'ops-mini-button', size: 'small', onClick: () => openEdit(g.id) }, () => t('devices.action_edit')),
       h(NButton, { class: 'ops-mini-button', size: 'small', type: 'warning', onClick: () => onReload(g.id) }, () => t('devices.action_reload')),
-      h(NButton, { class: 'ops-mini-button', size: 'small', type: 'error', onClick: () => onDelete(g.id) }, () => t('devices.action_del'))
+      h(NButton, { class: 'ops-mini-button', size: 'small', type: 'error', onClick: () => onDelete(g) }, () => t('devices.action_del'))
     ])
   }
-]
+])
 </script>
 
 <template>
@@ -506,7 +547,7 @@ const cols: DataTableColumns<Group> = [
       </div>
     </section>
     <div class="ops-table-card">
-      <n-data-table :columns="cols" :data="groups" :bordered="false" :pagination="false" size="small" :scroll-x="1140" />
+      <n-data-table :columns="cols" :data="groups" :bordered="false" :pagination="groups.length > 20 ? { pageSize: 20 } : false" size="small" :scroll-x="1140" />
     </div>
 
     <!-- 新建 -->
@@ -516,8 +557,15 @@ const cols: DataTableColumns<Group> = [
         <n-form-item :label="t('devices.connection')" :required="true">
           <n-select :value="formNew.connectionId" :options="connectionOptions" @update:value="onConnectionChange(formNew, $event)" />
         </n-form-item>
-        <n-form-item :label="t('groups.mode')"><n-select v-model:value="formNew.mode" :options="modeOptions" /></n-form-item>
-        <n-form-item :label="t('devices.interval')" :required="true"><n-input-number v-model:value="formNew.intervalMs" :min="100" /></n-form-item>
+        <n-form-item :label="t('groups.mode')">
+          <div style="width:100%">
+            <n-select v-model:value="formNew.mode" :options="modeOptionsFor(formNew.driver)" />
+            <div v-if="formNew.driver && !supportsSubscribe(formNew.driver)" class="field-hint">{{ t('groups.subscribe_unsupported') }}</div>
+          </div>
+        </n-form-item>
+        <n-form-item :label="t(formNew.mode === 'subscribe' ? 'groups.publish_interval' : 'devices.interval')" :required="formNew.mode !== 'subscribe'">
+          <n-input-number v-model:value="formNew.intervalMs" :min="formNew.mode === 'subscribe' ? 0 : 100" />
+        </n-form-item>
         <dynamic-config-form v-model="formNew.config!" :schema="schemaFor(formNew.driver)" />
         <n-form-item :label="t('devices.gateway')">
           <div class="ops-gateway-grid">
@@ -574,10 +622,20 @@ const cols: DataTableColumns<Group> = [
         <n-form-item :label="t('devices.name')" :required="true"><n-input v-model:value="formEdit.name" /></n-form-item>
         <n-form-item :label="t('devices.desc')"><n-input v-model:value="formEdit.description" /></n-form-item>
         <n-form-item :label="t('devices.connection')" :required="true">
-          <n-select :value="formEdit.connectionId" :options="connectionOptions" @update:value="onConnectionChange(formEdit, $event)" />
+          <div style="width:100%">
+            <n-select :value="formEdit.connectionId" :options="connectionOptions" @update:value="onConnectionChange(formEdit, $event)" />
+            <div v-if="formEdit.driver && originalEditDriver && formEdit.driver !== originalEditDriver" class="field-warn">{{ t('groups.connection_driver_warn') }}</div>
+          </div>
         </n-form-item>
-        <n-form-item :label="t('groups.mode')"><n-select v-model:value="formEdit.mode" :options="modeOptions" /></n-form-item>
-        <n-form-item :label="t('devices.interval')" :required="true"><n-input-number v-model:value="formEdit.intervalMs" :min="100" /></n-form-item>
+        <n-form-item :label="t('groups.mode')">
+          <div style="width:100%">
+            <n-select v-model:value="formEdit.mode" :options="modeOptionsFor(formEdit.driver)" />
+            <div v-if="formEdit.driver && !supportsSubscribe(formEdit.driver)" class="field-hint">{{ t('groups.subscribe_unsupported') }}</div>
+          </div>
+        </n-form-item>
+        <n-form-item :label="t(formEdit.mode === 'subscribe' ? 'groups.publish_interval' : 'devices.interval')" :required="formEdit.mode !== 'subscribe'">
+          <n-input-number v-model:value="formEdit.intervalMs" :min="formEdit.mode === 'subscribe' ? 0 : 100" />
+        </n-form-item>
         <n-form-item :label="t('gw.enabled')"><n-switch v-model:value="formEdit.enabled" /></n-form-item>
         <dynamic-config-form v-model="formEdit.config!" :schema="schemaFor(formEdit.driver)" />
         <n-form-item :label="t('devices.gateway')">
@@ -638,8 +696,15 @@ const cols: DataTableColumns<Group> = [
           <n-select v-model:value="formTpl.connectionId" :options="compatibleConnectionOptions" />
         </n-form-item>
         <n-form-item :label="t('devices.name')"><n-input v-model:value="formTpl.name" /></n-form-item>
-        <n-form-item :label="t('groups.mode')"><n-select v-model:value="formTpl.mode" :options="modeOptions" /></n-form-item>
-        <n-form-item :label="t('devices.interval')"><n-input-number v-model:value="formTpl.intervalMs" :min="100" style="width:100%" /></n-form-item>
+        <n-form-item :label="t('groups.mode')">
+          <div style="width:100%">
+            <n-select v-model:value="formTpl.mode" :options="modeOptionsFor(selectedTemplate?.driver)" />
+            <div v-if="selectedTemplate?.driver && !supportsSubscribe(selectedTemplate.driver)" class="field-hint">{{ t('groups.subscribe_unsupported') }}</div>
+          </div>
+        </n-form-item>
+        <n-form-item :label="t(formTpl.mode === 'subscribe' ? 'groups.publish_interval' : 'devices.interval')">
+          <n-input-number v-model:value="formTpl.intervalMs" :min="formTpl.mode === 'subscribe' ? 0 : 100" style="width:100%" />
+        </n-form-item>
         <n-form-item :label="t('groups.address_offset')"><n-input-number v-model:value="formTpl.addressOffset" style="width:100%" /></n-form-item>
         <n-form-item :label="t('devices.product_id')"><n-input v-model:value="formTpl.productId" /></n-form-item>
         <n-form-item :label="t('devices.device_id')"><n-input v-model:value="formTpl.deviceId" /></n-form-item>
@@ -649,7 +714,9 @@ const cols: DataTableColumns<Group> = [
 </template>
 
 <style scoped>
-.health-panel { margin-bottom: 12px; }.health-strip.compact { display: grid; grid-template-columns: repeat(4, 1fr); }.health-strip.compact > div { min-height: 96px; padding: 16px; border-right: 1px solid var(--line); }.health-strip.compact > div:last-child { border-right: 0; }.health-strip span, .health-strip small { display: block; color: var(--muted); font-size: 13px; }.health-strip strong { display: block; margin: 9px 0 8px; color: #eef4f6; font: 650 28px/1 var(--mono); }.health-strip small b { color: var(--cyan); }
+.health-panel { margin-bottom: 12px; }.health-strip.compact { display: grid; grid-template-columns: repeat(4, 1fr); }.health-strip.compact > div { min-height: 96px; padding: 16px; border-right: 1px solid var(--line); }.health-strip.compact > div:last-child { border-right: 0; }.health-strip span, .health-strip small { display: block; color: var(--muted); font-size: 13px; }.health-strip strong { display: block; margin: 9px 0 8px; color: var(--text-strong); font: 650 28px/1 var(--mono); }.health-strip small b { color: var(--cyan); }
+.field-hint { margin-top: 4px; font-size: 11px; color: var(--dim); }
+.field-warn { margin-top: 4px; font-size: 11px; color: var(--amber); }
 @media (max-width: 900px) { .health-strip.compact { grid-template-columns: repeat(2, 1fr); } }
 @media (max-width: 620px) { .health-strip.compact { grid-template-columns: 1fr; }.ops-actions { flex-wrap: wrap; } }
 

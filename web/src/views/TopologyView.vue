@@ -7,6 +7,7 @@ import { useI18n } from '@/i18n'
 import TopologyFlowCanvas from '@/components/TopologyFlowCanvas.vue'
 import DynamicConfigForm from '@/components/DynamicConfigForm.vue'
 import { formatGoTime } from '@/utils/time'
+import { apiErrorMessage } from '@/utils/error'
 import {
   listBindings,
   saveBinding,
@@ -23,14 +24,13 @@ const router = useRouter()
 const msg = useMessage()
 const { data, error, refresh } = useOperations(3000)
 const selectedId = ref('')
-const selectedConnection = computed(() => data.value.connections?.find(item => item.id === selectedId.value))
 const selectedGroup = computed(() => data.value.groups.find(item => item.id === selectedId.value))
-const selectedNorth = computed(() => data.value.northApps.find(item => item.id === selectedId.value))
 const recentEvents = computed(() => [...data.value.alarms].slice(0, 7))
 
 const northExtensions = ref<ExtensionDescriptor[]>([])
 const showBindings = ref(false)
 const bindingsLoading = ref(false)
+const bindingSaving = ref(false)
 const activeBindingGroupId = ref('')
 const activeBindings = ref<GroupNorthAppBinding[]>([])
 const newBindingAppId = ref('')
@@ -51,6 +51,30 @@ function bindingSchemaForApp(appId: string) {
   return northExtensions.value.find(e => e.type === type)?.bindingSchema || []
 }
 
+function validateConfig(config: Record<string, any> | undefined, schema: any[]): boolean {
+  const cfg = config || {}
+  for (const field of schema) {
+    if (field.required) {
+      const val = cfg[field.key]
+      if (val === undefined || val === null || (typeof val === 'string' && val.trim() === '') || (typeof val === 'number' && isNaN(val))) {
+        msg.warning(`${field.label} ${t('gw.required_field')}`)
+        return false
+      }
+    }
+  }
+  return true
+}
+
+function cardStateClass(enabled: boolean, connected: boolean): string {
+  if (!enabled) return 'off'
+  return connected ? 'live' : 'dead'
+}
+
+function cardStateLabel(enabled: boolean, connected: boolean): string {
+  if (!enabled) return t('state.disabled')
+  return t(connected ? 'state.connected' : 'state.disconnected')
+}
+
 async function openBindingsModal(groupId?: string) {
   const gid = groupId || selectedGroup.value?.id
   if (!gid) return
@@ -66,7 +90,7 @@ async function openBindingsModal(groupId?: string) {
       config: configDefaults(bindingSchemaForApp(item.northAppId), item.config || {})
     }))
   } catch (err: any) {
-    msg.error(err?.response?.data?.error || err?.message || t('common.load_failed'))
+    msg.error(apiErrorMessage(err, t('common.load_failed')))
   } finally {
     bindingsLoading.value = false
   }
@@ -79,36 +103,47 @@ function onSelectNewBindingApp(appId: string) {
 
 async function onAddBinding() {
   if (!activeBindingGroupId.value || !newBindingAppId.value) return
+  if (!validateConfig(newBindingConfig.value, bindingSchemaForApp(newBindingAppId.value))) return
+  bindingSaving.value = true
   try {
     await saveBinding({
       groupId: activeBindingGroupId.value,
       northAppId: newBindingAppId.value,
       config: newBindingConfig.value
     })
-    msg.success(t('devices.reloaded'))
+    msg.success(t('topo.binding_added'))
     await Promise.all([openBindingsModal(activeBindingGroupId.value), refresh()])
   } catch (err: any) {
-    msg.error(err?.response?.data?.error || err?.message || t('common.save_failed'))
+    msg.error(apiErrorMessage(err, t('common.save_failed')))
+  } finally {
+    bindingSaving.value = false
   }
 }
 
 async function onSaveBinding(b: GroupNorthAppBinding) {
+  if (!validateConfig(b.config, bindingSchemaForApp(b.northAppId))) return
+  bindingSaving.value = true
   try {
     await updateBinding(b.groupId, b.northAppId, b.config || {})
-    msg.success(t('devices.reloaded'))
+    msg.success(t('topo.binding_saved'))
     await Promise.all([openBindingsModal(b.groupId), refresh()])
   } catch (err: any) {
-    msg.error(err?.response?.data?.error || err?.message || t('common.save_failed'))
+    msg.error(apiErrorMessage(err, t('common.save_failed')))
+  } finally {
+    bindingSaving.value = false
   }
 }
 
 async function onDeleteBinding(b: GroupNorthAppBinding) {
+  bindingSaving.value = true
   try {
     await deleteBinding(b.groupId, b.northAppId)
-    msg.success(t('devices.removed'))
+    msg.success(t('topo.binding_removed'))
     await Promise.all([openBindingsModal(b.groupId), refresh()])
   } catch (err: any) {
-    msg.error(err?.response?.data?.error || err?.message || t('common.delete_failed'))
+    msg.error(apiErrorMessage(err, t('common.delete_failed')))
+  } finally {
+    bindingSaving.value = false
   }
 }
 
@@ -257,7 +292,7 @@ const time = formatGoTime
               @click="select(plugin.type)"
             >
               <div class="card-meta">
-                <span class="spec-tag">DRIVER</span>
+                <span class="spec-tag">{{ t('plugins.kind_driver') }}</span>
                 <span class="version-tag">v{{ plugin.version }}</span>
               </div>
               <strong>{{ plugin.name }}</strong>
@@ -277,9 +312,9 @@ const time = formatGoTime
               @click="select(conn.id)"
             >
               <div class="card-meta">
-                <div class="node-badge" :class="conn.connected ? 'live' : 'dead'">
+                <div class="node-badge" :class="cardStateClass(conn.enabled, conn.connected)">
                   <span class="badge-dot"></span>
-                  <span class="badge-text">{{ conn.connected ? t('state.connected') : t('state.disconnected') }}</span>
+                  <span class="badge-text">{{ cardStateLabel(conn.enabled, conn.connected) }}</span>
                 </div>
               </div>
               <strong>{{ conn.name }}</strong>
@@ -300,9 +335,9 @@ const time = formatGoTime
               @click="select(group.id)"
             >
               <div class="card-meta">
-                <div class="node-badge" :class="group.connected ? 'live' : 'dead'">
+                <div class="node-badge" :class="cardStateClass(group.enabled, group.connected)">
                   <span class="badge-dot"></span>
-                  <span class="badge-text">{{ group.connected ? t('state.running') : t('state.stopped') }}</span>
+                  <span class="badge-text">{{ cardStateLabel(group.enabled, group.connected) }}</span>
                 </div>
               </div>
               <strong>{{ group.name }}</strong>
@@ -323,9 +358,9 @@ const time = formatGoTime
               @click="select(app.id)"
             >
               <div class="card-meta">
-                <div class="node-badge" :class="app.connected ? 'live' : 'dead'">
+                <div class="node-badge" :class="cardStateClass(app.enabled, app.connected)">
                   <span class="badge-dot"></span>
-                  <span class="badge-text">{{ app.connected ? t('state.running') : t('state.offline') }}</span>
+                  <span class="badge-text">{{ cardStateLabel(app.enabled, app.connected) }}</span>
                 </div>
               </div>
               <strong>{{ app.name }}</strong>
@@ -345,7 +380,7 @@ const time = formatGoTime
               :data-topology-node="`north-plugin:${plugin.type}`"
             >
               <div class="card-meta">
-                <span class="spec-tag">PROTOCOL</span>
+                <span class="spec-tag">{{ t('plugins.kind_north') }}</span>
                 <span class="version-tag">v{{ plugin.version }}</span>
               </div>
               <strong>{{ plugin.name }}</strong>
@@ -365,7 +400,7 @@ const time = formatGoTime
             <span>{{ alarm.message }}</span>
             <time>{{ time(alarm.time) }}</time>
           </button>
-          <div v-if="!data.alarms.length" class="ops-empty">{{ t('empty.channels') }}</div>
+          <div v-if="!data.alarms.length" class="ops-empty">{{ t('dash.no_active_alarms') }}</div>
         </div>
         <footer>
           <span>{{ t('log.critical_count').replace('{count}', String(data.alarms.filter(item => item.severity === 'critical').length)) }}</span>
@@ -386,7 +421,7 @@ const time = formatGoTime
             <th>{{ t('log.col_level') }}</th>
             <th>{{ t('log.col_source') }}</th>
             <th>{{ t('log.col_message') }}</th>
-            <th>{{ t('log.col_component') }}</th>
+            <th>{{ t('topo.log_col_source_id') }}</th>
             <th>{{ t('log.col_target') }}</th>
           </tr>
         </thead>
@@ -396,7 +431,7 @@ const time = formatGoTime
             <td :class="event.severity">{{ t('severity.' + event.severity) }}</td>
             <td>{{ t('source.' + event.sourceType) }}</td>
             <td>{{ event.message }}</td>
-            <td>{{ t('source.' + event.sourceType) }}</td>
+            <td><code class="ops-mono">{{ event.sourceId }}</code></td>
             <td>{{ event.sourceName }}</td>
           </tr>
         </tbody>
@@ -411,8 +446,8 @@ const time = formatGoTime
           <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px;">
             <strong>{{ data.northApps.find(a => a.id === b.northAppId)?.name || b.northAppId }} <code class="ops-tag cyan">{{ northAppType(b.northAppId) }}</code></strong>
             <n-space size="small">
-              <n-button size="small" type="primary" class="ops-mini-button" @click="onSaveBinding(b)">{{ t('groups.save_binding') }}</n-button>
-              <n-button size="small" type="error" class="ops-mini-button" @click="onDeleteBinding(b)">{{ t('groups.remove_binding') }}</n-button>
+              <n-button size="small" type="primary" class="ops-mini-button" :loading="bindingSaving" :disabled="bindingSaving" @click="onSaveBinding(b)">{{ t('groups.save_binding') }}</n-button>
+              <n-button size="small" type="error" class="ops-mini-button" :loading="bindingSaving" :disabled="bindingSaving" @click="onDeleteBinding(b)">{{ t('groups.remove_binding') }}</n-button>
             </n-space>
           </div>
           <n-form v-if="bindingSchemaForApp(b.northAppId).length" label-placement="left" label-width="140" size="small">
@@ -429,7 +464,7 @@ const time = formatGoTime
               <n-select :value="newBindingAppId || null" :options="unboundNorthOptions" @update:value="onSelectNewBindingApp" />
             </n-form-item>
             <dynamic-config-form v-if="newBindingAppId && bindingSchemaForApp(newBindingAppId).length" v-model="newBindingConfig" :schema="bindingSchemaForApp(newBindingAppId)" />
-            <n-button size="small" type="primary" :disabled="!newBindingAppId" @click="onAddBinding">{{ t('groups.add_binding') }}</n-button>
+            <n-button size="small" type="primary" :loading="bindingSaving" :disabled="!newBindingAppId || bindingSaving" @click="onAddBinding">{{ t('groups.add_binding') }}</n-button>
           </n-form>
         </div>
       </div>
@@ -758,6 +793,17 @@ const time = formatGoTime
   background: var(--red);
   box-shadow: 0 0 5px var(--red);
   animation: dot-ping 1.2s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+.node-badge.off {
+  background: rgba(148, 163, 184, 0.1);
+  color: var(--muted);
+  border-color: rgba(148, 163, 184, 0.24);
+}
+.node-badge.off .badge-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--dim);
 }
 
 @keyframes dot-ping {

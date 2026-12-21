@@ -14,6 +14,8 @@ import {
   type SampleBatchValue
 } from '@/api'
 import { useI18n } from '@/i18n'
+import { formatGoTime } from '@/utils/time'
+import { apiErrorMessage } from '@/utils/error'
 
 interface MonitorRow {
   key: string
@@ -134,7 +136,7 @@ async function loadMetadataAndSnapshot() {
     )
     rowsMap.value = nextMap
   } catch (err: any) {
-    msg.error(err?.response?.data?.error || err?.message || t('common.load_failed'))
+    msg.error(apiErrorMessage(err, t('common.load_failed')))
   }
 }
 
@@ -230,7 +232,7 @@ async function onWriteRow(row: MonitorRow) {
     msg.success(t('tags.write_ok'))
     writeTarget.value = null
   } catch (err: any) {
-    msg.error(err?.response?.data?.error || err?.message || t('common.save_failed'))
+    msg.error(apiErrorMessage(err, t('common.save_failed')))
   }
 }
 
@@ -253,7 +255,7 @@ const filteredRows = computed(() => {
 const goodCount = computed(() => filteredRows.value.filter(r => r.quality === 'good').length)
 const badCount = computed(() => filteredRows.value.filter(r => r.quality === 'bad').length)
 
-const columns: DataTableColumns<MonitorRow> = [
+const columns = computed<DataTableColumns<MonitorRow>>(() => [
   { title: t('monitor.col_group'), key: 'groupName', width: 150, ellipsis: { tooltip: true }, render: r => h('span', { class: 'ops-tag cyan' }, r.groupName) },
   { title: t('monitor.col_tag'), key: 'tagName', width: 150, render: r => h('strong', { style: 'color: var(--text-strong);' }, r.tagName) },
   { title: t('monitor.col_address'), key: 'address', width: 160, ellipsis: { tooltip: true }, render: r => h('code', { class: 'ops-mono', style: 'color: var(--amber); font-size: 12px;' }, r.address) },
@@ -273,50 +275,57 @@ const columns: DataTableColumns<MonitorRow> = [
   {
     title: t('monitor.col_quality'),
     key: 'quality',
-    width: 110,
+    width: 220,
     render: r => {
       const cls = r.quality === 'good' ? 'live' : r.quality === 'bad' ? 'err' : 'warn'
-      const text = r.error ? `${r.quality} ${r.error}` : r.quality
-      const children: any[] = [text]
+      const label = r.quality === 'good' ? t('tags.quality_good') : r.quality === 'bad' ? t('tags.quality_bad') : r.quality
+      const children: any[] = [h('span', { class: `ops-state ${cls}` }, label)]
+      if (r.error) {
+        children.push(h('div', { class: 'ops-live-error', title: r.error }, r.error))
+      }
       if (r.quality === 'bad' && r.connectionId) {
         children.push(h(NButton, {
           text: true,
           size: 'tiny',
           type: 'error',
-          style: 'margin-left:6px',
           onClick: () => router.push({ path: '/connections', query: { trace: r.connectionId } })
         }, () => t('tags.open_trace')))
       }
-      return h('span', { class: `ops-state ${cls}`, title: r.error || '' }, children)
+      return h('div', { class: 'ops-live-cell' }, children)
     }
   },
   {
     title: t('monitor.col_time'),
     key: 'time',
-    width: 120,
-    render: r => h('code', { class: 'ops-mono', style: 'font-size: 11px; color: var(--muted);' }, r.time ? r.time.slice(11, 23) : '—')
+    width: 110,
+    render: r => h('code', { class: 'ops-mono', style: 'font-size: 11px; color: var(--muted);' }, formatGoTime(r.time))
   },
   {
     title: t('dash.col_actions'),
     key: 'action',
-    width: 190,
+    width: 220,
     render: r => {
       if (r.access !== 'rw' && r.access !== 'wo') return h('span', { style: 'color: var(--dim); font-size: 12px;' }, 'RO')
-      return h(NSpace, { size: 6, wrap: false }, () => [
-        writeTarget.value === r.tagId
-          ? h(NInput, {
-              size: 'small',
-              value: writeInput.value,
-              'onUpdate:value': (v: string) => { writeInput.value = v },
-              onKeyup: (e: KeyboardEvent) => { if (e.key === 'Enter') void onWriteRow(r) },
-              style: 'width: 100px;'
-            })
-          : null,
-        h(NButton, { class: 'ops-mini-button', size: 'small', type: 'warning', onClick: () => onWriteRow(r) }, () => t('monitor.write'))
-      ].filter(Boolean) as any)
+      if (writeTarget.value === r.tagId) {
+        return h(NSpace, { size: 6, wrap: false, align: 'center' }, () => [
+          h(NInput, {
+            size: 'small',
+            value: writeInput.value,
+            'onUpdate:value': (v: string) => { writeInput.value = v },
+            onKeyup: (e: KeyboardEvent) => {
+              if (e.key === 'Enter') void onWriteRow(r)
+              else if (e.key === 'Escape') writeTarget.value = null
+            },
+            style: 'width: 96px;'
+          }),
+          h(NButton, { class: 'ops-mini-button', size: 'small', type: 'warning', onClick: () => onWriteRow(r) }, () => t('tags.confirm')),
+          h(NButton, { class: 'ops-mini-button', size: 'small', onClick: () => { writeTarget.value = null } }, () => '×')
+        ])
+      }
+      return h(NButton, { class: 'ops-mini-button', size: 'small', type: 'warning', onClick: () => onWriteRow(r) }, () => t('monitor.write'))
     }
   }
-]
+])
 </script>
 
 <template>
@@ -341,9 +350,9 @@ const columns: DataTableColumns<MonitorRow> = [
     <section class="ops-panel health-panel">
       <div class="health-strip compact">
         <div><span>{{ t('tags.total_count') }}</span><strong>{{ filteredRows.length }}</strong><small>{{ t('monitor.all_groups') }}: {{ groups.length }}</small></div>
-        <div><span>GOOD</span><strong style="color: var(--green);">{{ goodCount }}</strong><small>{{ t('tags.quality_good') }}</small></div>
-        <div><span>BAD</span><strong style="color: var(--red);">{{ badCount }}</strong><small>{{ t('tags.quality_bad') }}</small></div>
-        <div><span>{{ t('monitor.sse_status') }}</span><strong class="cyan">{{ sseState.toUpperCase() }}</strong><small>{{ paused ? 'PAUSED' : 'STREAMING' }}</small></div>
+        <div><span>{{ t('tags.quality_good') }}</span><strong style="color: var(--green);">{{ goodCount }}</strong><small>{{ t('tags.quality_good') }}</small></div>
+        <div><span>{{ t('tags.quality_bad') }}</span><strong style="color: var(--red);">{{ badCount }}</strong><small>{{ t('tags.quality_bad') }}</small></div>
+        <div><span>{{ t('monitor.sse_status') }}</span><strong class="cyan">{{ sseState.toUpperCase() }}</strong><small>{{ t(paused ? 'monitor.paused' : 'monitor.streaming') }}</small></div>
       </div>
     </section>
 
@@ -357,7 +366,7 @@ const columns: DataTableColumns<MonitorRow> = [
     </div>
 
     <div class="ops-table-card">
-      <n-data-table :columns="columns" :data="filteredRows" :bordered="false" :pagination="false" size="small" :scroll-x="1120">
+      <n-data-table :columns="columns" :data="filteredRows" :bordered="false" :pagination="filteredRows.length > 50 ? { pageSize: 50 } : false" size="small" :scroll-x="1120">
         <template #empty>
           <div class="ops-empty">{{ t('monitor.empty') }}</div>
         </template>
@@ -372,7 +381,7 @@ const columns: DataTableColumns<MonitorRow> = [
 .health-strip.compact > div { min-height: 92px; padding: 14px 16px; border-right: 1px solid var(--line); }
 .health-strip.compact > div:last-child { border-right: 0; }
 .health-strip span, .health-strip small { display: block; color: var(--muted); font-size: 13px; }
-.health-strip strong { display: block; margin: 8px 0 6px; color: #eef4f6; font: 650 26px/1 var(--mono); }
+.health-strip strong { display: block; margin: 8px 0 6px; color: var(--text-strong); font: 650 26px/1 var(--mono); }
 .cyan { color: var(--cyan); }
 @media (max-width: 900px) { .health-strip.compact { grid-template-columns: repeat(2, 1fr); } }
 </style>

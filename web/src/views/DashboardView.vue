@@ -87,6 +87,17 @@ async function onImportConfirm() {
   }
 }
 
+const protoFilter = ref('')
+const stateFilter = ref('')
+const protoOptions = computed(() => Array.from(new Set(data.value.groups.map(g => g.driver).filter(Boolean))).sort())
+const filteredGroups = computed(() => data.value.groups.filter(g => {
+  if (protoFilter.value && g.driver !== protoFilter.value) return false
+  if (stateFilter.value === 'online' && !g.connected) return false
+  if (stateFilter.value === 'offline' && (!g.enabled || g.connected)) return false
+  if (stateFilter.value === 'disabled' && g.enabled) return false
+  return true
+}))
+
 function getPluginStyle(type: string) {
   const t = type.toLowerCase()
   if (t.includes('modbus')) {
@@ -204,24 +215,39 @@ function getPluginStyle(type: string) {
     </section>
 
     <section class="ops-panel devices">
-      <header class="ops-panel-header"><h2 class="ops-panel-title">{{ t('dash.groups_overview') }}</h2><div class="table-tools"><span>{{ t('common.all') }} PROTO</span><span>{{ t('common.all') }} STATE</span><strong>{{ t('common.items_total').replace('{count}', String(data.groups.length)) }}</strong></div></header>
+      <header class="ops-panel-header">
+        <h2 class="ops-panel-title">{{ t('dash.groups_overview') }}</h2>
+        <div class="table-tools">
+          <select v-model="protoFilter" class="ops-native-field" :aria-label="t('dash.all_proto')">
+            <option value="">{{ t('dash.all_proto') }}</option>
+            <option v-for="proto in protoOptions" :key="proto" :value="proto">{{ proto }}</option>
+          </select>
+          <select v-model="stateFilter" class="ops-native-field" :aria-label="t('dash.all_state')">
+            <option value="">{{ t('dash.all_state') }}</option>
+            <option value="online">{{ t('common.online') }}</option>
+            <option value="offline">{{ t('common.offline') }}</option>
+            <option value="disabled">{{ t('common.disable') }}</option>
+          </select>
+          <strong>{{ t('common.items_total').replace('{count}', String(filteredGroups.length)) }}</strong>
+        </div>
+      </header>
       <table class="ops-table"><thead><tr><th>{{ t('dash.col_status') }}</th><th>{{ t('dash.col_group_name') }}</th><th>{{ t('dash.col_ids') }}</th><th>{{ t('dash.col_proto') }}</th><th>{{ t('dash.col_interval') }}</th><th>{{ t('dash.col_last_time') }}</th><th>{{ t('dash.col_data') }}</th><th>{{ t('dash.col_actions') }}</th></tr></thead><tbody>
-        <tr v-for="group in data.groups" :key="group.id" @click="router.push(`/groups/${group.id}`)"><td><b class="state" :class="group.connected ? 'live' : group.enabled ? 'dead' : 'warn'">{{ group.connected ? t('common.online') : group.enabled ? t('common.offline') : t('common.disable') }}</b></td><td class="main-cell">{{ group.name }}</td><td class="ops-mono">{{ group.deviceId || group.id }}</td><td>{{ group.driver }}</td><td>{{ group.intervalMs }} ms</td><td>{{ time(group.lastTime) }}</td><td class="cyan">{{ t('dash.tags_count').replace('{count}', String(group.valueCount)) }}</td><td>{{ t('common.detail') }} ···</td></tr>
-      </tbody></table><div v-if="!data.groups.length" class="ops-empty">{{ t('dash.empty_groups') }}</div>
+        <tr v-for="group in filteredGroups" :key="group.id" @click="router.push(`/groups/${group.id}`)"><td><b class="state" :class="group.connected ? 'live' : group.enabled ? 'dead' : 'warn'">{{ group.connected ? t('common.online') : group.enabled ? t('common.offline') : t('common.disable') }}</b></td><td class="main-cell">{{ group.name }}</td><td class="ops-mono">{{ group.deviceId || group.id }}</td><td>{{ group.driver }}</td><td>{{ group.intervalMs }} ms</td><td>{{ time(group.lastTime) }}</td><td class="cyan">{{ t('dash.tags_count').replace('{count}', String(group.valueCount)) }}</td><td>{{ t('common.detail') }} ···</td></tr>
+      </tbody></table><div v-if="!filteredGroups.length" class="ops-empty">{{ t('dash.empty_groups') }}</div>
     </section>
   </div>
 </template>
 
 <style scoped>
-.health-panel { margin-bottom: 12px; }.health-strip { display: grid; grid-template-columns: repeat(6, 1fr); }.health-strip > div { min-height: 118px; padding: 16px 18px; border-right: 1px solid var(--line); }.health-strip > div:last-child { border: 0; }.health-strip span, .health-strip small { display: block; color: var(--muted); font-size: 12px; }.health-strip strong { display: block; margin: 13px 0 10px; color: #eef4f6; font: 650 28px/1 var(--mono); }.health-strip small b, .cyan { color: var(--cyan); }.health-score strong { color: var(--green); }
+.health-panel { margin-bottom: 12px; }.health-strip { display: grid; grid-template-columns: repeat(6, 1fr); }.health-strip > div { min-height: 118px; padding: 16px 18px; border-right: 1px solid var(--line); }.health-strip > div:last-child { border: 0; }.health-strip span, .health-strip small { display: block; color: var(--muted); font-size: 12px; }.health-strip strong { display: block; margin: 13px 0 10px; color: var(--text-strong); font: 650 28px/1 var(--mono); }.health-strip small b, .cyan { color: var(--cyan); }.health-score strong { color: var(--green); }
 .overview-middle { display: grid; grid-template-columns: 1.1fr .9fr; gap: 12px; margin-bottom: 12px; }.trend-panel, .active-alarms { min-height: 310px; }.legend { height: 36px; display: flex; align-items: center; gap: 20px; padding: 0 15px; color: var(--muted); font-size: 12px; }.legend span::before { content: ""; display: inline-block; width: 14px; height: 2px; margin-right: 6px; vertical-align: middle; background: currentColor; }.legend .good { color: var(--cyan); }.legend .warn { color: var(--amber); }.legend .bad { color: var(--red); }.chart { height: 225px; padding: 0 10px 10px; }
-.active-alarms header button { border: 0; background: transparent; color: var(--cyan); font-size: 12px; cursor: pointer; }.active-alarms header b { color: white; background: var(--red); padding: 2px 6px; }.alarm-rows button { width: 100%; min-height: 42px; display: grid; grid-template-columns: 52px 1fr 110px 150px; align-items: center; gap: 8px; padding: 0 12px; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: var(--muted); font-size: 12px; text-align: left; cursor: pointer; }.alarm-rows button:hover { background: #10202a; }.alarm-rows b { color: var(--amber); }.alarm-rows b.critical { color: var(--red); }.alarm-rows span { color: #b8c7ce; }.alarm-rows time { font: 12px var(--mono); }
+.active-alarms header button { border: 0; background: transparent; color: var(--cyan); font-size: 12px; cursor: pointer; }.active-alarms header b { color: white; background: var(--red); padding: 2px 6px; }.alarm-rows button { width: 100%; min-height: 42px; display: grid; grid-template-columns: 52px 1fr 110px 150px; align-items: center; gap: 8px; padding: 0 12px; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: var(--muted); font-size: 12px; text-align: left; cursor: pointer; }.alarm-rows button:hover { background: #10202a; }.alarm-rows b { color: var(--amber); }.alarm-rows b.critical { color: var(--red); }.alarm-rows span { color: var(--text); }.alarm-rows time { font: 12px var(--mono); }
 
 /* 网关插件生态样式 */
 .plugins-panel { margin-bottom: 12px; }
 .plugins-body { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; padding: 16px; }
 .plugin-section { min-width: 0; }
-.plugin-section-title { margin: 0 0 14px 0; color: #b8c7cf; font-size: 14px; font-weight: 650; text-transform: uppercase; border-bottom: 1px dashed var(--line); padding-bottom: 6px; }
+.plugin-section-title { margin: 0 0 14px 0; color: var(--text-strong); font-size: 14px; font-weight: 650; text-transform: uppercase; border-bottom: 1px dashed var(--line); padding-bottom: 6px; }
 .plugin-section-title small { font-size: 12px; color: var(--dim); margin-left: 6px; text-transform: none; }
 .plugin-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
 .plugin-card { display: flex; gap: 12px; padding: 12px; background: var(--surface-2); border: 1px solid var(--line); border-radius: 4px; transition: all 0.25s ease; min-width: 0; }
@@ -231,7 +257,7 @@ function getPluginStyle(type: string) {
 .plugin-card:hover .icon-avatar { transform: scale(1.05); }
 .plugin-card-content { flex-grow: 1; min-width: 0; }
 .plugin-title-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 5px; }
-.plugin-name { color: #e7eef1; font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.plugin-name { color: var(--text-strong); font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .plugin-version { font-size: 11px; font-family: var(--mono); color: var(--muted); border: 1px solid var(--line); padding: 0px 4px; border-radius: 2px; background: rgba(255,255,255,0.01); }
 .plugin-desc { color: var(--muted); font-size: 13px; line-height: 1.4; margin: 0 0 10px 0; height: 38px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; text-overflow: ellipsis; }
 .plugin-tags { display: flex; flex-wrap: wrap; gap: 5px; }
@@ -239,6 +265,6 @@ function getPluginStyle(type: string) {
 .plugin-cap-tag { font-size: 11px; color: var(--cyan); background: rgba(49, 197, 231, 0.08); border: 1px solid rgba(49, 197, 231, 0.2); padding: 1px 4px; border-radius: 2px; text-transform: uppercase; }
 .min-h-60 { min-height: 60px; }
 
-.table-tools { display: flex; gap: 8px; align-items: center; }.table-tools span { padding: 7px 24px 7px 10px; border: 1px solid var(--line); color: var(--muted); font-size: 12px; }.table-tools strong { color: var(--muted); font-size: 12px; }.state { font-size: 12px; }.state.live { color: var(--green); }.state.dead { color: var(--red); }.state.warn { color: var(--amber); }
+.table-tools { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }.table-tools strong { color: var(--muted); font-size: 12px; white-space: nowrap; }.state { font-size: 12px; }.state.live { color: var(--green); }.state.dead { color: var(--red); }.state.warn { color: var(--amber); }
 @media (max-width: 1250px) { .health-strip { grid-template-columns: repeat(3, 1fr); }.overview-middle { grid-template-columns: 1fr; }.plugins-body { grid-template-columns: 1fr; } } @media (max-width: 720px) { .health-strip { grid-template-columns: repeat(2, 1fr); }.devices { overflow-x: auto; }.ops-table { min-width: 900px; } }
 </style>

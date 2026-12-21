@@ -6,6 +6,7 @@ import { useOperations } from '@/composables/useOperations'
 import { useI18n } from '@/i18n'
 import OpsTrendChart from '@/components/OpsTrendChart.vue'
 import { formatGoDateTime } from '@/utils/time'
+import { apiErrorMessage } from '@/utils/error'
 import { listAlarms, ackAlarm, resolveAlarm, openValueStream, type AlarmRecord } from '@/api'
 
 const { t } = useI18n()
@@ -65,7 +66,7 @@ async function loadPersistentAlarms() {
     persistentAlarms.value = res.items || []
     persistentTotal.value = res.total || 0
   } catch (err: any) {
-    message.error(err?.response?.data?.error || err?.message || t('common.load_failed'))
+    message.error(apiErrorMessage(err, t('common.load_failed')))
   }
 }
 
@@ -121,6 +122,7 @@ watch([statusFilter, severity, sourceFilter], () => {
 
 const alarms = computed(() => persistentAlarms.value)
 const selected = computed(() => persistentAlarms.value.find(item => item.id === selectedId.value) || persistentAlarms.value[0])
+const canRecover = computed(() => !!selected.value && ['group', 'tag', 'north', 'connection'].includes(selected.value.sourceType))
 
 function targetRoute(rec?: AlarmRecord) {
   if (!rec) return '/topology'
@@ -165,7 +167,7 @@ async function onAck() {
     message.success(t('alarms.status_acked'))
     await loadPersistentAlarms()
   } catch (err: any) {
-    message.error(err?.response?.data?.error || err?.message || t('common.save_failed'))
+    message.error(apiErrorMessage(err, t('common.save_failed')))
   } finally {
     acting.value = false
   }
@@ -179,25 +181,65 @@ async function onResolve() {
     message.success(t('alarms.status_resolved'))
     await loadPersistentAlarms()
   } catch (err: any) {
-    message.error(err?.response?.data?.error || err?.message || t('common.save_failed'))
+    message.error(apiErrorMessage(err, t('common.save_failed')))
   } finally {
     acting.value = false
   }
 }
 
 async function retry() {
-  if (!selected.value) return
+  if (!selected.value || !canRecover.value) return
   recovering.value = true
   const srcId = selected.value.sourceType === 'tag' ? selected.value.sourceId.split(':')[0] : selected.value.sourceId
   try {
-    await recover(selected.value.sourceType, srcId)
-    message.success(t('alarms.recheck_success'))
+    const ok = await recover(selected.value.sourceType, srcId)
+    if (ok) {
+      message.success(t('alarms.recheck_success'))
+    } else {
+      message.warning(t('common.reload_failed'))
+    }
     await loadPersistentAlarms()
   } catch (cause: any) {
-    message.error(cause?.message || t('common.reload_failed'))
+    message.error(apiErrorMessage(cause, t('common.reload_failed')))
   } finally {
     recovering.value = false
   }
+}
+
+const diagnosisTab = ref<'timeline' | 'metrics' | 'device'>('timeline')
+const NOTES_KEY = 'jetlinks_edge_alarm_notes'
+interface LocalNote { time: string; text: string }
+const noteText = ref('')
+const alarmNotes = ref<Record<string, LocalNote[]>>(loadNotes())
+
+function loadNotes(): Record<string, LocalNote[]> {
+  try {
+    const raw = localStorage.getItem(NOTES_KEY)
+    return raw ? JSON.parse(raw) : {}
+  } catch {
+    return {}
+  }
+}
+
+const currentNotes = computed(() => selected.value ? (alarmNotes.value[selected.value.id] || []) : [])
+
+function saveNote() {
+  if (!selected.value) return
+  const text = noteText.value.trim()
+  if (!text) {
+    message.warning(t('alarms.record_empty'))
+    return
+  }
+  const id = selected.value.id
+  const list = [...(alarmNotes.value[id] || []), { time: new Date().toISOString(), text }]
+  alarmNotes.value = { ...alarmNotes.value, [id]: list }
+  try {
+    localStorage.setItem(NOTES_KEY, JSON.stringify(alarmNotes.value))
+  } catch {
+    // ignore storage quota errors
+  }
+  noteText.value = ''
+  message.success(t('alarms.record_saved'))
 }
 
 function statusLabel(st: string) {
@@ -237,7 +279,7 @@ function statusLabel(st: string) {
           <button :class="{ active: severity === 'warning' }" @click="severity = 'warning'">{{ t('severity.warning') }}</button>
         </div>
         <button v-for="alarm in alarms" :key="alarm.id" class="alarm-card" :class="{ selected: selected?.id === alarm.id, critical: alarm.severity === 'critical' }" @click="selectedId = alarm.id">
-          <span><time>{{ time(alarm.lastSeenAt || alarm.firstSeenAt) }}</time><b>{{ t('severity.' + (alarm.severity === 'info' ? 'warning' : alarm.severity)) }}</b></span>
+          <span><time>{{ time(alarm.lastSeenAt || alarm.firstSeenAt) }}</time><b>{{ t('severity.' + alarm.severity) }}</b></span>
           <strong>{{ alarm.sourceName }} · {{ alarm.message }}</strong>
           <small>{{ alarm.sourceType }} / {{ alarm.sourceId }} · x{{ alarm.count }}</small>
           <em>{{ statusLabel(alarm.status) }}</em>
@@ -251,9 +293,9 @@ function statusLabel(st: string) {
           <section class="incident-summary">
             <div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;">
               <div>
-                <b>{{ t('severity.' + (selected.severity === 'info' ? 'warning' : selected.severity)) }}</b>
+                <b>{{ t('severity.' + selected.severity) }}</b>
                 <h2>{{ selected.sourceName }} — {{ selected.message }}</h2>
-                <p>{{ selected.sourceType }} / {{ selected.sourceId }}<span v-if="selected.ruleId"> · Rule: {{ selected.ruleId }}</span></p>
+                <p>{{ selected.sourceType }} / {{ selected.sourceId }}<span v-if="selected.ruleId"> · {{ t('alarms.col_rule_id') }}: {{ selected.ruleId }}</span></p>
               </div>
               <n-space size="small">
                 <n-button size="small" type="warning" :loading="acting" :disabled="selected.status !== 'active'" @click="onAck">{{ t('alarms.ack') }}</n-button>
@@ -266,10 +308,33 @@ function statusLabel(st: string) {
               <dt>{{ t('alarms.id') }}</dt><dd>{{ selected.id }}<span v-if="selected.ackedBy"> · {{ t('alarms.acked_by') }}: {{ selected.ackedBy }}</span></dd>
             </dl>
           </section>
-          <div class="diagnosis-tabs"><strong>{{ t('alarms.evidence_timeline') }}</strong><span>{{ t('alarms.metrics') }}</span><span>{{ t('alarms.device_info') }}</span></div>
-          <div class="diagnosis-grid">
+          <div class="diagnosis-tabs" role="tablist">
+            <button type="button" :class="{ active: diagnosisTab === 'timeline' }" @click="diagnosisTab = 'timeline'">{{ t('alarms.evidence_timeline') }}</button>
+            <button type="button" :class="{ active: diagnosisTab === 'metrics' }" @click="diagnosisTab = 'metrics'">{{ t('alarms.metrics') }}</button>
+            <button type="button" :class="{ active: diagnosisTab === 'device' }" @click="diagnosisTab = 'device'">{{ t('alarms.device_info') }}</button>
+          </div>
+          <div v-if="diagnosisTab === 'timeline'" class="diagnosis-grid">
             <section class="timeline ops-panel"><header class="ops-panel-header"><h2 class="ops-panel-title">{{ t('alarms.diagnosis_overview') }}</h2></header><div class="timeline-list"><div><b class="bad"></b><span>{{ time(selected.firstSeenAt) }}</span><strong>{{ t('alarms.detect_fault') }}</strong><small>{{ selected.message }}</small></div><div><b class="warn"></b><span>{{ time(selected.lastSeenAt) }}</span><strong>{{ statusLabel(selected.status) }}</strong><small>{{ t('alarms.count') }}: {{ selected.count }}</small></div><div><b class="good"></b><span>{{ selected.resolvedAt ? time(selected.resolvedAt) : t('alarms.after_ops') }}</span><strong>{{ t('alarms.auto_recheck') }}</strong><small>{{ t('alarms.clear_desc') }}</small></div></div></section>
-            <section class="evidence ops-panel"><header class="ops-panel-header"><h2 class="ops-panel-title">{{ t('alarms.trend') }}</h2><span class="ops-panel-meta">{{ t('dash.realtime_snapshot') }}</span></header><div class="chart"><OpsTrendChart :healthy="history.healthy" :warning="history.warning" :critical="history.critical" /></div><h3>{{ t('alarms.recent_tags') }}</h3><table class="ops-table"><thead><tr><th>{{ t('alarms.col_tag_name') }}</th><th>{{ t('alarms.col_live_val') }}</th><th>{{ t('alarms.col_quality') }}</th><th>{{ t('tags.col_update_time') }}</th></tr></thead><tbody><tr v-for="item in relatedValues" :key="item.tagId"><td>{{ item.name }}</td><td>{{ item.value }}</td><td :class="item.quality === 'good' ? 'good' : 'bad'">{{ t(item.quality === 'good' ? 'tags.quality_good' : 'tags.quality_bad') }}</td><td>{{ time(item.time) }}</td></tr></tbody></table><div v-if="!relatedValues.length" class="small-empty">{{ t('alarms.empty_recent') }}</div></section>
+            <section class="evidence ops-panel"><header class="ops-panel-header"><h2 class="ops-panel-title">{{ t('alarms.trend') }}</h2><span class="ops-panel-meta">{{ t('dash.realtime_snapshot') }}</span></header><div class="chart"><OpsTrendChart :healthy="history.healthy" :warning="history.warning" :critical="history.critical" :timestamps="history.timestamps" /></div><h3>{{ t('alarms.recent_tags') }}</h3><table class="ops-table"><thead><tr><th>{{ t('alarms.col_tag_name') }}</th><th>{{ t('alarms.col_live_val') }}</th><th>{{ t('alarms.col_quality') }}</th><th>{{ t('tags.col_update_time') }}</th></tr></thead><tbody><tr v-for="item in relatedValues" :key="item.tagId"><td>{{ item.name }}</td><td>{{ item.value }}</td><td :class="item.quality === 'good' ? 'good' : 'bad'">{{ t(item.quality === 'good' ? 'tags.quality_good' : 'tags.quality_bad') }}</td><td>{{ time(item.time) }}</td></tr></tbody></table><div v-if="!relatedValues.length" class="small-empty">{{ t('alarms.empty_recent') }}</div></section>
+          </div>
+          <div v-else-if="diagnosisTab === 'metrics'" class="diagnosis-single">
+            <section class="evidence ops-panel"><header class="ops-panel-header"><h2 class="ops-panel-title">{{ t('alarms.trend') }}</h2><span class="ops-panel-meta">{{ t('dash.realtime_snapshot') }}</span></header><div class="chart chart-tall"><OpsTrendChart :healthy="history.healthy" :warning="history.warning" :critical="history.critical" :timestamps="history.timestamps" /></div><h3>{{ t('alarms.recent_tags') }}</h3><table class="ops-table"><thead><tr><th>{{ t('alarms.col_tag_name') }}</th><th>{{ t('alarms.col_live_val') }}</th><th>{{ t('alarms.col_quality') }}</th><th>{{ t('tags.col_update_time') }}</th></tr></thead><tbody><tr v-for="item in relatedValues" :key="item.tagId"><td>{{ item.name }}</td><td>{{ item.value }}</td><td :class="item.quality === 'good' ? 'good' : 'bad'">{{ t(item.quality === 'good' ? 'tags.quality_good' : 'tags.quality_bad') }}</td><td>{{ time(item.time) }}</td></tr></tbody></table><div v-if="!relatedValues.length" class="small-empty">{{ t('alarms.empty_recent') }}</div></section>
+          </div>
+          <div v-else class="diagnosis-single">
+            <section class="ops-panel device-meta-panel">
+              <header class="ops-panel-header">
+                <h2 class="ops-panel-title">{{ t('alarms.device_section_title') }}</h2>
+                <button class="ops-button" @click="router.push(targetRoute(selected))">{{ t('alarms.open_detail') }}</button>
+              </header>
+              <dl class="device-meta-grid">
+                <div><dt>{{ t('alarms.col_source_type') }}</dt><dd class="ops-mono">{{ selected.sourceType }}</dd></div>
+                <div><dt>{{ t('alarms.col_source_id') }}</dt><dd class="ops-mono">{{ selected.sourceId }}</dd></div>
+                <div><dt>{{ t('alarms.col_dedupe') }}</dt><dd class="ops-mono">{{ selected.dedupeKey }}</dd></div>
+                <div><dt>{{ t('alarms.col_rule_id') }}</dt><dd class="ops-mono">{{ selected.ruleId || '—' }}</dd></div>
+                <div><dt>{{ t('alarms.col_acked_at') }}</dt><dd>{{ selected.ackedAt ? time(selected.ackedAt) : '—' }}</dd></div>
+                <div><dt>{{ t('alarms.col_resolved_at') }}</dt><dd>{{ selected.resolvedAt ? time(selected.resolvedAt) : '—' }}</dd></div>
+              </dl>
+            </section>
           </div>
         </template>
         <div v-else class="ops-empty full-empty">{{ t('alarms.system_ok') }}</div>
@@ -279,8 +344,19 @@ function statusLabel(st: string) {
         <h1>{{ t('alarms.details_diagnosis') }}</h1>
         <section><h2>{{ t('alarms.rca') }}</h2><p v-if="selected">{{ t('alarms.evidence_desc').replace('{msg}', selected.message) }}</p><ul><li v-for="item in suggestions" :key="item">{{ item }}</li></ul></section>
         <section><h2>{{ t('alarms.recommend') }}</h2><ol><li v-for="(item, index) in suggestions" :key="item"><b>{{ index + 1 }}</b>{{ item }}</li></ol></section>
-        <section class="quick-actions"><h2>{{ t('alarms.quick_ops') }}</h2><button :disabled="!selected || recovering" @click="retry">{{ recovering ? t('alarms.rechecking') : t('alarms.recheck') }}</button><button :disabled="!selected" @click="selected && router.push(targetRoute(selected))">{{ t('alarms.open_detail') }}</button><button @click="router.push('/topology')">{{ t('alarms.view_topo') }}</button></section>
-        <section><h2>{{ t('alarms.records') }}</h2><textarea :placeholder="t('alarms.record_placeholder')"></textarea><button class="record">{{ t('alarms.record') }}</button></section>
+        <section class="quick-actions"><h2>{{ t('alarms.quick_ops') }}</h2><button :disabled="!canRecover || recovering" @click="retry">{{ recovering ? t('alarms.rechecking') : t('alarms.recheck') }}</button><button :disabled="!selected" @click="selected && router.push(targetRoute(selected))">{{ t('alarms.open_detail') }}</button><button @click="router.push('/topology')">{{ t('alarms.view_topo') }}</button></section>
+        <section>
+          <h2>{{ t('alarms.records') }}</h2>
+          <textarea v-model="noteText" :disabled="!selected" :placeholder="t('alarms.record_placeholder')"></textarea>
+          <button class="record" type="button" :disabled="!selected" @click="saveNote">{{ t('alarms.record') }}</button>
+          <div v-if="currentNotes.length" class="note-list">
+            <div v-for="(note, idx) in currentNotes" :key="idx" class="note-item">
+              <small>{{ time(note.time) }}</small>
+              <p>{{ note.text }}</p>
+            </div>
+          </div>
+          <div v-else class="small-empty">{{ t('alarms.no_records') }}</div>
+        </section>
       </aside>
     </div>
   </div>
@@ -313,10 +389,16 @@ function statusLabel(st: string) {
 .incident-summary p { margin: 8px 0 0; color: var(--muted); font-size: 13px; }
 .incident-summary dl { display: grid; grid-template-columns: repeat(3, 1fr); margin: 14px 0 0; }
 .incident-summary dt { color: var(--dim); font-size: 12px; }
-.incident-summary dd { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
-.diagnosis-tabs { height: 42px; display: flex; gap: 26px; align-items: center; padding: 0 16px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 13px; }
-.diagnosis-tabs strong { height: 42px; display: flex; align-items: center; border-bottom: 2px solid var(--cyan); color: var(--cyan); }
+.incident-summary dd { margin: 6px 0 0; color: var(--muted); font-size: 13px; word-break: break-all; }
+.diagnosis-tabs { height: 42px; display: flex; gap: 22px; align-items: center; padding: 0 16px; border-bottom: 1px solid var(--line); }
+.diagnosis-tabs button { height: 42px; padding: 0; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--muted); font-size: 13px; cursor: pointer; }
+.diagnosis-tabs button:hover { color: var(--text); }
+.diagnosis-tabs button.active { border-bottom-color: var(--cyan); color: var(--cyan); font-weight: 600; }
 .diagnosis-grid { display: grid; grid-template-columns: 270px minmax(0, 1fr); gap: 12px; padding: 12px 16px; }
+.diagnosis-single { padding: 12px 16px; }
+.device-meta-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin: 0; padding: 16px; }
+.device-meta-grid dt { color: var(--dim); font-size: 12px; }
+.device-meta-grid dd { margin: 4px 0 0; color: var(--text); font-size: 13px; word-break: break-all; }
 .timeline-list { padding: 14px; }
 .timeline-list div { min-height: 96px; position: relative; padding-left: 20px; border-left: 1px solid var(--line-strong); }
 .timeline-list b { position: absolute; left: -4px; top: 1px; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
@@ -325,8 +407,9 @@ function statusLabel(st: string) {
 .timeline-list strong { margin: 7px 0 5px; color: var(--text); font-size: 13px; }
 .timeline-list small { color: var(--dim); font-size: 12px; }
 .chart { height: 220px; padding: 12px; }
+.chart-tall { height: 280px; }
 .evidence h3 { margin: 0; padding: 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 13px; }
-.small-empty { padding: 20px; color: var(--dim); font-size: 13px; text-align: center; }
+.small-empty { padding: 14px; color: var(--dim); font-size: 12px; text-align: center; }
 .full-empty { min-height: 500px; }
 .recovery-column section { margin: 12px; padding: 14px; border: 1px solid var(--line); }
 .recovery-column h2 { margin: 0 0 12px; color: var(--text); font-size: 14px; }
@@ -337,16 +420,28 @@ function statusLabel(st: string) {
 .recovery-column ol b { width: 20px; height: 20px; display: grid; place-items: center; border-radius: 50%; background: var(--surface-3); color: var(--muted); }
 .quick-actions button, .record { width: 100%; min-height: 40px; margin-bottom: 8px; border: 1px solid var(--line); background: var(--surface-2); color: var(--text); font-size: 13px; cursor: pointer; }
 .quick-actions button:first-of-type, .record { border-color: #1f6575; color: var(--cyan); }
+.quick-actions button:disabled, .record:disabled { opacity: 0.5; cursor: not-allowed; }
 .recovery-column textarea { width: 100%; min-height: 80px; padding: 8px; border: 1px solid var(--line); background: var(--surface-2); color: var(--text); font-size: 13px; resize: vertical; }
+.note-list { margin-top: 8px; display: grid; gap: 8px; max-height: 220px; overflow-y: auto; }
+.note-item { padding: 8px 10px; border: 1px solid var(--line); background: var(--surface-2); }
+.note-item small { color: var(--dim); font-size: 11px; }
+.note-item p { margin: 4px 0 0; color: var(--text); font-size: 12px; white-space: pre-wrap; }
 
 @media (max-width: 1200px) {
   .alarm-layout { grid-template-columns: 280px 1fr; }
-  .recovery-column { display: none; }
+  .recovery-column {
+    grid-column: 1 / -1;
+    border-top: 1px solid var(--line);
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .recovery-column > h1 { grid-column: 1 / -1; }
 }
 @media (max-width: 800px) {
   .alarm-page { margin: 0; }
   .alarm-layout { grid-template-columns: 1fr; }
+  .recovery-column { grid-template-columns: 1fr; }
   .queue-column { max-height: 380px; overflow-y: auto; }
-  .diagnosis-grid { grid-template-columns: 1fr; }
+  .diagnosis-grid, .device-meta-grid { grid-template-columns: 1fr; }
 }
 </style>

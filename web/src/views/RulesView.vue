@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, h, onMounted, ref } from 'vue'
+import { computed, h, onMounted, ref, watch } from 'vue'
 import {
+  NAutoComplete,
   NButton,
   NDataTable,
   NForm,
@@ -22,13 +23,16 @@ import {
   deleteRule,
   testRule,
   listGroups,
+  listTags,
   type EdgeRule,
   type RuleCondition,
   type RuleAction,
   type RuleTestResult,
-  type Group
+  type Group,
+  type Tag
 } from '@/api'
 import { useI18n } from '@/i18n'
+import { apiErrorMessage } from '@/utils/error'
 
 const { t } = useI18n()
 const msg = useMessage()
@@ -36,34 +40,35 @@ const dialog = useDialog()
 
 const rules = ref<EdgeRule[]>([])
 const groups = ref<Group[]>([])
+const groupTagsMap = ref<Record<string, Tag[]>>({})
 const loading = ref(false)
 
-const OPERATORS = [
+const OPERATORS = computed(() => [
   { label: '> (gt)', value: 'gt' },
   { label: '>= (gte)', value: 'gte' },
   { label: '< (lt)', value: 'lt' },
   { label: '<= (lte)', value: 'lte' },
   { label: '== (eq)', value: 'eq' },
   { label: '!= (neq)', value: 'neq' },
-  { label: 'bad_quality', value: 'bad_quality' }
-]
+  { label: t('rules.op_bad_quality'), value: 'bad_quality' }
+])
 
-const ACTION_TYPES = [
-  { label: 'raise_alarm', value: 'raise_alarm' },
-  { label: 'write_tag', value: 'write_tag' },
-  { label: 'log', value: 'log' }
-]
+const ACTION_TYPES = computed(() => [
+  { label: t('rules.action_raise_alarm'), value: 'raise_alarm' },
+  { label: t('rules.action_write_tag'), value: 'write_tag' },
+  { label: t('rules.action_log'), value: 'log' }
+])
 
-const SEVERITIES = [
-  { label: 'critical', value: 'critical' },
-  { label: 'warning', value: 'warning' },
-  { label: 'info', value: 'info' }
-]
+const SEVERITIES = computed(() => [
+  { label: t('severity.critical'), value: 'critical' },
+  { label: t('severity.warning'), value: 'warning' },
+  { label: t('severity.info'), value: 'info' }
+])
 
-const LOGIC_OPTIONS = [
+const LOGIC_OPTIONS = computed(() => [
   { label: 'AND', value: 'and' },
   { label: 'OR', value: 'or' }
-]
+])
 
 interface EditableCondition {
   tagName: string
@@ -107,6 +112,39 @@ const groupOptions = computed(() => [
   ...groups.value.map(g => ({ label: `${g.name} (${g.id.slice(0, 8)})`, value: g.id }))
 ])
 
+const targetGroupOptions = computed(() =>
+  groups.value.map(g => ({ label: `${g.name} (${g.id.slice(0, 8)})`, value: g.id }))
+)
+
+async function ensureGroupTags(gid?: string) {
+  if (!gid || groupTagsMap.value[gid]) return
+  try {
+    const res = await listTags(gid)
+    groupTagsMap.value = { ...groupTagsMap.value, [gid]: res.items || [] }
+  } catch {
+    groupTagsMap.value = { ...groupTagsMap.value, [gid]: [] }
+  }
+}
+
+function tagOptionsForGroup(gid: string | undefined, query: string) {
+  const tags = gid ? (groupTagsMap.value[gid] || []) : []
+  const q = (query || '').trim().toLowerCase()
+  return tags
+    .filter(tg => !q || tg.name.toLowerCase().includes(q))
+    .slice(0, 30)
+    .map(tg => ({ label: tg.name, value: tg.name }))
+}
+
+watch(() => form.value.groupId, gid => {
+  if (gid) void ensureGroupTags(gid)
+})
+
+watch(() => form.value.actions.map(a => a.targetGroupId), gids => {
+  for (const gid of gids) {
+    if (gid) void ensureGroupTags(gid)
+  }
+})
+
 function groupName(gid?: string) {
   if (!gid) return t('monitor.all_groups')
   return groups.value.find(g => g.id === gid)?.name || gid
@@ -128,7 +166,7 @@ async function refresh() {
     rules.value = rList || []
     groups.value = gRes.items || []
   } catch (err: any) {
-    msg.error(err?.response?.data?.error || err?.message || t('common.load_failed'))
+    msg.error(apiErrorMessage(err, t('common.load_failed')))
   } finally {
     loading.value = false
   }
@@ -184,6 +222,10 @@ function openEdit(r: EdgeRule) {
       valueText: a.value !== undefined && a.value !== null ? String(a.value) : ''
     }))
   }
+  if (r.groupId) void ensureGroupTags(r.groupId)
+  for (const a of r.actions || []) {
+    if (a.targetGroupId) void ensureGroupTags(a.targetGroupId)
+  }
   showEditor.value = true
 }
 
@@ -199,6 +241,22 @@ async function onSaveRule() {
       operator: c.operator,
       threshold: c.operator === 'bad_quality' ? undefined : parseScalar(c.thresholdText)
     }))
+  if (!conditions.length) {
+    msg.warning(t('rules.cond_required'))
+    return false
+  }
+  if (!form.value.actions.length) {
+    msg.warning(t('rules.action_required'))
+    return false
+  }
+  for (const a of form.value.actions) {
+    if (a.type === 'write_tag') {
+      if (!a.targetGroupId || !a.targetTagName.trim() || a.valueText.trim() === '') {
+        msg.warning(t('rules.write_target_required'))
+        return false
+      }
+    }
+  }
   const actions: RuleAction[] = form.value.actions.map(a => ({
     type: a.type,
     severity: a.type === 'raise_alarm' ? a.severity : undefined,
@@ -226,12 +284,12 @@ async function onSaveRule() {
     } else {
       await createRule(payload)
     }
-    msg.success(t('devices.reloaded'))
+    msg.success(t('rules.saved'))
     showEditor.value = false
     await refresh()
     return true
   } catch (err: any) {
-    msg.error(err?.response?.data?.error || err?.message || t('common.save_failed'))
+    msg.error(apiErrorMessage(err, t('common.save_failed')))
     return false
   } finally {
     saving.value = false
@@ -241,16 +299,16 @@ async function onSaveRule() {
 function onDeleteRule(r: EdgeRule) {
   dialog.warning({
     title: t('gw.action_del'),
-    content: t('gw.delete_confirm'),
-    positiveText: 'OK',
-    negativeText: 'Cancel',
+    content: t('common.delete_confirm_named').replace('{name}', r.name),
+    positiveText: t('tags.confirm'),
+    negativeText: t('conn.cancel'),
     onPositiveClick: async () => {
       try {
         await deleteRule(r.id)
         msg.success(t('devices.removed'))
         await refresh()
       } catch (err: any) {
-        msg.error(err?.response?.data?.error || err?.message || t('common.delete_failed'))
+        msg.error(apiErrorMessage(err, t('common.delete_failed')))
       }
     }
   })
@@ -283,20 +341,20 @@ async function runDryTest() {
       values
     })
   } catch (err: any) {
-    msg.error(err?.response?.data?.error || err?.message || t('common.load_failed'))
+    msg.error(apiErrorMessage(err, t('common.load_failed')))
   } finally {
     testing.value = false
   }
 }
 
-const columns: DataTableColumns<EdgeRule> = [
+const columns = computed<DataTableColumns<EdgeRule>>(() => [
   { title: t('rules.name'), key: 'name', minWidth: 160, render: r => h('strong', { style: 'color: var(--text-strong);' }, r.name) },
   { title: t('rules.group'), key: 'groupId', width: 150, render: r => h('span', { class: 'ops-tag cyan' }, groupName(r.groupId)) },
   { title: t('rules.logic'), key: 'logic', width: 80, render: r => h('span', { class: 'ops-tag amber' }, (r.logic || 'and').toUpperCase()) },
   { title: t('rules.conditions'), key: 'conditions', width: 100, render: r => h('code', { class: 'ops-mono' }, String(r.conditions?.length || 0)) },
   { title: t('rules.actions'), key: 'actions', width: 90, render: r => h('code', { class: 'ops-mono' }, String(r.actions?.length || 0)) },
   {
-    title: 'Duration / Cooldown',
+    title: t('rules.timing'),
     key: 'timing',
     width: 150,
     render: r => h('code', { class: 'ops-mono', style: 'font-size: 12px;' }, `${r.durationMs || 0}ms / ${r.cooldownMs || 0}ms`)
@@ -305,7 +363,7 @@ const columns: DataTableColumns<EdgeRule> = [
     title: t('rules.enabled'),
     key: 'enabled',
     width: 90,
-    render: r => h('span', { class: `ops-state ${r.enabled ? 'live' : 'dead'}` }, t(r.enabled ? 'devices.status_live' : 'devices.status_off'))
+    render: r => h('span', { class: `ops-state ${r.enabled ? 'live' : 'dead'}` }, t(r.enabled ? 'gw.enabled_yes' : 'state.disabled'))
   },
   {
     title: t('dash.col_actions'),
@@ -317,7 +375,7 @@ const columns: DataTableColumns<EdgeRule> = [
       h(NButton, { class: 'ops-mini-button', size: 'small', type: 'error', onClick: () => onDeleteRule(r) }, () => t('gw.action_del'))
     ])
   }
-]
+])
 </script>
 
 <template>
@@ -334,7 +392,7 @@ const columns: DataTableColumns<EdgeRule> = [
     </div>
 
     <div class="ops-table-card">
-      <n-data-table :columns="columns" :data="rules" :loading="loading" :bordered="false" :pagination="false" size="small" :scroll-x="1080">
+      <n-data-table :columns="columns" :data="rules" :loading="loading" :bordered="false" :pagination="rules.length > 20 ? { pageSize: 20 } : false" size="small" :scroll-x="1080">
         <template #empty>
           <div class="ops-empty">{{ t('rules.empty') }}</div>
         </template>
@@ -358,9 +416,9 @@ const columns: DataTableColumns<EdgeRule> = [
         <n-button size="small" @click="form.conditions.push(newCond())">{{ t('rules.add_cond') }}</n-button>
       </div>
       <div v-for="(c, idx) in form.conditions" :key="idx" class="ops-rule-row" style="grid-template-columns: 1.4fr 1fr 1fr auto;">
-        <n-input v-model:value="c.tagName" size="small" placeholder="Tag Name (e.g. temperature)" />
+        <n-auto-complete v-model:value="c.tagName" size="small" :options="tagOptionsForGroup(form.groupId, c.tagName)" :placeholder="t('rules.placeholder_tag')" clearable />
         <n-select v-model:value="c.operator" size="small" :options="OPERATORS" />
-        <n-input v-model:value="c.thresholdText" size="small" :disabled="c.operator === 'bad_quality'" placeholder="Threshold" />
+        <n-input v-model:value="c.thresholdText" size="small" :disabled="c.operator === 'bad_quality'" :placeholder="t('rules.placeholder_threshold')" />
         <n-button size="small" type="error" @click="form.conditions.splice(idx, 1)">×</n-button>
       </div>
 
@@ -372,15 +430,15 @@ const columns: DataTableColumns<EdgeRule> = [
         <n-select v-model:value="a.type" size="small" :options="ACTION_TYPES" />
         <div v-if="a.type === 'raise_alarm'" style="display: flex; gap: 6px;">
           <n-select v-model:value="a.severity" size="small" :options="SEVERITIES" style="width: 120px;" />
-          <n-input v-model:value="a.message" size="small" placeholder="Alarm message" />
+          <n-input v-model:value="a.message" size="small" :placeholder="t('rules.placeholder_alarm_msg')" />
         </div>
         <div v-else-if="a.type === 'write_tag'" style="display: flex; gap: 6px;">
-          <n-select v-model:value="a.targetGroupId" size="small" :options="groupOptions" style="width: 150px;" />
-          <n-input v-model:value="a.targetTagName" size="small" placeholder="Target Tag Name" />
-          <n-input v-model:value="a.valueText" size="small" placeholder="Value" style="width: 90px;" />
+          <n-select v-model:value="a.targetGroupId" size="small" :options="targetGroupOptions" style="width: 150px;" @update:value="ensureGroupTags" />
+          <n-auto-complete v-model:value="a.targetTagName" size="small" :options="tagOptionsForGroup(a.targetGroupId, a.targetTagName)" :placeholder="t('rules.placeholder_target_tag')" clearable />
+          <n-input v-model:value="a.valueText" size="small" :placeholder="t('rules.placeholder_value')" style="width: 90px;" />
         </div>
         <div v-else>
-          <n-input v-model:value="a.message" size="small" placeholder="Log message" />
+          <n-input v-model:value="a.message" size="small" :placeholder="t('rules.placeholder_log_msg')" />
         </div>
         <n-button size="small" type="error" @click="form.actions.splice(idx, 1)">×</n-button>
       </div>
@@ -408,12 +466,12 @@ const columns: DataTableColumns<EdgeRule> = [
         <table class="ops-table">
           <thead>
             <tr>
-              <th>TAG</th>
-              <th>OP</th>
-              <th>THRESHOLD</th>
-              <th>ACTUAL</th>
-              <th>QUALITY</th>
-              <th>RESULT</th>
+              <th>{{ t('rules.col_tag') }}</th>
+              <th>{{ t('rules.col_op') }}</th>
+              <th>{{ t('rules.col_threshold') }}</th>
+              <th>{{ t('rules.col_actual') }}</th>
+              <th>{{ t('rules.col_quality') }}</th>
+              <th>{{ t('rules.col_result') }}</th>
             </tr>
           </thead>
           <tbody>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref, h, computed } from 'vue'
+import { onMounted, onUnmounted, ref, h, computed, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { NButton, NForm, NFormItem, NInput, NInputNumber, NModal, NSelect, NSpace, NSpin, NSwitch, useMessage, useDialog } from 'naive-ui'
 import {
@@ -9,6 +9,7 @@ import {
   createTag,
   updateTag,
   deleteTag,
+  batchTags,
   readTag,
   writeTag,
   lastValues,
@@ -29,6 +30,8 @@ import {
   type HistorySample
 } from '@/api'
 import { useI18n } from '@/i18n'
+import { formatGoDateTime, formatGoTime } from '@/utils/time'
+import { apiErrorMessage } from '@/utils/error'
 import DynamicConfigForm from '@/components/DynamicConfigForm.vue'
 
 const { t } = useI18n()
@@ -120,7 +123,7 @@ async function openBrowse() {
       }
     })
   } catch (err: any) {
-    msg.error(err.message || t('common.load_failed'))
+    msg.error(apiErrorMessage(err, t('common.load_failed')))
   } finally {
     browseLoading.value = false
   }
@@ -145,7 +148,7 @@ async function handleExpand(keys: string[]) {
         })
         browseNodes.value = [...browseNodes.value]
       } catch (err: any) {
-        msg.error(err.message || t('common.load_failed'))
+        msg.error(apiErrorMessage(err, t('common.load_failed')))
       }
     }
   }
@@ -155,44 +158,60 @@ function handleSelect(keys: any) {
   selectedNodes.value = keys
 }
 
+function inferBrowseAccess(modes?: string[]): 'ro' | 'wo' | 'rw' {
+  const normalized = (modes || []).map(m => String(m).toLowerCase())
+  const canRead = normalized.some(m => m.includes('read') || m === 'r')
+  const canWrite = normalized.some(m => m.includes('write') || m === 'w')
+  if (canRead && canWrite) return 'rw'
+  if (canWrite) return 'wo'
+  return 'ro'
+}
+
 async function addSelectedNodes() {
   const variableKeys = selectedNodes.value.filter(key => {
     const item = nodeMap.get(key)
     return item && !item.folder
   })
-  
+
   if (variableKeys.length === 0) {
     msg.warning(t('tags.opcua_select_required'))
     return
   }
-  
+
+  const upsert: Partial<Tag>[] = []
+  for (const key of variableKeys) {
+    const item = nodeMap.get(key)
+    if (!item) continue
+
+    const exists = tags.value.some(t => t.name === item.name || t.config?.nodeId === item.id)
+    if (exists) continue
+
+    upsert.push({
+      name: item.name,
+      type: item.type,
+      access: inferBrowseAccess(item.accessModes),
+      decimal: 1,
+      precision: 0,
+      config: {
+        nodeId: item.id
+      }
+    })
+  }
+
+  if (upsert.length === 0) {
+    msg.info(t('tags.opcua_batch_success').replace('{count}', '0'))
+    showBrowse.value = false
+    return
+  }
+
   browseLoading.value = true
   try {
-    let successCount = 0
-    for (const key of variableKeys) {
-      const item = nodeMap.get(key)
-      if (!item) continue
-      
-      const exists = tags.value.some(t => t.name === item.name || t.config?.nodeId === item.id)
-      if (exists) continue
-      
-      await createTag(groupId.value, {
-        name: item.name,
-        type: item.type,
-        access: 'ro',
-        decimal: 1,
-        precision: 0,
-        config: {
-          nodeId: item.id
-        }
-      })
-      successCount++
-    }
-    msg.success(t('tags.opcua_batch_success').replace('{count}', String(successCount)))
+    await batchTags(groupId.value, { upsert })
+    msg.success(t('tags.opcua_batch_success').replace('{count}', String(upsert.length)))
     showBrowse.value = false
     refresh()
   } catch (err: any) {
-    msg.error(err.message || t('common.create_failed'))
+    msg.error(apiErrorMessage(err, t('common.create_failed')))
   } finally {
     browseLoading.value = false
   }
@@ -345,6 +364,21 @@ onMounted(() => {
   void startValueStream()
 })
 
+watch(groupId, () => {
+  liveValues.value = {}
+  historyRows.value = []
+  historyLoaded.value = false
+  commission.value = { conn: '', read: '', north: '' }
+  writeTarget.value = null
+  writeValue.value = ''
+  tagSearch.value = ''
+  badTagsOnly.value = false
+  stopFallbackPolling()
+  void refresh()
+  void refreshValues()
+  void startValueStream()
+})
+
 onUnmounted(() => {
   sseStopped = true
   sseGen++
@@ -397,11 +431,10 @@ async function onCreate() {
   try {
     await createTag(groupId.value, { ...form.value, valueMap: vm })
     msg.success(t('tags.added')); showCreate.value = false
-    openCreate(); showCreate.value = false
-    refresh()
+    await refresh()
     return true
   } catch (err: any) {
-    msg.error(err?.response?.data?.error || err.message || t('common.create_failed'))
+    msg.error(apiErrorMessage(err, t('common.create_failed')))
     return false
   }
 }
@@ -426,23 +459,23 @@ async function saveEdit() {
     msg.success(t('tags.updated')); editing.value = null; refresh()
     return true
   } catch (err: any) {
-    msg.error(err?.response?.data?.error || err.message || t('common.save_failed'))
+    msg.error(apiErrorMessage(err, t('common.save_failed')))
     return false
   }
 }
-function onDelete(id: string) {
+function onDelete(tg: Tag) {
   dialog.warning({
     title: t('gw.action_del'),
-    content: t('gw.delete_confirm'),
-    positiveText: 'OK',
-    negativeText: 'Cancel',
+    content: t('common.delete_confirm_named').replace('{name}', tg.name),
+    positiveText: t('tags.confirm'),
+    negativeText: t('tags.cancel'),
     onPositiveClick: async () => {
       try {
-        await deleteTag(id)
+        await deleteTag(tg.id)
         msg.success(t('tags.removed'))
         refresh()
       } catch (err: any) {
-        msg.error(err.message || t('common.delete_failed'))
+        msg.error(apiErrorMessage(err, t('common.delete_failed')))
       }
     }
   })
@@ -488,7 +521,7 @@ async function runImport(dryRun: boolean) {
     if (dataErr && (dataErr.errors || dataErr.total !== undefined)) {
       importResult.value = dataErr as ImportTagsResult
     }
-    msg.error(dataErr?.error || err?.message || t('common.save_failed'))
+    msg.error(apiErrorMessage(err, t('common.save_failed')))
   } finally {
     importLoading.value = false
   }
@@ -498,7 +531,7 @@ async function onExportTags(format: 'csv' | 'json') {
   try {
     await downloadExportTags(groupId.value, format)
   } catch (err: any) {
-    msg.error(err?.message || t('common.load_failed'))
+    msg.error(apiErrorMessage(err, t('common.load_failed')))
   }
 }
 
@@ -517,11 +550,11 @@ async function onSaveTplConfirm() {
       name: saveTplForm.value.name,
       description: saveTplForm.value.description
     })
-    msg.success(t('tpl.apply_success'))
+    msg.success(t('tags.saved_template'))
     showSaveTpl.value = false
     return true
   } catch (err: any) {
-    msg.error(err?.response?.data?.error || err?.message || t('common.save_failed'))
+    msg.error(apiErrorMessage(err, t('common.save_failed')))
     return false
   } finally {
     saveTplLoading.value = false
@@ -533,7 +566,7 @@ async function onRead(id: string) {
     const detail = r.error ? ` ${r.error}` : ''
     msg.info(`${t('tags.val')}: ${JSON.stringify(r.value)} [${r.quality}]${detail}`)
   } catch (err: any) {
-    msg.error(err.message || t('common.load_failed'))
+    msg.error(apiErrorMessage(err, t('common.load_failed')))
   }
 }
 
@@ -559,7 +592,7 @@ async function stepTestConnection() {
       ? `${t('commission.connected')} ${result.latencyMs}ms`
       : `${t('commission.disconnected')} ${result.error || ''}`
   } catch (err: any) {
-    commission.value.conn = err?.response?.data?.error || err?.message || t('common.load_failed')
+    commission.value.conn = apiErrorMessage(err, t('common.load_failed'))
   }
 }
 
@@ -574,7 +607,7 @@ async function stepReadOne() {
     const detail = result.error ? ` ${result.error}` : ''
     commission.value.read = `${tag.name}=${JSON.stringify(result.value)} [${result.quality}]${detail}`
   } catch (err: any) {
-    commission.value.read = err?.response?.data?.error || err?.message || t('common.load_failed')
+    commission.value.read = apiErrorMessage(err, t('common.load_failed'))
   }
 }
 
@@ -599,7 +632,7 @@ async function stepNorth() {
       .map(app => `${app.name}: ${app.connected ? t('commission.connected') : t('commission.disconnected')}${app.lastError ? ' ' + app.lastError : ''}`)
     commission.value.north = lines.join('；') || t('commission.no_north')
   } catch (err: any) {
-    commission.value.north = err?.response?.data?.error || err?.message || t('common.load_failed')
+    commission.value.north = apiErrorMessage(err, t('common.load_failed'))
   }
 }
 
@@ -609,7 +642,7 @@ async function loadHistory() {
     historyRows.value = result.items || []
     historyLoaded.value = true
   } catch (err: any) {
-    msg.error(err?.response?.data?.error || err?.message || t('common.load_failed'))
+    msg.error(apiErrorMessage(err, t('common.load_failed')))
   }
 }
 const writeValue = ref(''); const writeTarget = ref<string | null>(null)
@@ -620,10 +653,24 @@ async function onWrite(id: string) {
   try {
     await writeTag(id, val); msg.success(t('tags.write_ok')); writeTarget.value = null
   } catch (err: any) {
-    msg.error(err.message || t('common.save_failed'))
+    msg.error(apiErrorMessage(err, t('common.save_failed')))
   }
 }
 const qTag = (q: string) => t(q === 'good' ? 'tags.quality_good' : 'tags.quality_bad')
+const tagSearch = ref('')
+const badTagsOnly = ref(false)
+const filteredTags = computed(() => {
+  const q = tagSearch.value.trim().toLowerCase()
+  return tags.value.filter(item => {
+    if (badTagsOnly.value) {
+      const v = liveValues.value[item.id]
+      if (!v || v.quality === 'good') return false
+    }
+    if (!q) return true
+    const addr = String(item.address || item.config?.nodeId || '').toLowerCase()
+    return item.name.toLowerCase().includes(q) || addr.includes(q) || String(item.type || '').toLowerCase().includes(q)
+  })
+})
 const readableCount = computed(() => tags.value.filter(item => item.access === 'ro' || item.access === 'rw').length)
 const writableCount = computed(() => tags.value.filter(item => item.access === 'wo' || item.access === 'rw').length)
 const liveValueCount = computed(() => Object.keys(liveValues.value).length)
@@ -636,66 +683,80 @@ function getSubtitle() {
 
 const cols = computed(() => {
   const isOpcUA = group.value?.driver === 'opc-ua'
-  
+
   const baseCols = [
-    { title: t('tags.tag_name'), key: 'name', width: 130, render: (tg: Tag) => h('span', { style: 'color:var(--cyan);font-weight:600;font-size:12px' }, tg.name) },
-    { 
-      title: isOpcUA ? 'Node ID' : t('tags.col_addr'), 
-      key: 'address', 
-      width: isOpcUA ? 220 : 100, 
+    { title: t('tags.tag_name'), key: 'name', width: 140, render: (tg: Tag) => h('span', { style: 'color:var(--cyan);font-weight:600;font-size:12px' }, tg.name) },
+    {
+      title: isOpcUA ? 'Node ID' : t('tags.col_addr'),
+      key: 'address',
+      width: isOpcUA ? 220 : 100,
       render: (tg: Tag) => h('code', { class: 'ops-mono', style: 'color:var(--amber);font-size:11px' }, isOpcUA ? (tg.config?.nodeId || '—') : tg.address)
     },
     { title: t('tags.col_type'), key: 'type', width: 80, render: (tg: Tag) => h('code', {}, tg.type) },
   ]
-  
+
   if (!isOpcUA) {
     baseCols.push({ title: t('tags.col_order'), key: 'byteOrder', width: 70, render: (tg: Tag) => h('code', {}, tg.byteOrder) })
   }
-  
+
   baseCols.push(
-    { title: t('tags.col_live'), key: 'live', width: 280,
+    {
+      title: t('tags.col_live'),
+      key: 'live',
+      width: 280,
       render: (tg: Tag) => {
         const v = liveValues.value[tg.id]
         if (!v) return h('span', { style: 'color:var(--dim)' }, '—')
         const cls = v.quality === 'good' ? 'ops-state live' : 'ops-state err'
-        const children: any[] = [JSON.stringify(v.value) + '  ' + qTag(v.quality)]
+        const children: any[] = [h('span', { class: cls }, `${JSON.stringify(v.value)}  ${qTag(v.quality)}`)]
         if (v.error) {
-          children.push(h('div', { style: 'color:var(--red);font-size:11px;white-space:normal;line-height:1.35;margin-top:2px' }, v.error))
+          children.push(h('div', { class: 'ops-live-error', title: v.error }, v.error))
         }
         if (v.quality !== 'good' && group.value?.connectionId) {
           children.push(h(NButton, { text: true, size: 'tiny', type: 'error', onClick: openTrace }, () => t('tags.open_trace')))
         }
-        return h('span', { class: cls, title: v.error || '' }, children)
+        return h('div', { class: 'ops-live-cell' }, children)
       }
     },
-    { 
-      title: t('tags.col_update_time'), 
-      key: 'updateTime', 
-      width: 120,
+    {
+      title: t('tags.col_update_time'),
+      key: 'updateTime',
+      width: 110,
       render: (tg: Tag) => {
         const v = liveValues.value[tg.id]
         if (!v || !v.time) return h('span', { style: 'color:var(--dim)' }, '—')
-        try {
-          const d = new Date(v.time)
-          const formatPad = (n: number) => n.toString().padStart(2, '0')
-          return h('code', { class: 'ops-mono', style: 'color:#8a9baa;font-size:11px;' }, `${formatPad(d.getHours())}:${formatPad(d.getMinutes())}:${formatPad(d.getSeconds())}`)
-        } catch {
-          return h('span', { style: 'color:var(--dim)' }, '—')
-        }
+        return h('code', { class: 'ops-mono', style: 'color:var(--muted);font-size:11px;' }, formatGoTime(v.time))
       }
     },
-    { title: t('devices.col_actions'), key: 'action', width: 340,
-      render: (tg: Tag) => h(NSpace, {}, () => [
+    {
+      title: t('devices.col_actions'),
+      key: 'action',
+      width: 340,
+      render: (tg: Tag) => h(NSpace, { size: 6, wrap: false, align: 'center' }, () => [
         h(NButton, { class: 'ops-mini-button', size: 'small', onClick: () => startEdit(tg) }, () => t('tags.edit')),
         h(NButton, { class: 'ops-mini-button', size: 'small', type: 'info', onClick: () => onRead(tg.id) }, () => t('tags.read')),
-        writeTarget.value === tg.id
-          ? h(NInput, { size: 'small', value: writeValue.value, 'onUpdate:value': (v: string) => writeValue.value = v, placeholder: t('tags.val'), onKeyup: (e: KeyboardEvent) => { if (e.key === 'Enter') onWrite(tg.id) }, style: 'width:120px' })
-          : h(NButton, { class: 'ops-mini-button', size: 'small', type: 'warning', onClick: () => onWrite(tg.id) }, () => t('tags.write')),
-        h(NButton, { class: 'ops-mini-button', size: 'small', type: 'error', onClick: () => onDelete(tg.id) }, () => t('tags.del'))
+        ...(writeTarget.value === tg.id
+          ? [
+              h(NInput, {
+                size: 'small',
+                value: writeValue.value,
+                'onUpdate:value': (v: string) => writeValue.value = v,
+                placeholder: t('tags.val'),
+                onKeyup: (e: KeyboardEvent) => {
+                  if (e.key === 'Enter') onWrite(tg.id)
+                  else if (e.key === 'Escape') writeTarget.value = null
+                },
+                style: 'width:96px'
+              }),
+              h(NButton, { class: 'ops-mini-button', size: 'small', type: 'warning', onClick: () => onWrite(tg.id) }, () => t('tags.confirm')),
+              h(NButton, { class: 'ops-mini-button', size: 'small', onClick: () => { writeTarget.value = null } }, () => '×')
+            ]
+          : [h(NButton, { class: 'ops-mini-button', size: 'small', type: 'warning', onClick: () => onWrite(tg.id) }, () => t('tags.write'))]),
+        h(NButton, { class: 'ops-mini-button', size: 'small', type: 'error', onClick: () => onDelete(tg) }, () => t('tags.del'))
       ])
     }
   )
-  
+
   return baseCols
 })
 </script>
@@ -704,7 +765,10 @@ const cols = computed(() => {
   <div class="ops-page">
     <div class="ops-heading">
       <div>
-        <h1 class="ops-title">{{ group?.name || '—' }}</h1>
+        <div class="group-title-row">
+          <button class="ops-button" type="button" @click="router.push('/groups')">{{ t('tags.back_groups') }}</button>
+          <h1 class="ops-title">{{ group?.name || '—' }}</h1>
+        </div>
         <p class="ops-subtitle">
           {{ getSubtitle() }}
           <span class="ops-sse-pill" :class="sseState" style="margin-left: 10px;" @click="startValueStream()">
@@ -713,7 +777,8 @@ const cols = computed(() => {
         </p>
       </div>
       <div class="ops-actions">
-        <button v-if="group?.driver === 'opc-ua'" class="ops-button primary" @click="openBrowse">{{ t('tags.opcua_browse') }}</button>
+        <button v-if="group?.connectionId" class="ops-button" @click="openTrace">{{ t('tags.open_trace') }}</button>
+        <button v-if="extensions.find(e => e.type === group?.driver)?.capabilities?.includes('browse')" class="ops-button primary" @click="openBrowse">{{ t('tags.opcua_browse') }}</button>
         <button class="ops-button primary" @click="openCreate">{{ t('tags.add') }}</button>
         <button class="ops-button" @click="openImportModal">{{ t('group.import_tags') }}</button>
         <button class="ops-button" @click="onExportTags('csv')">{{ t('group.export_csv') }}</button>
@@ -734,7 +799,7 @@ const cols = computed(() => {
       <header class="ops-panel-header">
         <h2 class="ops-panel-title">{{ t('commission.title') }}</h2>
       </header>
-      <div class="commission-steps">
+      <div class="ops-panel-body commission-steps">
         <div>
           <button class="ops-button" @click="stepTestConnection">{{ t('commission.step_conn') }}</button>
           <span>{{ commission.conn || '—' }}</span>
@@ -749,60 +814,105 @@ const cols = computed(() => {
         </div>
       </div>
     </section>
+    <div class="ops-panel ops-filter-bar">
+      <input v-model="tagSearch" class="ops-native-field tag-search" type="text" :placeholder="t('tags.search_placeholder')" />
+      <label class="tag-bad-toggle">
+        <n-switch v-model:value="badTagsOnly" size="small" />
+        <span>{{ t('tags.filter_bad') }}</span>
+      </label>
+      <span class="ops-panel-meta">{{ filteredTags.length }} / {{ tags.length }}</span>
+    </div>
     <div class="ops-table-card">
-      <n-data-table :columns="cols" :data="tags" :bordered="false" :pagination="false" size="small" :scroll-x="1200" />
+      <n-data-table :columns="cols" :data="filteredTags" :bordered="false" :pagination="filteredTags.length > 30 ? { pageSize: 30 } : false" size="small" :scroll-x="1200" />
     </div>
     <section class="ops-panel history-panel">
       <header class="ops-panel-header">
         <h2 class="ops-panel-title">{{ t('history.title') }}</h2>
         <button class="ops-button" @click="loadHistory">{{ t('history.load') }}</button>
       </header>
-      <p class="ops-subtitle">{{ t('history.hint') }}</p>
-      <table v-if="historyRows.length" class="ops-table">
-        <thead><tr><th>{{ t('tags.tag_name') }}</th><th>{{ t('tags.val') }}</th><th>{{ t('tags.quality_good') }}</th><th>{{ t('tags.col_update_time') }}</th></tr></thead>
-        <tbody>
-          <tr v-for="row in historyRows" :key="row.id">
-            <td>{{ row.name }}</td>
-            <td><code>{{ JSON.stringify(row.value) }}</code></td>
-            <td>{{ row.quality }}<div v-if="row.error">{{ row.error }}</div></td>
-            <td>{{ row.sampledAt }}</td>
-          </tr>
-        </tbody>
-      </table>
-      <div v-else-if="historyLoaded" class="small-empty">{{ t('history.empty') }}</div>
+      <div class="ops-panel-body">
+        <p class="ops-subtitle history-hint">{{ t('history.hint') }}</p>
+        <table v-if="historyRows.length" class="ops-table">
+          <thead><tr><th>{{ t('tags.tag_name') }}</th><th>{{ t('tags.val') }}</th><th>{{ t('tags.quality') }}</th><th>{{ t('tags.col_update_time') }}</th></tr></thead>
+          <tbody>
+            <tr v-for="row in historyRows" :key="row.id">
+              <td>{{ row.name }}</td>
+              <td><code>{{ JSON.stringify(row.value) }}</code></td>
+              <td>
+                <div class="ops-live-cell">
+                  <span :class="`ops-state ${row.quality === 'good' ? 'live' : 'err'}`">{{ qTag(row.quality) }}</span>
+                  <div v-if="row.error" class="ops-live-error">{{ row.error }}</div>
+                </div>
+              </td>
+              <td>{{ formatGoDateTime(row.sampledAt) }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <div v-else-if="historyLoaded" class="small-empty">{{ t('history.empty') }}</div>
+      </div>
     </section>
 
-    <n-modal v-model:show="showCreate" class="ops-dialog" preset="dialog" :title="t('tags.add_title')" :positive-text="t('tags.add_btn')" :negative-text="t('tags.cancel')" @positive-click="onCreate">
-      <n-form :model="form" label-placement="left" label-width="170" size="small">
-        <n-form-item :label="t('tags.tag_name')" :required="true"><n-input v-model:value="form.name" /></n-form-item>
-        <n-form-item :label="t('tags.type')" :required="true"><n-select v-model:value="form.type" :options="TYPES.map(x=>({label:x,value:x}))" /></n-form-item>
-        <n-form-item :label="t('tags.decimal')"><n-input-number v-model:value="form.decimal" :step="0.1" style="width:100%" /></n-form-item>
-        <n-form-item :label="t('tag.bias')"><n-input-number v-model:value="form.bias" :step="0.1" style="width:100%" /></n-form-item>
-        <n-form-item label="Precision"><n-input-number v-model:value="form.precision" :min="0" :max="12" style="width:100%" /></n-form-item>
-        <n-form-item :label="t('tag.deadband')"><n-input-number v-model:value="form.deadband" :min="0" :step="0.1" style="width:100%" /></n-form-item>
-        <n-form-item :label="t('tag.report_on_change')"><n-switch v-model:value="form.reportOnChange" /></n-form-item>
-        <n-form-item :label="t('tag.min_report_ms')"><n-input-number v-model:value="form.minReportIntervalMs" :min="0" style="width:100%" /></n-form-item>
-        <n-form-item :label="t('tag.value_map')"><n-input v-model:value="createValueMapText" type="textarea" :rows="2" placeholder='{"1":"ON","0":"OFF"}' /></n-form-item>
-        <n-form-item :label="t('tags.access')"><n-select v-model:value="form.access" :options="['ro','rw','wo'].map(a=>({label:a,value:a}))" /></n-form-item>
-        <n-form-item :label="t('tags.desc')"><n-input v-model:value="form.description" /></n-form-item>
-        <dynamic-config-form v-model="form.config!" :schema="tagSchema" />
+    <n-modal v-model:show="showCreate" class="ops-dialog ops-dialog-wide" preset="dialog" :title="t('tags.add_title')" :positive-text="t('tags.add_btn')" :negative-text="t('tags.cancel')" @positive-click="onCreate">
+      <n-form :model="form" label-placement="top" size="small">
+        <div class="ops-form-section">
+          <h3 class="ops-form-section-title">{{ t('tags.section_basic') }}</h3>
+          <div class="ops-form-grid">
+            <n-form-item :label="t('tags.tag_name')" :required="true"><n-input v-model:value="form.name" /></n-form-item>
+            <n-form-item :label="t('tags.type')" :required="true"><n-select v-model:value="form.type" :options="TYPES.map(x=>({label:x,value:x}))" /></n-form-item>
+            <n-form-item :label="t('tags.access')"><n-select v-model:value="form.access" :options="['ro','rw','wo'].map(a=>({label:a,value:a}))" /></n-form-item>
+            <n-form-item :label="t('tags.desc')"><n-input v-model:value="form.description" /></n-form-item>
+          </div>
+        </div>
+        <div class="ops-form-section">
+          <h3 class="ops-form-section-title">{{ t('tags.section_pipeline') }}</h3>
+          <div class="ops-form-grid">
+            <n-form-item :label="t('tags.decimal')"><n-input-number v-model:value="form.decimal" :step="0.1" style="width:100%" /></n-form-item>
+            <n-form-item :label="t('tag.bias')"><n-input-number v-model:value="form.bias" :step="0.1" style="width:100%" /></n-form-item>
+            <n-form-item :label="t('tags.precision')"><n-input-number v-model:value="form.precision" :min="0" :max="12" style="width:100%" /></n-form-item>
+            <n-form-item :label="t('tag.deadband')"><n-input-number v-model:value="form.deadband" :min="0" :step="0.1" style="width:100%" /></n-form-item>
+            <n-form-item :label="t('tag.report_on_change')"><n-switch v-model:value="form.reportOnChange" /></n-form-item>
+            <n-form-item :label="t('tag.min_report_ms')"><n-input-number v-model:value="form.minReportIntervalMs" :min="0" style="width:100%" /></n-form-item>
+            <n-form-item class="full" :label="t('tag.value_map')"><n-input v-model:value="createValueMapText" type="textarea" :rows="2" placeholder='{"1":"ON","0":"OFF"}' /></n-form-item>
+          </div>
+        </div>
+        <div v-if="tagSchema.length" class="ops-form-section">
+          <h3 class="ops-form-section-title">{{ t('tags.section_driver') }}</h3>
+          <div class="ops-form-grid">
+            <dynamic-config-form v-model="form.config!" :schema="tagSchema" />
+          </div>
+        </div>
       </n-form>
     </n-modal>
 
-    <n-modal :show="!!editing" class="ops-dialog" @update:show="(v:boolean)=>{if(!v) editing=null}" preset="dialog" :title="t('tags.edit_title')" :positive-text="t('tags.save')" :negative-text="t('tags.cancel')" @positive-click="saveEdit">
-      <n-form v-if="editing" :model="editing" label-placement="left" label-width="170" size="small">
-        <n-form-item :label="t('tags.tag_name')" :required="true"><n-input v-model:value="editing!.name" /></n-form-item>
-        <n-form-item :label="t('tags.type')" :required="true"><n-select v-model:value="editing!.type" :options="TYPES.map(x=>({label:x,value:x}))" /></n-form-item>
-        <n-form-item :label="t('tags.decimal')"><n-input-number v-model:value="editing!.decimal" :step="0.1" style="width:100%" /></n-form-item>
-        <n-form-item :label="t('tag.bias')"><n-input-number v-model:value="editing!.bias" :step="0.1" style="width:100%" /></n-form-item>
-        <n-form-item label="Precision"><n-input-number v-model:value="editing!.precision" :min="0" :max="12" style="width:100%" /></n-form-item>
-        <n-form-item :label="t('tag.deadband')"><n-input-number v-model:value="editing!.deadband" :min="0" :step="0.1" style="width:100%" /></n-form-item>
-        <n-form-item :label="t('tag.report_on_change')"><n-switch v-model:value="editing!.reportOnChange" /></n-form-item>
-        <n-form-item :label="t('tag.min_report_ms')"><n-input-number v-model:value="editing!.minReportIntervalMs" :min="0" style="width:100%" /></n-form-item>
-        <n-form-item :label="t('tag.value_map')"><n-input v-model:value="editValueMapText" type="textarea" :rows="2" placeholder='{"1":"ON","0":"OFF"}' /></n-form-item>
-        <n-form-item :label="t('tags.access')"><n-select v-model:value="editing!.access" :options="['ro','rw','wo'].map(a=>({label:a,value:a}))" /></n-form-item>
-        <n-form-item :label="t('tags.desc')"><n-input v-model:value="editing!.description" /></n-form-item>
-        <dynamic-config-form v-model="editing!.config!" :schema="tagSchema" />
+    <n-modal :show="!!editing" class="ops-dialog ops-dialog-wide" @update:show="(v:boolean)=>{if(!v) editing=null}" preset="dialog" :title="t('tags.edit_title')" :positive-text="t('tags.save')" :negative-text="t('tags.cancel')" @positive-click="saveEdit">
+      <n-form v-if="editing" :model="editing" label-placement="top" size="small">
+        <div class="ops-form-section">
+          <h3 class="ops-form-section-title">{{ t('tags.section_basic') }}</h3>
+          <div class="ops-form-grid">
+            <n-form-item :label="t('tags.tag_name')" :required="true"><n-input v-model:value="editing!.name" /></n-form-item>
+            <n-form-item :label="t('tags.type')" :required="true"><n-select v-model:value="editing!.type" :options="TYPES.map(x=>({label:x,value:x}))" /></n-form-item>
+            <n-form-item :label="t('tags.access')"><n-select v-model:value="editing!.access" :options="['ro','rw','wo'].map(a=>({label:a,value:a}))" /></n-form-item>
+            <n-form-item :label="t('tags.desc')"><n-input v-model:value="editing!.description" /></n-form-item>
+          </div>
+        </div>
+        <div class="ops-form-section">
+          <h3 class="ops-form-section-title">{{ t('tags.section_pipeline') }}</h3>
+          <div class="ops-form-grid">
+            <n-form-item :label="t('tags.decimal')"><n-input-number v-model:value="editing!.decimal" :step="0.1" style="width:100%" /></n-form-item>
+            <n-form-item :label="t('tag.bias')"><n-input-number v-model:value="editing!.bias" :step="0.1" style="width:100%" /></n-form-item>
+            <n-form-item :label="t('tags.precision')"><n-input-number v-model:value="editing!.precision" :min="0" :max="12" style="width:100%" /></n-form-item>
+            <n-form-item :label="t('tag.deadband')"><n-input-number v-model:value="editing!.deadband" :min="0" :step="0.1" style="width:100%" /></n-form-item>
+            <n-form-item :label="t('tag.report_on_change')"><n-switch v-model:value="editing!.reportOnChange" /></n-form-item>
+            <n-form-item :label="t('tag.min_report_ms')"><n-input-number v-model:value="editing!.minReportIntervalMs" :min="0" style="width:100%" /></n-form-item>
+            <n-form-item class="full" :label="t('tag.value_map')"><n-input v-model:value="editValueMapText" type="textarea" :rows="2" placeholder='{"1":"ON","0":"OFF"}' /></n-form-item>
+          </div>
+        </div>
+        <div v-if="tagSchema.length" class="ops-form-section">
+          <h3 class="ops-form-section-title">{{ t('tags.section_driver') }}</h3>
+          <div class="ops-form-grid">
+            <dynamic-config-form v-model="editing!.config!" :schema="tagSchema" />
+          </div>
+        </div>
       </n-form>
     </n-modal>
 
@@ -853,11 +963,11 @@ const cols = computed(() => {
       </div>
       <n-spin :show="browseLoading">
         <div class="ops-scroll-box ops-table-card">
-          <n-data-table 
-            :columns="browseCols" 
-            :data="browseNodes" 
-            :bordered="true" 
-            :pagination="false" 
+          <n-data-table
+            :columns="browseCols"
+            :data="browseNodes"
+            :bordered="true"
+            :pagination="false"
             size="small"
             :row-key="(row: any) => row.id"
             :expanded-row-keys="expandedKeys"
@@ -871,11 +981,17 @@ const cols = computed(() => {
 </template>
 
 <style scoped>
-.health-panel { margin-bottom: 12px; }.health-strip.compact { display: grid; grid-template-columns: repeat(4, 1fr); }.health-strip.compact > div { min-height: 96px; padding: 16px; border-right: 1px solid var(--line); }.health-strip.compact > div:last-child { border-right: 0; }.health-strip span, .health-strip small { display: block; color: var(--muted); font-size: 13px; }.health-strip strong { display: block; margin: 9px 0 8px; color: #eef4f6; font: 650 28px/1 var(--mono); }.browse-head { margin-bottom: 12px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.commission-panel, .history-panel { margin: 12px 0; padding: 12px 16px; }
+.group-title-row { display: flex; align-items: center; gap: 10px; }
+.health-panel { margin-bottom: 12px; }.health-strip.compact { display: grid; grid-template-columns: repeat(4, 1fr); }.health-strip.compact > div { min-height: 96px; padding: 16px; border-right: 1px solid var(--line); }.health-strip.compact > div:last-child { border-right: 0; }.health-strip span, .health-strip small { display: block; color: var(--muted); font-size: 13px; }.health-strip strong { display: block; margin: 9px 0 8px; color: var(--text-strong); font: 650 28px/1 var(--mono); }.browse-head { margin-bottom: 12px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.commission-panel, .history-panel { margin: 12px 0; }
 .commission-steps { display: grid; gap: 10px; }
-.commission-steps > div { display: flex; gap: 12px; align-items: center; }
+.commission-steps > div { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
 .commission-steps span { color: var(--muted); font-size: 13px; }
+.history-hint { margin: 0 0 10px; }
+.tag-search { flex: 1 1 220px; max-width: 340px; }
+.tag-bad-toggle { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
+.ops-actions { flex-wrap: wrap; }
+.small-empty { padding: 16px; color: var(--dim); font-size: 13px; text-align: center; }
 @media (max-width: 900px) { .health-strip.compact { grid-template-columns: repeat(2, 1fr); } }
 @media (max-width: 620px) { .health-strip.compact { grid-template-columns: 1fr; }.ops-actions, .browse-head { flex-wrap: wrap; } }
 </style>

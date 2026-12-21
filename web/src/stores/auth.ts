@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { STORAGE_TOKEN_KEY } from '@/constants/keys'
 import { login, me, type LoginResp } from '@/api'
+import { resetOperationsState } from '@/composables/useOperations'
 
 // 简单的登录态：localStorage 中持久化 token。
 export const useAuthStore = defineStore('auth', {
@@ -9,7 +10,8 @@ export const useAuthStore = defineStore('auth', {
     user: null as null | { id: string; username: string; role: string }
   }),
   getters: {
-    isLoggedIn: (s) => !!s.token
+    isLoggedIn: (s) => !!s.token,
+    isAdmin: (s) => s.user?.role === 'admin'
   },
   actions: {
     async login(username: string, password: string) {
@@ -31,6 +33,7 @@ export const useAuthStore = defineStore('auth', {
       this.token = ''
       this.user = null
       localStorage.removeItem(STORAGE_TOKEN_KEY)
+      resetOperationsState()
     }
   }
 })

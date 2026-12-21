@@ -21,7 +21,8 @@ http.interceptors.response.use(
     if (err?.response?.status === 401) {
       localStorage.removeItem(STORAGE_TOKEN_KEY)
       if (location.pathname !== '/login') {
-        location.href = '/login'
+        const current = encodeURIComponent(location.pathname + location.search)
+        location.replace(`/login?expired=1&redirect=${current}`)
       }
     }
     return Promise.reject(err)

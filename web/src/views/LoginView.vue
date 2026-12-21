@@ -3,27 +3,34 @@ import { ref } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { useI18n } from '@/i18n'
+import { apiErrorMessage } from '@/utils/error'
 
 const { t, lang, setLang } = useI18n()
 const auth = useAuthStore()
 const router = useRouter()
 const route = useRoute()
 
-const username = ref('admin')
+const username = ref('')
 const password = ref('')
 const nodeEndpoint = `edge://${window.location.host}`
 const loading = ref(false)
-const failed = ref('')
+const failed = ref(route.query.expired === '1' ? t('login.session_expired') : '')
+
+function safeRedirectPath(raw: unknown): string {
+  if (typeof raw !== 'string') return '/dashboard'
+  const trimmed = raw.trim()
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) return '/dashboard'
+  return trimmed
+}
 
 async function onSubmit() {
   loading.value = true
   failed.value = ''
   try {
-    await auth.login(username.value, password.value)
-    const redirect = (route.query.redirect as string) || '/dashboard'
-    router.push(redirect)
+    await auth.login(username.value.trim(), password.value)
+    router.push(safeRedirectPath(route.query.redirect))
   } catch (e: any) {
-    failed.value = e?.response?.data?.error || t('login.auth_failed')
+    failed.value = apiErrorMessage(e, t('login.auth_failed'))
   } finally {
     loading.value = false
   }

@@ -14,6 +14,7 @@ import {
   toggleConnectionTrace,
   clearConnectionTrace,
   browseConnectionNodes,
+  testConnection,
   type ExtensionDescriptor,
   type Connection,
   type ConnectionTraceState,
@@ -21,6 +22,7 @@ import {
 } from '@/api'
 import { useI18n } from '@/i18n'
 import { useOperations } from '@/composables/useOperations'
+import { apiErrorMessage } from '@/utils/error'
 import DynamicConfigForm from '@/components/DynamicConfigForm.vue'
 
 const { t } = useI18n()
@@ -40,7 +42,7 @@ async function loadConnections() {
     const res = await listConnections()
     connections.value = res.items || []
   } catch (err: any) {
-    msg.error(err.message || t('common.load_failed'))
+    msg.error(apiErrorMessage(err, t('common.load_failed')))
   }
 }
 
@@ -51,22 +53,28 @@ const formNew = ref<Partial<Connection>>({ driver: 'modbus-tcp', enabled: true, 
 const showEdit = ref(false)
 const editingId = ref('')
 const formEdit = ref<Partial<Connection>>({})
+const testingConn = ref(false)
+const testResult = ref<{ ok: boolean; text: string } | null>(null)
 
 async function refresh() {
   await loadConnections()
   await refreshOps()
 }
 
-const schemaFor = (driver?: string) => extensions.value.find(item => item.type === driver)?.connectionSchema || []
+const descriptorFor = (driver?: string) => extensions.value.find(item => item.type === driver)
+const schemaFor = (driver?: string) => descriptorFor(driver)?.connectionSchema || []
+const hasCapability = (driver: string | undefined, cap: string) => Boolean(descriptorFor(driver)?.capabilities?.includes(cap))
 const driverOptions = () => extensions.value.map(item => ({ label: item.name, value: item.type }))
 
 function changeDriver(form: Partial<Connection>, driver: string) {
   form.driver = driver
   form.config = configDefaults(schemaFor(driver))
+  testResult.value = null
 }
 
 function openCreate() {
   formNew.value = { driver: 'modbus-tcp', enabled: true, config: configDefaults(schemaFor('modbus-tcp')) }
+  testResult.value = null
   showCreate.value = true
 }
 
@@ -104,20 +112,64 @@ function validateConfig(config: Record<string, any> | undefined, schema: any[]):
   return true
 }
 
-async function onCreate() {
-  if (!formNew.value.name || !formNew.value.driver) {
+async function runModalTest(form: Partial<Connection>) {
+  if (!form.driver) {
     msg.warning(t('conn.required'))
     return
   }
-  if (!validateConfig(formNew.value.config, schemaFor(formNew.value.driver))) return
+  if (!validateConfig(form.config, schemaFor(form.driver))) return
+  testingConn.value = true
+  testResult.value = null
   try {
-    await createConnection(formNew.value)
+    const res = await testConnection({ driver: form.driver, config: form.config || {} })
+    if (res.connected) {
+      const text = t('conn.test_ok').replace('{ms}', String(res.latencyMs))
+      testResult.value = { ok: true, text }
+      msg.success(text)
+    } else {
+      const text = t('conn.test_fail').replace('{err}', res.error || '')
+      testResult.value = { ok: false, text }
+      msg.error(text)
+    }
+  } catch (err: any) {
+    const text = t('conn.test_fail').replace('{err}', apiErrorMessage(err, t('common.load_failed')))
+    testResult.value = { ok: false, text }
+    msg.error(text)
+  } finally {
+    testingConn.value = false
+  }
+}
+
+async function onTestRow(c: Connection) {
+  try {
+    const res = await testConnection({ id: c.id })
+    if (res.connected) {
+      msg.success(`${c.name}: ${t('conn.test_ok').replace('{ms}', String(res.latencyMs))}`)
+    } else {
+      msg.error(`${c.name}: ${t('conn.test_fail').replace('{err}', res.error || '')}`)
+    }
+  } catch (err: any) {
+    msg.error(`${c.name}: ${t('conn.test_fail').replace('{err}', apiErrorMessage(err, t('common.load_failed')))}`)
+  }
+}
+
+async function onCreate() {
+  if (!formNew.value.name?.trim() || !formNew.value.driver) {
+    msg.warning(t('conn.required'))
+    return false
+  }
+  if (!validateConfig(formNew.value.config, schemaFor(formNew.value.driver))) return false
+  try {
+    await createConnection({ ...formNew.value, name: formNew.value.name.trim() })
     msg.success(t('conn.registered'))
     showCreate.value = false
     formNew.value = { driver: 'modbus-tcp', enabled: true, config: configDefaults(schemaFor('modbus-tcp')) }
-    refresh()
+    testResult.value = null
+    await refresh()
+    return true
   } catch (err: any) {
-    msg.error(err.message || t('common.create_failed'))
+    msg.error(apiErrorMessage(err, t('common.create_failed')))
+    return false
   }
 }
 
@@ -125,6 +177,7 @@ async function openEdit(id: string) {
   try {
     const c = await getConnection(id)
     editingId.value = id
+    testResult.value = null
     showEdit.value = true
     formEdit.value = {
       name: c.name,
@@ -134,39 +187,42 @@ async function openEdit(id: string) {
       config: c.config || {}
     }
   } catch (err: any) {
-    msg.error(err.message || t('common.load_failed'))
+    msg.error(apiErrorMessage(err, t('common.load_failed')))
   }
 }
 
 async function onSaveEdit() {
-  if (!formEdit.value.name || !formEdit.value.driver) {
+  if (!formEdit.value.name?.trim() || !formEdit.value.driver) {
     msg.warning(t('conn.required'))
-    return
+    return false
   }
-  if (!validateConfig(formEdit.value.config, schemaFor(formEdit.value.driver))) return
+  if (!validateConfig(formEdit.value.config, schemaFor(formEdit.value.driver))) return false
   try {
-    await updateConnection(editingId.value, formEdit.value)
+    await updateConnection(editingId.value, { ...formEdit.value, name: formEdit.value.name.trim() })
     msg.success(t('conn.reloaded'))
     showEdit.value = false
-    refresh()
+    testResult.value = null
+    await refresh()
+    return true
   } catch (err: any) {
-    msg.error(err.message || t('common.save_failed'))
+    msg.error(apiErrorMessage(err, t('common.save_failed')))
+    return false
   }
 }
 
-function onDelete(id: string) {
+function onDelete(c: Connection) {
   dialog.warning({
     title: t('gw.action_del'),
-    content: t('gw.delete_confirm'),
-    positiveText: 'OK',
-    negativeText: 'Cancel',
+    content: t('common.delete_conn_warn').replace('{name}', c.name),
+    positiveText: t('tags.confirm'),
+    negativeText: t('conn.cancel'),
     onPositiveClick: async () => {
       try {
-        await deleteConnection(id)
+        await deleteConnection(c.id)
         msg.success(t('conn.removed'))
-        refresh()
+        await refresh()
       } catch (err: any) {
-        msg.error(err.message || t('common.delete_failed'))
+        msg.error(apiErrorMessage(err, t('common.delete_failed')))
       }
     }
   })
@@ -191,7 +247,7 @@ async function fetchTrace() {
   try {
     traceState.value = await getConnectionTrace(traceConn.value.id)
   } catch (err: any) {
-    msg.error(err?.response?.data?.error || err?.message || t('common.load_failed'))
+    msg.error(apiErrorMessage(err, t('common.load_failed')))
   }
 }
 
@@ -218,7 +274,7 @@ async function onToggleTrace() {
     await toggleConnectionTrace(traceConn.value.id, next)
     await fetchTrace()
   } catch (err: any) {
-    msg.error(err?.response?.data?.error || err?.message || t('common.save_failed'))
+    msg.error(apiErrorMessage(err, t('common.save_failed')))
   } finally {
     traceLoading.value = false
   }
@@ -230,7 +286,7 @@ async function onClearTrace() {
     await clearConnectionTrace(traceConn.value.id)
     await fetchTrace()
   } catch (err: any) {
-    msg.error(err?.response?.data?.error || err?.message || t('common.save_failed'))
+    msg.error(apiErrorMessage(err, t('common.save_failed')))
   }
 }
 
@@ -253,7 +309,7 @@ async function loadBrowse(nodeId = '') {
     browseItems.value = await browseConnectionNodes(browseConn.value.id, nodeId)
   } catch (err: any) {
     browseItems.value = []
-    msg.error(err?.response?.data?.error || err?.message || t('conn.browse_empty'))
+    msg.error(apiErrorMessage(err, t('conn.browse_empty')))
   } finally {
     browseLoading.value = false
   }
@@ -282,35 +338,44 @@ onUnmounted(() => {
   stopTracePolling()
 })
 
-const cols: DataTableColumns<Connection> = [
+const cols = computed<DataTableColumns<Connection>>(() => [
   { title: 'ID', key: 'id', width: 140, render: (c: Connection) => h('code', { class: 'ops-mono', style: 'color:var(--amber);font-size:11px' }, c.id.slice(0, 12) + '…') },
   { title: t('conn.col_name'), key: 'name', minWidth: 150, ellipsis: { tooltip: true }, render: (c: Connection) => h('span', { style: 'font-weight:600;color:var(--text-strong);white-space:nowrap;' }, c.name) },
   { title: t('conn.col_driver'), key: 'driver', width: 130, render: (c: Connection) => h('span', { class: 'ops-tag amber' }, c.driver) },
   {
     title: t('conn.col_status'),
     key: 'status',
-    width: 90,
+    width: 100,
     render: (c: Connection) => {
-      if (!c.enabled) return h('span', { class: 'ops-state dead' }, t('devices.status_off'))
-      // 从 operations 全局缓存中提取该通道的实时连通性状态
+      if (!c.enabled) return h('span', { class: 'ops-state dead' }, t('state.disabled'))
       const connInfo = data.value.connections?.find(conn => conn.id === c.id)
       const connected = connInfo ? connInfo.connected : false
-      return h('span', { class: 'ops-state ' + (connected ? 'live' : 'dead') }, t(connected ? 'devices.status_live' : 'devices.status_off'))
+      return h('span', { class: 'ops-state ' + (connected ? 'live' : 'err') }, t(connected ? 'state.connected' : 'state.disconnected'))
     }
   },
   { title: t('conn.desc'), key: 'description', minWidth: 140, ellipsis: { tooltip: true } },
   {
     title: t('conn.col_actions'),
     key: 'action',
-    width: 310,
-    render: (c: Connection) => h(NSpace, { size: 6, wrap: false }, () => [
-      h(NButton, { class: 'ops-mini-button', size: 'small', onClick: () => openEdit(c.id) }, () => t('devices.action_edit')),
-      h(NButton, { class: 'ops-mini-button', size: 'small', type: 'info', onClick: () => openTrace(c) }, () => t('conn.trace')),
-      h(NButton, { class: 'ops-mini-button', size: 'small', onClick: () => openBrowseConn(c) }, () => t('conn.browse')),
-      h(NButton, { class: 'ops-mini-button', size: 'small', type: 'error', onClick: () => onDelete(c.id) }, () => t('devices.action_del'))
-    ])
+    width: 390,
+    render: (c: Connection) => {
+      const canBrowse = hasCapability(c.driver, 'browse')
+      return h(NSpace, { size: 6, wrap: false }, () => [
+        h(NButton, { class: 'ops-mini-button', size: 'small', type: 'primary', onClick: () => onTestRow(c) }, () => t('conn.test')),
+        h(NButton, { class: 'ops-mini-button', size: 'small', onClick: () => openEdit(c.id) }, () => t('devices.action_edit')),
+        h(NButton, { class: 'ops-mini-button', size: 'small', type: 'info', onClick: () => openTrace(c) }, () => t('conn.trace')),
+        h(NButton, {
+          class: 'ops-mini-button',
+          size: 'small',
+          disabled: !canBrowse,
+          title: canBrowse ? t('conn.browse') : t('conn.browse_unsupported'),
+          onClick: () => openBrowseConn(c)
+        }, () => t('conn.browse')),
+        h(NButton, { class: 'ops-mini-button', size: 'small', type: 'error', onClick: () => onDelete(c) }, () => t('devices.action_del'))
+      ])
+    }
   }
-]
+])
 </script>
 
 <template>
@@ -325,8 +390,8 @@ const cols: DataTableColumns<Connection> = [
         <button class="ops-button" @click="refresh">{{ t('devices.refresh') }}</button>
       </div>
     </div>
-    
-	<!-- 南向连接运行状态指标条 -->
+
+    <!-- 南向连接运行状态指标条 -->
     <section class="ops-panel health-panel">
       <div class="health-strip compact">
         <div><span>{{ t('conn.total_count') }}</span><strong>{{ data.connections?.length || 0 }}</strong><small>{{ t('conn.enabled') }} <b>{{ enabledConnections }}</b></small></div>
@@ -337,7 +402,7 @@ const cols: DataTableColumns<Connection> = [
     </section>
 
     <div class="ops-table-card">
-      <n-data-table :columns="cols" :data="connections" :bordered="false" :pagination="false" size="small" :scroll-x="1080" />
+      <n-data-table :columns="cols" :data="connections" :bordered="false" :pagination="connections.length > 20 ? { pageSize: 20 } : false" size="small" :scroll-x="1160" />
     </div>
 
     <!-- 新建 -->
@@ -346,6 +411,10 @@ const cols: DataTableColumns<Connection> = [
         <n-form-item :label="t('conn.name')" :required="true"><n-input v-model:value="formNew.name" /></n-form-item>
         <n-form-item :label="t('conn.driver')" :required="true"><n-select :value="formNew.driver" :options="driverOptions()" @update:value="changeDriver(formNew, $event)" /></n-form-item>
         <dynamic-config-form v-model="formNew.config!" :schema="schemaFor(formNew.driver)" />
+        <div class="conn-test-bar">
+          <n-button size="small" :loading="testingConn" @click="runModalTest(formNew)">{{ t(testingConn ? 'conn.testing' : 'conn.test') }}</n-button>
+          <span v-if="testResult" :class="['conn-test-msg', testResult.ok ? 'ok' : 'fail']">{{ testResult.text }}</span>
+        </div>
         <n-p depth="3" class="ops-modal-note">{{ t('conn.tooltip') }}</n-p>
       </n-form>
     </n-modal>
@@ -355,9 +424,18 @@ const cols: DataTableColumns<Connection> = [
       <n-form v-if="editingId" :model="formEdit" label-placement="left" label-width="160" size="small">
         <n-form-item :label="t('conn.name')" :required="true"><n-input v-model:value="formEdit.name" /></n-form-item>
         <n-form-item :label="t('conn.desc')"><n-input v-model:value="formEdit.description" /></n-form-item>
-        <n-form-item :label="t('conn.driver')" :required="true"><n-select :value="formEdit.driver" :options="driverOptions()" @update:value="changeDriver(formEdit, $event)" /></n-form-item>
+        <n-form-item :label="t('conn.driver')" :required="true">
+          <div style="width: 100%; display: flex; flex-direction: column; gap: 4px;">
+            <n-select :value="formEdit.driver" :options="driverOptions()" disabled />
+            <span style="font-size: 12px; color: var(--muted);">{{ t('conn.driver_locked') }}</span>
+          </div>
+        </n-form-item>
         <n-form-item :label="t('gw.enabled')"><n-switch v-model:value="formEdit.enabled" /></n-form-item>
         <dynamic-config-form v-model="formEdit.config!" :schema="schemaFor(formEdit.driver)" />
+        <div class="conn-test-bar">
+          <n-button size="small" :loading="testingConn" @click="runModalTest(formEdit)">{{ t(testingConn ? 'conn.testing' : 'conn.test') }}</n-button>
+          <span v-if="testResult" :class="['conn-test-msg', testResult.ok ? 'ok' : 'fail']">{{ testResult.text }}</span>
+        </div>
       </n-form>
     </n-modal>
 
@@ -442,8 +520,12 @@ const cols: DataTableColumns<Connection> = [
 .health-strip.compact > div { min-height: 96px; padding: 16px; border-right: 1px solid var(--line); }
 .health-strip.compact > div:last-child { border-right: 0; }
 .health-strip span, .health-strip small { display: block; color: var(--muted); font-size: 13px; }
-.health-strip strong { display: block; margin: 9px 0 8px; color: #eef4f6; font: 650 28px/1 var(--mono); }
+.health-strip strong { display: block; margin: 9px 0 8px; color: var(--text-strong); font: 650 28px/1 var(--mono); }
 .health-strip small b { color: var(--cyan); }
+.conn-test-bar { display: flex; align-items: center; gap: 10px; margin-top: 8px; flex-wrap: wrap; }
+.conn-test-msg { font-size: 12px; font-family: var(--mono); }
+.conn-test-msg.ok { color: var(--green); }
+.conn-test-msg.fail { color: var(--red); }
 @media (max-width: 900px) { .health-strip.compact { grid-template-columns: repeat(2, 1fr); } }
 @media (max-width: 620px) { .health-strip.compact { grid-template-columns: 1fr; } }
 .ops-modal-note { margin-top: 12px; font-size: 12px; color: var(--muted); }

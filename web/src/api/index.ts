@@ -274,8 +274,26 @@ export interface AuditEntry {
   clientIp: string
 }
 
-export function listAudits(limit = 100) {
-  return http.get('/audit', { params: { limit } }).then((r: any) => r.data as { items: AuditEntry[] })
+export interface AuditQuery {
+  limit?: number
+  username?: string
+  method?: string
+  path?: string
+  status?: number
+}
+
+export function listAudits(params: number | AuditQuery = 100) {
+  const query: Record<string, string | number> = {}
+  if (typeof params === 'number') {
+    query.limit = params
+  } else {
+    query.limit = params.limit ?? 100
+    if (params.username?.trim()) query.username = params.username.trim()
+    if (params.method?.trim()) query.method = params.method.trim()
+    if (params.path?.trim()) query.path = params.path.trim()
+    if (params.status && params.status > 0) query.status = params.status
+  }
+  return http.get('/audit', { params: query }).then((r: any) => r.data as { items: AuditEntry[] })
 }
 
 // ===== Status =====

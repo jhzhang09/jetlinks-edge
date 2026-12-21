@@ -28,6 +28,7 @@ import {
   type Connection
 } from '@/api'
 import { useI18n } from '@/i18n'
+import { apiErrorMessage } from '@/utils/error'
 
 const { t } = useI18n()
 const msg = useMessage()
@@ -39,7 +40,7 @@ const connections = ref<Connection[]>([])
 const loading = ref(false)
 
 const TYPES = ['bool', 'int16', 'uint16', 'int32', 'uint32', 'int64', 'uint64', 'float32', 'float64', 'string', 'bytes']
-const BYTE_ORDERS = ['AB', 'BA', 'ABCD', 'BADC', 'CDAB', 'DCBA']
+const BYTE_ORDERS = ['AB', 'BA', 'ABCD', 'BADC', 'CDAB', 'DCBA', 'ABCDEFGH', 'HGFEDCBA', 'GHEFCDAB', 'BADCFEHG']
 
 interface EditableTemplateTag {
   name: string
@@ -50,6 +51,7 @@ interface EditableTemplateTag {
   decimal: number
   bias: number
   byteOrder: string
+  extra?: Partial<TemplateTag>
 }
 
 const showEditor = ref(false)
@@ -76,6 +78,16 @@ const applyForm = ref({
   deviceId: ''
 })
 
+function supportsSubscribe(driver?: string): boolean {
+  if (!driver) return false
+  return extensions.value.find(e => e.type === driver)?.capabilities?.includes('subscribe') ?? false
+}
+
+const applyModeOptions = computed(() => [
+  { label: t('groups.mode_poll'), value: 'poll' },
+  { label: t('groups.mode_subscribe'), value: 'subscribe', disabled: !supportsSubscribe(applyingTpl.value?.driver) }
+])
+
 const driverOptions = computed(() => extensions.value.map(e => ({ label: `${e.name} (${e.type})`, value: e.type })))
 const compatibleConnections = computed(() => {
   const drv = applyingTpl.value?.driver
@@ -96,7 +108,7 @@ async function refresh() {
     extensions.value = exts.items || []
     connections.value = conns.items || []
   } catch (err: any) {
-    msg.error(err?.response?.data?.error || err?.message || t('common.load_failed'))
+    msg.error(apiErrorMessage(err, t('common.load_failed')))
   } finally {
     loading.value = false
   }
@@ -144,7 +156,17 @@ function openEdit(tpl: DeviceTemplate) {
       access: tag.access || 'ro',
       decimal: tag.decimal ?? 1,
       bias: tag.bias ?? 0,
-      byteOrder: tag.byteOrder || 'AB'
+      byteOrder: tag.byteOrder || 'AB',
+      extra: {
+        bit: tag.bit,
+        precision: tag.precision,
+        deadband: tag.deadband,
+        reportOnChange: tag.reportOnChange,
+        minReportIntervalMs: tag.minReportIntervalMs,
+        valueMap: tag.valueMap ? { ...tag.valueMap } : undefined,
+        description: tag.description,
+        config: tag.config ? { ...tag.config } : undefined
+      }
     }))
   }
   showEditor.value = true
@@ -175,7 +197,7 @@ async function onSaveTemplate() {
   const tags: TemplateTag[] = form.value.tags
     .filter(row => row.name.trim() !== '')
     .map(row => {
-      const cfg: Record<string, any> = {}
+      const cfg: Record<string, any> = { ...(row.extra?.config || {}) }
       if (form.value.driver === 'opc-ua' && row.nodeId) {
         cfg.nodeId = row.nodeId.trim()
       } else if (row.address) {
@@ -183,6 +205,7 @@ async function onSaveTemplate() {
       }
       if (row.byteOrder) cfg.byteOrder = row.byteOrder
       return {
+        ...(row.extra || {}),
         name: row.name.trim(),
         address: row.address.trim(),
         type: row.type,
@@ -208,12 +231,12 @@ async function onSaveTemplate() {
     } else {
       await createTemplate(payload)
     }
-    msg.success(t('devices.reloaded'))
+    msg.success(t('tpl.saved'))
     showEditor.value = false
     await refresh()
     return true
   } catch (err: any) {
-    msg.error(err?.response?.data?.error || err?.message || t('common.save_failed'))
+    msg.error(apiErrorMessage(err, t('common.save_failed')))
     return false
   } finally {
     saving.value = false
@@ -223,16 +246,16 @@ async function onSaveTemplate() {
 function onDeleteTemplate(tpl: DeviceTemplate) {
   dialog.warning({
     title: t('tpl.delete'),
-    content: t('gw.delete_confirm'),
-    positiveText: 'OK',
-    negativeText: 'Cancel',
+    content: t('common.delete_confirm_named').replace('{name}', tpl.name),
+    positiveText: t('tags.confirm'),
+    negativeText: t('conn.cancel'),
     onPositiveClick: async () => {
       try {
         await deleteTemplate(tpl.id)
         msg.success(t('devices.removed'))
         await refresh()
       } catch (err: any) {
-        msg.error(err?.response?.data?.error || err?.message || t('common.delete_failed'))
+        msg.error(apiErrorMessage(err, t('common.delete_failed')))
       }
     }
   })
@@ -258,13 +281,18 @@ async function onApplyConfirm() {
     msg.warning(t('devices.required'))
     return false
   }
+  const isPoll = applyForm.value.mode !== 'subscribe'
+  if (isPoll && (applyForm.value.intervalMs === undefined || applyForm.value.intervalMs === null || applyForm.value.intervalMs < 100)) {
+    msg.warning(t('tpl.interval_ms') + ' ' + t('gw.required_field'))
+    return false
+  }
   applying.value = true
   try {
     await applyTemplate(applyingTpl.value.id, {
       connectionId: applyForm.value.connectionId,
       name: applyForm.value.name || undefined,
       mode: applyForm.value.mode,
-      intervalMs: applyForm.value.intervalMs,
+      intervalMs: applyForm.value.intervalMs ?? 0,
       addressOffset: applyForm.value.addressOffset || 0,
       device: applyForm.value.productId || applyForm.value.deviceId ? {
         productId: applyForm.value.productId,
@@ -275,14 +303,14 @@ async function onApplyConfirm() {
     showApply.value = false
     return true
   } catch (err: any) {
-    msg.error(err?.response?.data?.error || err?.message || t('common.create_failed'))
+    msg.error(apiErrorMessage(err, t('common.create_failed')))
     return false
   } finally {
     applying.value = false
   }
 }
 
-const columns: DataTableColumns<DeviceTemplate> = [
+const columns = computed<DataTableColumns<DeviceTemplate>>(() => [
   { title: 'ID', key: 'id', width: 130, render: r => h('code', { class: 'ops-mono', style: 'color: var(--amber); font-size: 11px;' }, r.id.slice(0, 12) + '…') },
   { title: t('tpl.name'), key: 'name', minWidth: 160, render: r => h('strong', { style: 'color: var(--text-strong);' }, r.name) },
   { title: t('tpl.driver'), key: 'driver', width: 130, render: r => h('span', { class: 'ops-tag cyan' }, r.driver) },
@@ -298,7 +326,7 @@ const columns: DataTableColumns<DeviceTemplate> = [
       h(NButton, { class: 'ops-mini-button', size: 'small', type: 'error', onClick: () => onDeleteTemplate(r) }, () => t('tpl.delete'))
     ])
   }
-]
+])
 </script>
 
 <template>
@@ -315,7 +343,7 @@ const columns: DataTableColumns<DeviceTemplate> = [
     </div>
 
     <div class="ops-table-card">
-      <n-data-table :columns="columns" :data="templates" :loading="loading" :bordered="false" :pagination="false" size="small" :scroll-x="980">
+      <n-data-table :columns="columns" :data="templates" :loading="loading" :bordered="false" :pagination="templates.length > 20 ? { pageSize: 20 } : false" size="small" :scroll-x="980">
         <template #empty>
           <div class="ops-empty">{{ t('tpl.empty') }}</div>
         </template>
@@ -331,18 +359,19 @@ const columns: DataTableColumns<DeviceTemplate> = [
         <n-form-item :label="t('tpl.group_config')"><n-input v-model:value="form.groupConfigText" type="textarea" :rows="2" /></n-form-item>
       </n-form>
 
-      <div style="display: flex; align-items: center; justify-content: space-between; margin: 10px 0;">
+      <div style="display: flex; align-items: center; justify-content: space-between; margin: 10px 0 4px;">
         <strong>{{ t('tpl.tags_json') }} ({{ form.tags.length }})</strong>
         <n-button size="small" @click="addTagRow">{{ t('tpl.add_tag') }}</n-button>
       </div>
+      <div class="ops-modal-note" style="margin-bottom: 8px;">{{ t('tpl.tags_keep_note') }}</div>
       <div style="max-height: 280px; overflow: auto;">
-        <div v-for="(row, idx) in form.tags" :key="idx" class="ops-rule-row" style="grid-template-columns: 1.2fr 1.2fr 0.9fr 0.7fr 0.7fr 0.7fr auto;">
-          <n-input v-model:value="row.name" size="small" placeholder="Tag Name" />
+        <div v-for="(row, idx) in form.tags" :key="idx" class="ops-rule-row" style="grid-template-columns: 1.2fr 1.2fr 0.9fr 0.7fr 0.7fr 0.9fr auto;">
+          <n-input v-model:value="row.name" size="small" :placeholder="t('tags.tag_name')" />
           <n-input v-if="form.driver === 'opc-ua'" v-model:value="row.nodeId" size="small" placeholder="ns=2;s=..." />
           <n-input v-else v-model:value="row.address" size="small" placeholder="40001" />
           <n-select v-model:value="row.type" size="small" :options="TYPES.map(x => ({ label: x, value: x }))" />
           <n-select v-model:value="row.access" size="small" :options="['ro','rw','wo'].map(x => ({ label: x, value: x }))" />
-          <n-input-number v-model:value="row.decimal" size="small" :step="0.1" placeholder="Scale" />
+          <n-input-number v-model:value="row.decimal" size="small" :step="0.1" :placeholder="t('tags.decimal')" />
           <n-select v-model:value="row.byteOrder" size="small" :options="BYTE_ORDERS.map(x => ({ label: x, value: x }))" />
           <n-button size="small" type="error" @click="removeTagRow(idx)">×</n-button>
         </div>
@@ -357,9 +386,14 @@ const columns: DataTableColumns<DeviceTemplate> = [
         </n-form-item>
         <n-form-item :label="t('tpl.group_name')"><n-input v-model:value="applyForm.name" /></n-form-item>
         <n-form-item :label="t('groups.mode')">
-          <n-select v-model:value="applyForm.mode" :options="[{ label: t('groups.mode_poll'), value: 'poll' }, { label: t('groups.mode_subscribe'), value: 'subscribe' }]" />
+          <div style="width: 100%;">
+            <n-select v-model:value="applyForm.mode" :options="applyModeOptions" />
+            <div v-if="applyingTpl?.driver && !supportsSubscribe(applyingTpl.driver)" style="margin-top: 4px; font-size: 11px; color: var(--dim);">{{ t('groups.subscribe_unsupported') }}</div>
+          </div>
         </n-form-item>
-        <n-form-item :label="t('tpl.interval_ms')"><n-input-number v-model:value="applyForm.intervalMs" :min="100" style="width:100%" /></n-form-item>
+        <n-form-item :label="t(applyForm.mode === 'subscribe' ? 'groups.publish_interval' : 'tpl.interval_ms')">
+          <n-input-number v-model:value="applyForm.intervalMs" :min="applyForm.mode === 'subscribe' ? 0 : 100" style="width:100%" />
+        </n-form-item>
         <n-form-item :label="t('tpl.address_offset')"><n-input-number v-model:value="applyForm.addressOffset" style="width:100%" /></n-form-item>
         <n-form-item :label="t('devices.product_id')"><n-input v-model:value="applyForm.productId" /></n-form-item>
         <n-form-item :label="t('devices.device_id')"><n-input v-model:value="applyForm.deviceId" /></n-form-item>

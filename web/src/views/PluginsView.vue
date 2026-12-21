@@ -44,7 +44,7 @@ async function reload() {
   }
 }
 
-const columns: DataTableColumns<ExternalPlugin> = [
+const columns = computed<DataTableColumns<ExternalPlugin>>(() => [
   {
     title: t('plugins.name'),
     key: 'name',
@@ -92,7 +92,7 @@ const columns: DataTableColumns<ExternalPlugin> = [
     width: 220,
     render: plugin => h('code', { class: 'ops-mono' }, plugin.manifest)
   }
-]
+])
 
 onMounted(refresh)
 </script>

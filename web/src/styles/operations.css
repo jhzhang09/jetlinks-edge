@@ -388,13 +388,95 @@ html[data-theme='light'] .ops-table td {
 
 /* 白天模式下针对健康指标卡片 (.health-strip strong) 以及插件名称 (.plugin-name) 的文字对比度优化 */
 html[data-theme='light'] .health-strip strong {
-  color: var(--muted) !important;
+  color: var(--text-strong);
+}
+html[data-theme='light'] .health-strip .health-score strong {
+  color: var(--green);
+}
+html[data-theme='light'] .health-strip strong.cyan {
+  color: var(--cyan);
 }
 html[data-theme='light'] .plugin-name {
-  color: #475569 !important;
+  color: #334155 !important;
+}
+html[data-theme='light'] .plugin-section-title,
+html[data-theme='light'] .ops-panel-title,
+html[data-theme='light'] .ops-form-section-title,
+html[data-theme='light'] .metric-value {
+  color: var(--text-strong);
 }
 html[data-theme='light'] .ops-title {
-  color: var(--text) !important;
+  color: var(--text-strong) !important;
+}
+html[data-theme='light'] .ops-button {
+  background: #ffffff;
+  border-color: var(--line-strong);
+  color: #334155;
+}
+html[data-theme='light'] .ops-button:hover {
+  border-color: var(--cyan);
+  background: #f0f9ff;
+  color: #0369a1;
+}
+html[data-theme='light'] .ops-button.primary {
+  border-color: rgba(14, 165, 233, 0.5);
+  background: rgba(14, 165, 233, 0.1);
+  color: #0369a1;
+}
+html[data-theme='light'] .ops-button.primary:hover {
+  border-color: var(--cyan);
+  background: rgba(14, 165, 233, 0.16);
+  color: #0c4a6e;
+}
+html[data-theme='light'] .ops-button.danger {
+  border-color: rgba(239, 68, 68, 0.4);
+  background: #ffffff;
+  color: #dc2626;
+}
+html[data-theme='light'] .ops-button.danger:hover {
+  border-color: #ef4444;
+  background: #fef2f2;
+  color: #b91c1c;
+}
+html[data-theme='light'] .ops-button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.ops-live-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  white-space: normal;
+  min-width: 0;
+}
+.ops-live-error {
+  color: var(--red);
+  font-size: 11px;
+  line-height: 1.35;
+  word-break: break-word;
+}
+.ops-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+}
+.ops-native-field {
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 2px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 13px;
+}
+.ops-native-field:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: 1px;
 }
 
 /* Phase 3 扩展徽章、抓包与流状态样式 */
