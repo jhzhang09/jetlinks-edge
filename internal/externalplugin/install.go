@@ -323,7 +323,7 @@ func extractPluginTarGz(archivePath, destDir string) ([]string, error) {
 		switch hdr.Typeflag {
 		case tar.TypeDir:
 			continue
-		case tar.TypeReg, tar.TypeRegA:
+		case tar.TypeReg:
 		default:
 			return nil, fmt.Errorf("%w: unsupported archive entry type for %q", ErrInvalidPluginBundle, hdr.Name)
 		}
