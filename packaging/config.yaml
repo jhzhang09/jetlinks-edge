@@ -9,10 +9,16 @@ web:
   static_dir: ""
   trusted_proxies: []
   metrics_mode: localhost
+  tls_cert: ""
+  tls_key: ""
 
 log:
   level: info
   output: stdout
+  format: console
+  max_size_mb: 50
+  max_backups: 5
+  max_age_days: 14
 
 storage:
   driver: sqlite
@@ -27,6 +33,7 @@ collector:
   read_timeout: 3s
   write_timeout: 3s
   reconnect_delay: 5s
+  alarm_retention: 720h
 
 plugins:
   enabled: true

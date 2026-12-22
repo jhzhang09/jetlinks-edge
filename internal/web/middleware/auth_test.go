@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"crypto/tls"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -123,5 +124,16 @@ func TestSecurityHeaders(t *testing.T) {
 		if response.Header().Get(header) == "" {
 			t.Fatalf("missing security header %s", header)
 		}
+	}
+	if response.Header().Get("Strict-Transport-Security") != "" {
+		t.Fatal("expected HSTS header to be absent on plain HTTP request")
+	}
+
+	tlsReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	tlsReq.TLS = &tls.ConnectionState{}
+	tlsResp := httptest.NewRecorder()
+	engine.ServeHTTP(tlsResp, tlsReq)
+	if tlsResp.Header().Get("Strict-Transport-Security") == "" {
+		t.Fatal("expected HSTS header to be set on TLS request")
 	}
 }

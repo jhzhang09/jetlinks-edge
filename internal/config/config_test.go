@@ -87,3 +87,46 @@ func TestValidateRejectsUnsupportedStorageDriver(t *testing.T) {
 		t.Fatal("expected unsupported storage driver to be rejected")
 	}
 }
+
+func TestValidateTLSLogAndAlarmOptions(t *testing.T) {
+	base := func() *Config {
+		return &Config{
+			Web:       WebConfig{Addr: ":7001", JWTSecret: "secret", TokenTTL: time.Hour},
+			Log:       LogConfig{Level: "info", Output: "stdout", Format: "console", MaxSizeMB: 50, MaxBackups: 5, MaxAgeDays: 14},
+			Storage:   StorageConfig{DSN: "edge.db"},
+			Collector: CollectorConfig{MaxConcurrency: 1, ReadTimeout: time.Second, WriteTimeout: time.Second, ReconnectDelay: time.Second, AlarmRetention: 720 * time.Hour},
+		}
+	}
+
+	c := base()
+	c.Web.TLSCert = "/etc/ssl/server.crt"
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected tls_cert without tls_key to be rejected")
+	}
+	c.Web.TLSKey = "/etc/ssl/server.key"
+	if err := c.Validate(); err != nil {
+		t.Fatalf("expected paired TLS cert/key to pass, got %v", err)
+	}
+
+	c = base()
+	c.Log.Format = "xml"
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected unsupported log.format to be rejected")
+	}
+	c.Log.Format = "json"
+	if err := c.Validate(); err != nil {
+		t.Fatalf("expected json log.format to pass, got %v", err)
+	}
+
+	c = base()
+	c.Log.MaxSizeMB = -1
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected negative log.max_size_mb to be rejected")
+	}
+
+	c = base()
+	c.Collector.AlarmRetention = -time.Second
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected negative collector.alarm_retention to be rejected")
+	}
+}

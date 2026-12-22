@@ -5,6 +5,7 @@ package mqtt
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -264,5 +265,36 @@ func TestBuildUploadPayloadEventFormat(t *testing.T) {
 	dataMap, _ := out["data"].(map[string]interface{})
 	if dataMap["temp"] != 88.2 {
 		t.Fatalf("unexpected event data: %+v", out["data"])
+	}
+}
+
+func TestTLSOptionsOnlyEnabledForTLSSchemes(t *testing.T) {
+	plainCfg, err := parseAppConfig(map[string]interface{}{
+		"broker": "tcp://127.0.0.1:1883",
+	})
+	if err != nil {
+		t.Fatalf("plain config failed: %v", err)
+	}
+	plainApp := &app{cfg: plainCfg}
+	if opts := plainApp.buildOptions(3 * time.Second); opts.TLSConfig != nil {
+		t.Fatalf("expected nil TLSConfig for tcp:// broker, got %+v", opts.TLSConfig)
+	}
+
+	tlsCfg, err := parseAppConfig(map[string]interface{}{
+		"broker": "ssl://127.0.0.1:8883", "insecureSkipVerify": true,
+	})
+	if err != nil {
+		t.Fatalf("tls config failed: %v", err)
+	}
+	tlsApp := &app{cfg: tlsCfg}
+	opts := tlsApp.buildOptions(3 * time.Second)
+	if opts.TLSConfig == nil || opts.TLSConfig.MinVersion != tls.VersionTLS12 || !opts.TLSConfig.InsecureSkipVerify {
+		t.Fatalf("unexpected TLSConfig for ssl:// broker: %+v", opts.TLSConfig)
+	}
+
+	if _, err := parseAppConfig(map[string]interface{}{
+		"broker": "tls://127.0.0.1:8883", "clientKey": "/tmp/only-key.pem",
+	}); err == nil {
+		t.Fatal("expected lone clientKey without clientCert to fail parseAppConfig")
 	}
 }

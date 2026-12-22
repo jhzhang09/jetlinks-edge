@@ -25,6 +25,7 @@ package web
 
 import (
 	"context"
+	"crypto/tls"
 	"io/fs"
 	"net/http"
 	"os"
@@ -337,7 +338,7 @@ func NewWithOptions(cfg *config.Config, st *store.Store, runner *core.Runner, pl
 // Engine 暴露 gin engine（用于测试）。
 func (s *Server) Engine() *gin.Engine { return s.engine }
 
-// Start 启动 HTTP 服务。
+// Start 启动 HTTP/HTTPS 服务。
 func (s *Server) Start(addr string) error {
 	s.server = &http.Server{
 		Addr:              addr,
@@ -348,7 +349,12 @@ func (s *Server) Start(addr string) error {
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
-	zap.L().Info("web server listening", zap.String("addr", addr))
+	if s.cfg != nil && s.cfg.Web.TLSCert != "" && s.cfg.Web.TLSKey != "" {
+		s.server.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		zap.L().Info("web server listening", zap.String("addr", addr), zap.String("scheme", "https"))
+		return s.server.ListenAndServeTLS(s.cfg.Web.TLSCert, s.cfg.Web.TLSKey)
+	}
+	zap.L().Info("web server listening", zap.String("addr", addr), zap.String("scheme", "http"))
 	return s.server.ListenAndServe()
 }
 

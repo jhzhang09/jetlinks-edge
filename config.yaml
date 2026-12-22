@@ -25,10 +25,20 @@ web:
   # 操作审计保留策略（设为 0 表示不限制对应维度）。
   audit_retention: 720h
   audit_max_rows: 5000
+  # 可选：同时配置 tls_cert 与 tls_key 即可启用原生 HTTPS（留空保持 HTTP）。
+  tls_cert: ""
+  tls_key: ""
 
 log:
   level: info
+  # 支持 stdout / stderr / file:/path/to/jetlinks-edge.log
   output: stdout
+  # 日志格式：console（默认）或 json（推荐接入 Loki/ELK 时使用）
+  format: console
+  # 以下三项仅在 output 为 file:... 时生效（0 表示关闭对应轮转/清理维度）。
+  max_size_mb: 50
+  max_backups: 5
+  max_age_days: 14
 
 storage:
   driver: sqlite
@@ -53,6 +63,8 @@ collector:
   history_enabled: false
   history_interval: 60s
   history_retention: 168h
+  # 已解决历史告警自动清理保留时长（0s 表示不自动清理）。
+  alarm_retention: 720h
 
 plugins:
   enabled: true

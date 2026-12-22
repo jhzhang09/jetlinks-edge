@@ -45,12 +45,18 @@ type WebConfig struct {
 	MetricsMode     string        `mapstructure:"metrics_mode"`     // open / localhost / private / auth
 	AuditRetention  time.Duration `mapstructure:"audit_retention"`  // 操作审计保留时长（0 表示不按时间裁剪）
 	AuditMaxRows    int           `mapstructure:"audit_max_rows"`   // 操作审计最大保留条数（0 表示不限制）
+	TLSCert         string        `mapstructure:"tls_cert"`         // 可选：TLS 证书路径（同时设置 tls_cert 与 tls_key 启用原生 HTTPS）
+	TLSKey          string        `mapstructure:"tls_key"`          // 可选：TLS 私钥路径
 }
 
 // LogConfig 日志配置。
 type LogConfig struct {
-	Level  string `mapstructure:"level"`  // debug/info/warn/error
-	Output string `mapstructure:"output"` // stdout/file:/path/to/file
+	Level      string `mapstructure:"level"`        // debug/info/warn/error
+	Output     string `mapstructure:"output"`       // stdout/stderr/file:/path/to/file
+	Format     string `mapstructure:"format"`       // console（默认）/ json
+	MaxSizeMB  int    `mapstructure:"max_size_mb"`  // 文件日志单文件上限（MiB），0 表示不轮转
+	MaxBackups int    `mapstructure:"max_backups"`  // 文件日志最多保留历史文件数，0 表示不按数量清理
+	MaxAgeDays int    `mapstructure:"max_age_days"` // 文件日志最长保留天数，0 表示不按时间清理
 }
 
 // StorageConfig 存储配置。
@@ -73,6 +79,7 @@ type CollectorConfig struct {
 	HistoryEnabled   bool          `mapstructure:"history_enabled"`   // 本地历史采样，默认关闭
 	HistoryInterval  time.Duration `mapstructure:"history_interval"`  // 同一点位两次采样的最小间隔
 	HistoryRetention time.Duration `mapstructure:"history_retention"` // 采样保留时长
+	AlarmRetention   time.Duration `mapstructure:"alarm_retention"`   // 已解决历史告警保留时长（0 表示不自动清理）
 }
 
 // Load 从指定路径加载配置，配置不存在时使用默认值。
@@ -94,9 +101,15 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("web.metrics_mode", "open")
 	v.SetDefault("web.audit_retention", "720h")
 	v.SetDefault("web.audit_max_rows", 5000)
+	v.SetDefault("web.tls_cert", "")
+	v.SetDefault("web.tls_key", "")
 
 	v.SetDefault("log.level", "info")
 	v.SetDefault("log.output", "stdout")
+	v.SetDefault("log.format", "console")
+	v.SetDefault("log.max_size_mb", 50)
+	v.SetDefault("log.max_backups", 5)
+	v.SetDefault("log.max_age_days", 14)
 
 	v.SetDefault("storage.driver", "sqlite")
 	v.SetDefault("storage.dsn", "data/jetlinks-edge.db")
@@ -113,6 +126,7 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("collector.history_enabled", false)
 	v.SetDefault("collector.history_interval", "60s")
 	v.SetDefault("collector.history_retention", "168h")
+	v.SetDefault("collector.alarm_retention", "720h")
 	v.SetDefault("plugins.enabled", true)
 	v.SetDefault("plugins.directory", "plugins")
 
@@ -155,6 +169,16 @@ func Load(path string) (*Config, error) {
 			cfg.Plugins.Directory = filepath.Join(base, cfg.Plugins.Directory)
 		}
 	}
+	if cfg.Web.TLSCert != "" && !filepath.IsAbs(cfg.Web.TLSCert) {
+		if base, err := filepath.Abs(filepath.Dir(path)); err == nil {
+			cfg.Web.TLSCert = filepath.Join(base, cfg.Web.TLSCert)
+		}
+	}
+	if cfg.Web.TLSKey != "" && !filepath.IsAbs(cfg.Web.TLSKey) {
+		if base, err := filepath.Abs(filepath.Dir(path)); err == nil {
+			cfg.Web.TLSKey = filepath.Join(base, cfg.Web.TLSKey)
+		}
+	}
 
 	return cfg, nil
 }
@@ -162,6 +186,15 @@ func Load(path string) (*Config, error) {
 func validMetricsMode(mode string) bool {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "", "open", "localhost", "private", "auth":
+		return true
+	default:
+		return false
+	}
+}
+
+func validLogFormat(format string) bool {
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "", "console", "json":
 		return true
 	default:
 		return false
@@ -178,6 +211,8 @@ func (c *Config) Validate() error {
 	switch {
 	case c.Web.Addr == "":
 		return fmt.Errorf("web.addr is required")
+	case (strings.TrimSpace(c.Web.TLSCert) != "") != (strings.TrimSpace(c.Web.TLSKey) != ""):
+		return fmt.Errorf("web.tls_cert and web.tls_key must both be set")
 	case c.Web.JWTSecret == "":
 		return fmt.Errorf("web.jwt_secret is required")
 	case c.Web.Production && c.Web.JWTSecret == "jetlinks-edge-default-secret-change-me":
@@ -188,6 +223,14 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("web.default_password must be changed in production mode")
 	case c.Web.TokenTTL <= 0:
 		return fmt.Errorf("web.token_ttl must be greater than zero")
+	case !validLogFormat(c.Log.Format):
+		return fmt.Errorf("log.format %q is unsupported (want console or json)", c.Log.Format)
+	case c.Log.MaxSizeMB < 0:
+		return fmt.Errorf("log.max_size_mb must be non-negative")
+	case c.Log.MaxBackups < 0:
+		return fmt.Errorf("log.max_backups must be non-negative")
+	case c.Log.MaxAgeDays < 0:
+		return fmt.Errorf("log.max_age_days must be non-negative")
 	case c.Storage.DSN == "":
 		return fmt.Errorf("storage.dsn is required")
 	case c.Storage.MaxQueueBytes < 0:
@@ -206,6 +249,8 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("collector.reconnect_delay must be greater than zero")
 	case c.Collector.PacketTraceSize < 0:
 		return fmt.Errorf("collector.packet_trace_size must be non-negative")
+	case c.Collector.AlarmRetention < 0:
+		return fmt.Errorf("collector.alarm_retention must be non-negative")
 	case c.Plugins.Enabled && c.Plugins.Directory == "":
 		return fmt.Errorf("plugins.directory is required when plugins are enabled")
 	case !validMetricsMode(c.Web.MetricsMode):

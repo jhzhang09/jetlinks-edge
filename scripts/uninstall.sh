@@ -14,7 +14,7 @@ while [[ $# -gt 0 ]]; do
     --user)      USER="$2"; shift 2 ;;
     --keep-data) KEEP_DATA=1; shift ;;
     -h|--help)
-      sed -n '2,4p' "$0"; exit 0 ;;
+      sed -n '2,3p' "$0"; exit 0 ;;
     *) echo "ERROR: unknown option: $1" >&2; exit 1 ;;
   esac
 done

@@ -116,6 +116,7 @@ func (h *HistoryHandler) ListByGroup(c *gin.Context) {
 
 // ExportByGroup 导出一个采集组的本地历史采样（支持 format=csv|json）。
 func (h *HistoryHandler) ExportByGroup(c *gin.Context) {
+	extendRequestWriteDeadline(c, largeTransferTimeout)
 	filter, err := parseHistoryFilter(c, 2000)
 	if err != nil {
 		errResp(c, http.StatusBadRequest, err)

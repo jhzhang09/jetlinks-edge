@@ -47,6 +47,7 @@ func NewDiagnosticsHandler(
 
 // Bundle 导出包含运行态、脱敏配置、队列摘要、插件状态、告警、规则运行态与审计日志的诊断 JSON。
 func (h *DiagnosticsHandler) Bundle(c *gin.Context) {
+	extendRequestWriteDeadline(c, largeTransferTimeout)
 	ctx := c.Request.Context()
 	now := time.Now().UTC()
 

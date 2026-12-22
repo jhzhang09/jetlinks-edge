@@ -2,7 +2,24 @@
 
 All notable engineering milestones and architectural upgrades on top of baseline tag `v0.5.1-baseline` (`10b97f0`).
 
-## Linux Deployment, Upgrade & Release Packaging
+## v0.6.0 (2026-12-21) — Production Stability Hardening
+
+### Optional Native TLS/mTLS & HTTPS
+- **`internal/northbound/mqtttls`**: Added backward-compatible TLS/mTLS helper (`caCert`, `clientCert`, `clientKey` masked as password, `insecureSkipVerify`) activated strictly for `tls://`/`ssl://`/`tcps://`/`wss://` broker URLs while leaving `tcp://`/`ws://` untouched. Wired into built-in `jetlinks-mqtt` and `generic-mqtt`.
+- **Native Web HTTPS**: Added optional `web.tls_cert` / `web.tls_key` (TLS 1.2+) in `internal/config` and `internal/web/server.go`, relative path resolution, startup URL scheme logging, and HSTS header emitted strictly on TLS requests.
+
+### Long-Running Resilience & Large Transfers
+- **Per-request deadlines**: Added `extendRequestReadDeadline`/`extendRequestWriteDeadline` (`internal/web/handler/deadline.go`) for backup create/upload/restore/download, plugin bundle upload, history export, diagnostics bundle, and config export/import so slow links do not trip the global 30s server timeout.
+- **Log rotation & format**: Added thread-safe size/count/age rotating file writer (`internal/logger/rotator.go`), ANSI-free console formatting for `file:` outputs, optional `log.format: json`, and proper `logger.Close()` lifecycle.
+- **Alarm pruning & SSE limits**: Wired `collector.alarm_retention` (default `720h`) into `AlarmManager` to periodically call `PruneAlarms` on resolved alarms; capped SSE pending tickets (`128`) and active clients (`64`) with `429` responses in `StreamHandler`.
+
+### CI Packaging Guardrails
+- **`.github/workflows/ci.yml`**: Added parallel `Packaging & Scripts` job running `bash -n`/`sh -n`, `shellcheck -S warning`, YAML/`docker compose config -q` validation, and `nfpm` `.deb`/`.rpm` smoke packaging.
+- **`scripts/uninstall.sh`**: Trimmed `--help` output so it excludes `set -euo pipefail`.
+
+---
+
+## Linux Deployment, Upgrade & Release Packaging (`a9badb9`)
 
 ### Installer, Upgrader & Systemd Hardening
 - **`scripts/install.sh`**: Now installs all bundled official v2 plugins into `${PREFIX}/plugins/`, grants `ReadWritePaths=${PREFIX}/data ${PREFIX}/plugins` under `ProtectSystem=strict`, auto-adds the service user to `dialout`/`uucp` for Modbus RTU serial access, symlinks `/usr/local/bin/jetlinks-edge`, retains `scripts/` for uninstall/upgrade, supports idempotent config-preserving upgrades (stopping before binary replacement with `.prev` backup), and probes `/healthz` after startup.

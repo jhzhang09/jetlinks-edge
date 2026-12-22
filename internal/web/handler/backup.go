@@ -49,6 +49,7 @@ func (h *BackupHandler) Create(c *gin.Context) {
 		errResp(c, http.StatusBadRequest, store.ErrBackupUnsupported)
 		return
 	}
+	extendRequestWriteDeadline(c, largeTransferTimeout)
 	maxKeep := h.store.BackupStatus().MaxKeep
 	if maxKeep <= 0 {
 		maxKeep = 10
@@ -67,6 +68,8 @@ func (h *BackupHandler) Upload(c *gin.Context) {
 		errResp(c, http.StatusBadRequest, store.ErrBackupUnsupported)
 		return
 	}
+	extendRequestReadDeadline(c, largeTransferTimeout)
+	extendRequestWriteDeadline(c, largeTransferTimeout)
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBackupUploadBytes+(1<<20))
 	fh, err := c.FormFile("file")
 	if err != nil {
@@ -101,6 +104,7 @@ func (h *BackupHandler) Restore(c *gin.Context) {
 		errResp(c, http.StatusBadRequest, store.ErrBackupUnsupported)
 		return
 	}
+	extendRequestWriteDeadline(c, largeTransferTimeout)
 	name := c.Param("name")
 	if h.runner != nil {
 		h.runner.Stop()
@@ -147,6 +151,7 @@ func (h *BackupHandler) Download(c *gin.Context) {
 		errResp(c, http.StatusInternalServerError, err)
 		return
 	}
+	extendRequestWriteDeadline(c, largeTransferTimeout)
 	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, name))
 	c.Header("Content-Type", "application/octet-stream")
 	c.File(path)

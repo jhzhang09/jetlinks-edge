@@ -9,9 +9,11 @@ import (
 )
 
 type memAlarmStore struct {
-	mu      sync.Mutex
-	records map[string]*AlarmRecord
-	seq     int
+	mu              sync.Mutex
+	records         map[string]*AlarmRecord
+	seq             int
+	pruneCalls      int
+	lastPruneBefore time.Time
 }
 
 func newMemAlarmStore() *memAlarmStore {
@@ -117,7 +119,20 @@ func (m *memAlarmStore) ResolveAlarm(_ context.Context, id string) (*AlarmRecord
 	return &cp, nil
 }
 
-func (m *memAlarmStore) PruneAlarms(context.Context, time.Time) (int64, error) { return 0, nil }
+func (m *memAlarmStore) PruneAlarms(_ context.Context, before time.Time) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pruneCalls++
+	m.lastPruneBefore = before
+	var count int64
+	for id, r := range m.records {
+		if r.Status == AlarmStatusResolved && r.LastSeenAt.Before(before) {
+			delete(m.records, id)
+			count++
+		}
+	}
+	return count, nil
+}
 
 func (m *memAlarmStore) ListOpenDedupeKeys(context.Context) ([]string, error) {
 	m.mu.Lock()
@@ -615,5 +630,39 @@ func TestRuleEngineNewOperatorsTemplateEmitEventAndSnapshots(t *testing.T) {
 	snaps := engine.RuntimeSnapshots()
 	if len(snaps) != 1 || snaps[0].TriggerCount != 1 || engine.TriggeredTotal() != 1 {
 		t.Fatalf("unexpected runtime snapshots: %+v total=%d", snaps, engine.TriggeredTotal())
+	}
+}
+
+func TestAlarmManagerScheduledPruning(t *testing.T) {
+	st := newMemAlarmStore()
+	oldTime := time.Now().Add(-48 * time.Hour)
+	st.records["old-resolved"] = &AlarmRecord{ID: "old-resolved", Status: AlarmStatusResolved, LastSeenAt: oldTime}
+	st.records["new-resolved"] = &AlarmRecord{ID: "new-resolved", Status: AlarmStatusResolved, LastSeenAt: time.Now()}
+	st.records["old-active"] = &AlarmRecord{ID: "old-active", Status: AlarmStatusActive, LastSeenAt: oldTime}
+
+	mgr := NewAlarmManager(st, NewEventBus())
+	mgr.SetRetention(24 * time.Hour)
+	mgr.SetPruneInterval(25 * time.Millisecond)
+
+	if err := mgr.Start(context.Background()); err != nil {
+		t.Fatalf("AlarmManager.Start failed: %v", err)
+	}
+	waitUntilCond(t, time.Second, func() bool {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		return st.pruneCalls >= 2
+	}, "expected startup + periodic PruneAlarms calls")
+	mgr.Stop()
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if _, exists := st.records["old-resolved"]; exists {
+		t.Fatal("expected old resolved alarm to be pruned")
+	}
+	if _, exists := st.records["new-resolved"]; !exists {
+		t.Fatal("expected recent resolved alarm to be preserved")
+	}
+	if _, exists := st.records["old-active"]; !exists {
+		t.Fatal("expected active alarm to never be pruned")
 	}
 }

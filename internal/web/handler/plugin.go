@@ -62,6 +62,8 @@ func (h *PluginHandler) Reload(c *gin.Context) {
 
 // Upload 上传并安装 .tar.gz / .tgz / .zip 外部插件包，随后热重载运行时。
 func (h *PluginHandler) Upload(c *gin.Context) {
+	extendRequestReadDeadline(c, largeTransferTimeout)
+	extendRequestWriteDeadline(c, largeTransferTimeout)
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxPluginUploadBytes+(1<<20))
 	fh, err := c.FormFile("file")
 	if err != nil {

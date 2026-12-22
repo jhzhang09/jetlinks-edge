@@ -232,8 +232,14 @@ make bundle-all
 | `JETLINKS_EDGE_WEB_STATIC_DIR` | `""` | 前端静态目录（留空表示启用内嵌模式；填路径用于外挂调试） |
 | `JETLINKS_EDGE_WEB_TRUSTED_PROXIES` | `[]` | 反向代理 CIDR 白名单（防 X-Forwarded-For 伪造绕过限流） |
 | `JETLINKS_EDGE_WEB_METRICS_MODE` | `open`（安装模板默认 `localhost`） | `/metrics` 访问控制：`open` / `localhost` / `private` / `auth` |
+| `JETLINKS_EDGE_WEB_TLS_CERT` | `""` | 可选：HTTPS 服务端证书路径（与 `TLS_KEY` 成对设置时启用原生 HTTPS） |
+| `JETLINKS_EDGE_WEB_TLS_KEY` | `""` | 可选：HTTPS 服务端私钥路径 |
 | `JETLINKS_EDGE_LOG_LEVEL` | `info` | 日志级别：`debug` / `info` / `warn` / `error` |
-| `JETLINKS_EDGE_LOG_OUTPUT` | `stdout` | 日志输出目标：`stdout` 或 `file:/path/to/log` |
+| `JETLINKS_EDGE_LOG_OUTPUT` | `stdout` | 日志输出目标：`stdout` / `stderr` / `file:/path/to/log` |
+| `JETLINKS_EDGE_LOG_FORMAT` | `console` | 日志格式：`console`（文件输出自动去除 ANSI 颜色）或 `json` |
+| `JETLINKS_EDGE_LOG_MAX_SIZE_MB` | `50` | 文件日志单文件上限（MiB，`0` 表示不轮转） |
+| `JETLINKS_EDGE_LOG_MAX_BACKUPS` | `5` | 文件日志最多保留历史文件数（`0` 表示不按数量清理） |
+| `JETLINKS_EDGE_LOG_MAX_AGE_DAYS` | `14` | 文件日志最长保留天数（`0` 表示不按时间清理） |
 | `JETLINKS_EDGE_STORAGE_DRIVER` | `sqlite` | 存储引擎：`sqlite`（纯 Go 零依赖）或 `postgres` |
 | `JETLINKS_EDGE_STORAGE_DSN` | `data/jetlinks-edge.db` | 数据库路径（相对路径自动以可执行程序所在目录为基准） |
 | `JETLINKS_EDGE_STORAGE_BACKUP_INTERVAL` | `0s`（生产模板默认 `24h`） | SQLite 自动在线快照备份周期（`0s` 为仅手动备份） |
@@ -242,6 +248,7 @@ make bundle-all
 | `JETLINKS_EDGE_COLLECTOR_READ_TIMEOUT` | `3s` | 南向单次点位读取超时时间 |
 | `JETLINKS_EDGE_COLLECTOR_WRITE_TIMEOUT` | `3s` | 南向单次点位写入超时时间 |
 | `JETLINKS_EDGE_COLLECTOR_RECONNECT_DELAY` | `5s` | 南向/北向断线自动重连间隔时间 |
+| `JETLINKS_EDGE_COLLECTOR_ALARM_RETENTION` | `720h` | 已解决历史告警自动清理保留时长（`0s` 表示不自动清理） |
 | `JETLINKS_EDGE_PLUGINS_ENABLED` | `true` | 是否启用外部独立进程扩展插件 |
 | `JETLINKS_EDGE_PLUGINS_DIRECTORY` | `plugins` | 外部插件配置文件与可执行程序所在目录 |
 

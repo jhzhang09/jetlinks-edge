@@ -2,6 +2,7 @@ package jetlinksmqtt
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"strings"
 	"sync"
@@ -320,5 +321,39 @@ func TestOnMessageEventTopic(t *testing.T) {
 	}
 	if len(fc.published) != 1 || fc.published[0] != "/gw-p/gw-d/child/child-9/event/overtemp" {
 		t.Fatalf("expected event topic, got %v", fc.published)
+	}
+}
+
+func TestTLSOptionsOnlyEnabledForTLSSchemes(t *testing.T) {
+	plainCfg, err := parseAppConfig(map[string]interface{}{
+		"broker": "tcp://127.0.0.1:1883", "productId": "p", "deviceId": "d",
+		"username": "u", "password": "pw",
+	})
+	if err != nil {
+		t.Fatalf("plain config failed: %v", err)
+	}
+	plainApp := &app{cfg: plainCfg}
+	if opts := plainApp.buildOptions(); opts.TLSConfig != nil {
+		t.Fatalf("expected nil TLSConfig for tcp:// broker, got %+v", opts.TLSConfig)
+	}
+
+	tlsCfg, err := parseAppConfig(map[string]interface{}{
+		"broker": "tls://127.0.0.1:8883", "productId": "p", "deviceId": "d",
+		"username": "u", "password": "pw", "insecureSkipVerify": true,
+	})
+	if err != nil {
+		t.Fatalf("tls config failed: %v", err)
+	}
+	tlsApp := &app{cfg: tlsCfg}
+	opts := tlsApp.buildOptions()
+	if opts.TLSConfig == nil || opts.TLSConfig.MinVersion != tls.VersionTLS12 || !opts.TLSConfig.InsecureSkipVerify {
+		t.Fatalf("unexpected TLSConfig for tls:// broker: %+v", opts.TLSConfig)
+	}
+
+	if _, err := parseAppConfig(map[string]interface{}{
+		"broker": "tls://127.0.0.1:8883", "productId": "p", "deviceId": "d",
+		"username": "u", "password": "pw", "clientCert": "/tmp/only-cert.pem",
+	}); err == nil {
+		t.Fatal("expected lone clientCert without clientKey to fail parseAppConfig")
 	}
 }

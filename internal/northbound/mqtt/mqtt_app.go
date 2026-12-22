@@ -18,6 +18,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/jhzhang09/jetlinks-edge/internal/core"
+	"github.com/jhzhang09/jetlinks-edge/internal/northbound/mqtttls"
 )
 
 // DriverName 通用 MQTT 北向应用驱动名。
@@ -27,7 +28,7 @@ const mqttOperationTimeout = 10 * time.Second
 
 // AppConfig 通用 MQTT 北向配置。
 type AppConfig struct {
-	Broker        string `json:"broker"`        // 示例: tcp://127.0.0.1:1883
+	Broker        string `json:"broker"`        // 示例: tcp://127.0.0.1:1883 或 tls://broker:8883
 	ClientID      string `json:"clientId"`      // 客户端标识符，如留空，将使用随机 ID
 	Username      string `json:"username"`      // 用户名（可选）
 	Password      string `json:"password"`      // 密码（可选）
@@ -37,6 +38,7 @@ type AppConfig struct {
 	WriteTopic    string `json:"writeTopic"`    // 下行控制订阅主题，支持 {appId}, {groupId}, {deviceId} 占位符
 	PayloadFormat string `json:"payloadFormat"` // 上送载荷格式: values (默认) 或 tags
 	QoS           byte   `json:"qos"`           // MQTT 交付等级，0=最多一次，1=至少一次
+	mqtttls.Config
 }
 
 type app struct {
@@ -115,8 +117,8 @@ func Descriptor() core.ExtensionDescriptor {
 		Description:  "将采集数据上送到通用 MQTT Broker（支持按采集组和北向应用自定义主题及下行控制）",
 		Version:      "1.0.0",
 		Capabilities: []string{"report", "read-command", "write-command", "shared-connection"},
-		ConfigSchema: []core.ConfigField{
-			{Key: "broker", Label: "Broker 地址", Type: core.ConfigFieldText, Required: true, DefaultValue: "tcp://127.0.0.1:1883", Placeholder: "tcp://127.0.0.1:1883"},
+		ConfigSchema: append([]core.ConfigField{
+			{Key: "broker", Label: "Broker 地址", Type: core.ConfigFieldText, Required: true, DefaultValue: "tcp://127.0.0.1:1883", Placeholder: "tcp://127.0.0.1:1883 或 tls://broker:8883"},
 			{Key: "clientId", Label: "Client ID", Type: core.ConfigFieldText, Required: false, Placeholder: "留空时默认按应用ID生成"},
 			{Key: "username", Label: "用户名", Type: core.ConfigFieldText, Required: false},
 			{Key: "password", Label: "密码", Type: core.ConfigFieldPassword, Required: false},
@@ -126,7 +128,7 @@ func Descriptor() core.ExtensionDescriptor {
 			{Key: "writeTopic", Label: "指令下发订阅主题", Type: core.ConfigFieldText, Required: false, Placeholder: "可选，如 /edge/{appId}/{groupId}/write"},
 			{Key: "payloadFormat", Label: "上送载荷格式", Type: core.ConfigFieldSelect, DefaultValue: "values", Options: []core.ConfigOption{{Label: "values (键值对象)", Value: "values"}, {Label: "tags (点位列表)", Value: "tags"}}},
 			{Key: "qos", Label: "QoS", Type: core.ConfigFieldSelect, DefaultValue: 0, Options: []core.ConfigOption{{Label: "0 - 最多一次", Value: 0}, {Label: "1 - 至少一次", Value: 1}}},
-		},
+		}, mqtttls.ConfigFields()...),
 		BindingSchema: []core.ConfigField{
 			{Key: "uploadTopic", Label: "覆盖上送主题", Type: core.ConfigFieldText, Required: false, Placeholder: "留空则使用应用默认上送主题，支持 {appId}/{groupId}/{deviceId}"},
 			{Key: "writeTopic", Label: "覆盖下行控制主题", Type: core.ConfigFieldText, Required: false, Placeholder: "可选，如 /edge/{appId}/{groupId}/write"},
@@ -166,11 +168,13 @@ func parseAppConfig(m map[string]interface{}) (AppConfig, error) {
 	if cfg.QoS > 1 {
 		return cfg, fmt.Errorf("generic-mqtt: qos must be 0 or 1")
 	}
+	if err := mqtttls.Validate(cfg.Broker, cfg.Config); err != nil {
+		return cfg, fmt.Errorf("generic-mqtt: %w", err)
+	}
 	return cfg, nil
 }
 
-// connectWithTimeout 尝试同步连接。
-func (a *app) connectWithTimeout(timeout time.Duration) bool {
+func (a *app) buildOptions(timeout time.Duration) *mqtt.ClientOptions {
 	opts := mqtt.NewClientOptions()
 	opts.AddBroker(a.cfg.Broker)
 	opts.SetClientID(a.cfg.ClientID)
@@ -182,12 +186,23 @@ func (a *app) connectWithTimeout(timeout time.Duration) bool {
 	if a.cfg.Password != "" {
 		opts.SetPassword(a.cfg.Password)
 	}
+	if tlsCfg, err := mqtttls.BuildTLSConfig(a.cfg.Broker, a.cfg.Config); err != nil {
+		zap.L().Warn("generic-mqtt: build TLS config failed", zap.String("appId", a.appID), zap.Error(err))
+	} else if tlsCfg != nil {
+		opts.SetTLSConfig(tlsCfg)
+	}
 	opts.SetConnectTimeout(timeout)
 	opts.SetOnConnectHandler(a.onConnect)
 	opts.SetConnectionLostHandler(func(c mqtt.Client, err error) {
 		zap.L().Warn("generic-mqtt: connection lost", zap.String("appId", a.appID), zap.Error(err))
 		a.startReconnectLoop()
 	})
+	return opts
+}
+
+// connectWithTimeout 尝试同步连接。
+func (a *app) connectWithTimeout(timeout time.Duration) bool {
+	opts := a.buildOptions(timeout)
 
 	client := mqtt.NewClient(opts)
 	token := client.Connect()

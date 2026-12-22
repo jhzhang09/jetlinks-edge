@@ -72,11 +72,21 @@ func main() {
 	}
 
 	// 2. 初始化日志
-	if err := logger.Init(cfg.Log.Level, cfg.Log.Output); err != nil {
+	if err := logger.InitWithOptions(logger.Options{
+		Level:      cfg.Log.Level,
+		Output:     cfg.Log.Output,
+		Format:     cfg.Log.Format,
+		MaxSizeMB:  cfg.Log.MaxSizeMB,
+		MaxBackups: cfg.Log.MaxBackups,
+		MaxAgeDays: cfg.Log.MaxAgeDays,
+	}); err != nil {
 		fmt.Fprintf(os.Stderr, "init logger failed: %v\n", err)
 		os.Exit(1)
 	}
-	defer logger.Sync()
+	defer func() {
+		logger.Sync()
+		_ = logger.Close()
+	}()
 
 	zap.L().Info("jetlinks-edge starting",
 		zap.String("version", version),
@@ -145,6 +155,7 @@ func main() {
 
 	// 5. 启动核心：加载北向应用、南向连接和采集组，并挂载本地告警和规则引擎
 	alarmManager := core.NewAlarmManager(st, runner.EventBus())
+	alarmManager.SetRetention(cfg.Collector.AlarmRetention)
 	if err := alarmManager.Start(context.Background()); err != nil {
 		zap.L().Warn("start alarm manager failed", zap.Error(err))
 	}
@@ -188,8 +199,12 @@ func main() {
 		}
 	}()
 
+	webScheme := "http"
+	if cfg.Web.TLSCert != "" && cfg.Web.TLSKey != "" {
+		webScheme = "https"
+	}
 	zap.L().Info("jetlinks-edge started",
-		zap.String("web", "http://"+cfg.Web.Addr),
+		zap.String("web", webScheme+"://"+cfg.Web.Addr),
 	)
 
 	// 7. 等待退出信号

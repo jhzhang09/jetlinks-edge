@@ -91,3 +91,47 @@ jobs:
           name: web-dist
           path: web/dist
           if-no-files-found: error
+
+  packaging:
+    name: Packaging & Scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Validate shell scripts
+        run: |
+          bash -n scripts/install.sh scripts/uninstall.sh scripts/build-bundle.sh packaging/postinstall.sh packaging/preremove.sh
+          sh -n scripts/get.sh
+          shellcheck -S warning scripts/install.sh scripts/uninstall.sh scripts/get.sh scripts/build-bundle.sh packaging/postinstall.sh packaging/preremove.sh
+
+      - name: Validate YAML and Docker Compose config
+        run: |
+          ruby -ryaml -e 'ARGV.each { |p| YAML.safe_load_file(p) }; puts "YAML OK"' \
+            .github/workflows/ci.yml \
+            .github/workflows/release.yml \
+            docker-compose.yml \
+            packaging/nfpm.yaml \
+            config.yaml \
+            packaging/config.yaml
+          docker compose config -q
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Smoke-test nfpm .deb and .rpm packaging
+        run: |
+          set -euo pipefail
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.1
+          STAGE=$(mktemp -d)
+          trap 'rm -rf "$STAGE"' EXIT
+          mkdir -p "${STAGE}/bundle/bin" "${STAGE}/bundle/plugins"
+          printf '#!/bin/sh\necho smoke\n' > "${STAGE}/bundle/bin/jetlinks-edge"
+          chmod 0755 "${STAGE}/bundle/bin/jetlinks-edge"
+          printf '{}\n' > "${STAGE}/bundle/plugins/smoke.json"
+          chmod 0644 "${STAGE}/bundle/plugins/smoke.json"
+          NFPM_VERSION=0.0.1 NFPM_ARCH=amd64 BUNDLE_DIR="${STAGE}/bundle" \
+            nfpm package -f packaging/nfpm.yaml -p deb -t "${STAGE}/jetlinks-edge.deb"
+          NFPM_VERSION=0.0.1 NFPM_ARCH=amd64 BUNDLE_DIR="${STAGE}/bundle" \
+            nfpm package -f packaging/nfpm.yaml -p rpm -t "${STAGE}/jetlinks-edge.rpm"
+          ls -lh "${STAGE}/jetlinks-edge.deb" "${STAGE}/jetlinks-edge.rpm"

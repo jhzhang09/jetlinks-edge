@@ -15,23 +15,46 @@ import (
 	"github.com/jhzhang09/jetlinks-edge/internal/core"
 )
 
-const streamTicketTTL = 30 * time.Second
+const (
+	streamTicketTTL         = 30 * time.Second
+	defaultMaxStreamTickets = 128
+	defaultMaxStreamClients = 64
+)
 
 // StreamHandler 提供基于一次性短期 Ticket 鉴权的 SSE 实时数据与告警推流。
 type StreamHandler struct {
-	runner    *core.Runner
-	mu        sync.Mutex
-	tickets   map[string]time.Time
-	keepalive time.Duration
+	runner        *core.Runner
+	mu            sync.Mutex
+	tickets       map[string]time.Time
+	keepalive     time.Duration
+	maxTickets    int
+	maxClients    int
+	activeClients int
 }
 
 // NewStreamHandler 构造 SSE 流处理器。
 func NewStreamHandler(r *core.Runner) *StreamHandler {
 	return &StreamHandler{
-		runner:    r,
-		tickets:   make(map[string]time.Time),
-		keepalive: 15 * time.Second,
+		runner:     r,
+		tickets:    make(map[string]time.Time),
+		keepalive:  15 * time.Second,
+		maxTickets: defaultMaxStreamTickets,
+		maxClients: defaultMaxStreamClients,
 	}
+}
+
+func (h *StreamHandler) maxTicketsLimit() int {
+	if h.maxTickets > 0 {
+		return h.maxTickets
+	}
+	return defaultMaxStreamTickets
+}
+
+func (h *StreamHandler) maxClientsLimit() int {
+	if h.maxClients > 0 {
+		return h.maxClients
+	}
+	return defaultMaxStreamClients
 }
 
 // IssueTicket 在 JWT 鉴权下签发一次性 SSE 订阅凭据，避免将长效 JWT 放入 QueryString。
@@ -49,6 +72,11 @@ func (h *StreamHandler) IssueTicket(c *gin.Context) {
 		if !now.Before(exp) {
 			delete(h.tickets, k)
 		}
+	}
+	if len(h.tickets) >= h.maxTicketsLimit() {
+		h.mu.Unlock()
+		errResp(c, http.StatusTooManyRequests, &simpleErr{msg: "too many pending stream tickets"})
+		return
 	}
 	h.tickets[ticket] = now.Add(streamTicketTTL)
 	h.mu.Unlock()
@@ -74,6 +102,24 @@ func (h *StreamHandler) consumeTicket(ticket string) bool {
 	return now.Before(exp)
 }
 
+func (h *StreamHandler) acquireClientSlot() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.activeClients >= h.maxClientsLimit() {
+		return false
+	}
+	h.activeClients++
+	return true
+}
+
+func (h *StreamHandler) releaseClientSlot() {
+	h.mu.Lock()
+	if h.activeClients > 0 {
+		h.activeClients--
+	}
+	h.mu.Unlock()
+}
+
 // StreamValues 校验并消费一次性 ticket 后持续通过 SSE 推送点位实时样本与告警变更。
 func (h *StreamHandler) StreamValues(c *gin.Context) {
 	ticket := strings.TrimSpace(c.Query("ticket"))
@@ -81,6 +127,11 @@ func (h *StreamHandler) StreamValues(c *gin.Context) {
 		errResp(c, http.StatusUnauthorized, &simpleErr{msg: "invalid or expired stream ticket"})
 		return
 	}
+	if !h.acquireClientSlot() {
+		errResp(c, http.StatusTooManyRequests, &simpleErr{msg: "too many active stream connections"})
+		return
+	}
+	defer h.releaseClientSlot()
 
 	groupFilter := strings.TrimSpace(c.Query("groupId"))
 

@@ -66,20 +66,62 @@ type AlarmManager struct {
 	store AlarmStore
 	bus   *EventBus
 
-	mu         sync.Mutex
-	activeKeys map[string]struct{}
-	unsubs     []func()
-	wg         sync.WaitGroup
-	ctx        context.Context
-	cancel     context.CancelFunc
+	mu            sync.Mutex
+	activeKeys    map[string]struct{}
+	retention     time.Duration
+	pruneInterval time.Duration
+	unsubs        []func()
+	wg            sync.WaitGroup
+	ctx           context.Context
+	cancel        context.CancelFunc
 }
 
 // NewAlarmManager 创建告警管理器。
 func NewAlarmManager(store AlarmStore, bus *EventBus) *AlarmManager {
 	return &AlarmManager{
-		store:      store,
-		bus:        bus,
-		activeKeys: make(map[string]struct{}),
+		store:         store,
+		bus:           bus,
+		activeKeys:    make(map[string]struct{}),
+		pruneInterval: time.Hour,
+	}
+}
+
+// SetRetention 设置已解决历史告警保留时长（0 表示不自动清理）。
+func (m *AlarmManager) SetRetention(retention time.Duration) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.retention = retention
+	m.mu.Unlock()
+}
+
+// SetPruneInterval 设置已解决历史告警清理周期（<= 0 时保持默认 1 小时）。
+func (m *AlarmManager) SetPruneInterval(interval time.Duration) {
+	if m == nil || interval <= 0 {
+		return
+	}
+	m.mu.Lock()
+	m.pruneInterval = interval
+	m.mu.Unlock()
+}
+
+func (m *AlarmManager) pruneOnce(ctx context.Context) {
+	m.mu.Lock()
+	retention := m.retention
+	store := m.store
+	m.mu.Unlock()
+	if store == nil || retention <= 0 {
+		return
+	}
+	before := time.Now().Add(-retention)
+	pruned, err := store.PruneAlarms(ctx, before)
+	if err != nil {
+		zap.L().Warn("prune resolved alarms failed", zap.Error(err))
+		return
+	}
+	if pruned > 0 {
+		zap.L().Info("pruned resolved alarms", zap.Int64("count", pruned), zap.Time("before", before))
 	}
 }
 
@@ -105,6 +147,28 @@ func (m *AlarmManager) Start(ctx context.Context) error {
 				}
 			}
 		}
+	}
+
+	if m.store != nil && m.retention > 0 {
+		interval := m.pruneInterval
+		if interval <= 0 {
+			interval = time.Hour
+		}
+		m.wg.Add(1)
+		go func() {
+			defer m.wg.Done()
+			m.pruneOnce(runCtx)
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-runCtx.Done():
+					return
+				case <-ticker.C:
+					m.pruneOnce(runCtx)
+				}
+			}
+		}()
 	}
 
 	if m.bus != nil {

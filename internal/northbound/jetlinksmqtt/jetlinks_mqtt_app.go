@@ -44,6 +44,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/jhzhang09/jetlinks-edge/internal/core"
+	"github.com/jhzhang09/jetlinks-edge/internal/northbound/mqtttls"
 )
 
 // DriverName 北向应用类型名。
@@ -78,6 +79,7 @@ type AppConfig struct {
 	KeepAlive      int    `json:"keepAlive"`      // 秒，默认 30
 	TimestampDelta int    `json:"timestampDelta"` // timestamp 容差（秒），默认 300
 	QoS            byte   `json:"qos"`            // MQTT 交付等级，0=最多一次，1=至少一次
+	mqtttls.Config
 }
 
 // NewApp 北向应用工厂。
@@ -198,8 +200,8 @@ func Descriptor() core.ExtensionDescriptor {
 		Description:  "通过官方 MQTT 协议接入 JetLinks 平台",
 		Version:      "1.0.0",
 		Capabilities: []string{"report", "read-command", "write-command", "shared-connection"},
-		ConfigSchema: []core.ConfigField{
-			{Key: "broker", Label: "Broker", Type: core.ConfigFieldText, Required: true, DefaultValue: "tcp://127.0.0.1:1883", Placeholder: "tcp://127.0.0.1:1883"},
+		ConfigSchema: append([]core.ConfigField{
+			{Key: "broker", Label: "Broker", Type: core.ConfigFieldText, Required: true, DefaultValue: "tcp://127.0.0.1:1883", Placeholder: "tcp://127.0.0.1:1883 或 tls://broker:8883"},
 			{Key: "productId", Label: "网关产品 ID", Type: core.ConfigFieldText, Required: true},
 			{Key: "deviceId", Label: "网关设备 ID", Type: core.ConfigFieldText, Required: true},
 			{Key: "secureId", Label: "Secure ID", Type: core.ConfigFieldText, Required: true},
@@ -208,7 +210,7 @@ func Descriptor() core.ExtensionDescriptor {
 			{Key: "keepAlive", Label: "Keep Alive（秒）", Type: core.ConfigFieldNumber, DefaultValue: 30, Min: jetlinksNumberPointer(5), Max: jetlinksNumberPointer(3600)},
 			{Key: "timestampDelta", Label: "时间戳容差（秒）", Type: core.ConfigFieldNumber, DefaultValue: 300, Min: jetlinksNumberPointer(60), Max: jetlinksNumberPointer(600)},
 			{Key: "qos", Label: "QoS", Type: core.ConfigFieldSelect, DefaultValue: 0, Options: []core.ConfigOption{{Label: "0 - 最多一次", Value: 0}, {Label: "1 - 至少一次", Value: 1}}},
-		},
+		}, mqtttls.ConfigFields()...),
 		BindingSchema: []core.ConfigField{
 			{Key: "productId", Label: "子设备产品 ID", Type: core.ConfigFieldText, Required: true, Placeholder: "JetLinks 平台中的子设备产品 ID"},
 			{Key: "deviceId", Label: "子设备 ID", Type: core.ConfigFieldText, Required: true, Placeholder: "JetLinks 平台中的子设备 ID"},
@@ -241,6 +243,9 @@ func parseAppConfig(m map[string]interface{}) (AppConfig, error) {
 	}
 	if cfg.QoS > 1 {
 		return cfg, fmt.Errorf("jetlinks: qos must be 0 or 1")
+	}
+	if err := mqtttls.Validate(cfg.Broker, cfg.Config); err != nil {
+		return cfg, fmt.Errorf("jetlinks: %w", err)
 	}
 	// Username/Password 都为空时启用 MD5 自动认证
 	// 此时必须提供 productId + secureId + secureKey + deviceId
@@ -517,6 +522,12 @@ func (a *app) buildOptions() *mqtt.ClientOptions {
 		SetKeepAlive(time.Duration(a.cfg.KeepAlive) * time.Second).
 		SetAutoReconnect(false). // 断线重连由 reconnectLoop 托管，确保每次重连使用最新签名时间戳
 		SetConnectTimeout(10 * time.Second)
+
+	if tlsCfg, err := mqtttls.BuildTLSConfig(a.cfg.Broker, a.cfg.Config); err != nil {
+		zap.L().Warn("jetlinks mqtt build TLS config failed", zap.String("appId", a.appID), zap.Error(err))
+	} else if tlsCfg != nil {
+		opts.SetTLSConfig(tlsCfg)
+	}
 
 	opts.OnConnect = a.onConnect
 	opts.OnConnectionLost = func(c mqtt.Client, err error) {

@@ -144,6 +144,7 @@ func buildRedactedConfigBundle(ctx context.Context, runner *core.Runner, st *sto
 
 // Export 导出网关全量业务配置 JSON（默认脱敏连接密钥和设备密码）。
 func (h *ConfigIOHandler) Export(c *gin.Context) {
+	extendRequestWriteDeadline(c, largeTransferTimeout)
 	bundle, err := buildRedactedConfigBundle(c.Request.Context(), h.runner, h.store)
 	if err != nil {
 		errResp(c, http.StatusInternalServerError, err)
@@ -287,6 +288,8 @@ func (h *ConfigIOHandler) computeBundleDiff(ctx context.Context, bundle GatewayC
 
 // Import 导入网关配置快照，支持 ?mode=merge（默认合并）、?mode=replace（清空重写）与 ?dryRun=true（仅预览差异）。
 func (h *ConfigIOHandler) Import(c *gin.Context) {
+	extendRequestReadDeadline(c, largeTransferTimeout)
+	extendRequestWriteDeadline(c, largeTransferTimeout)
 	ctx := c.Request.Context()
 	mode := strings.ToLower(strings.TrimSpace(c.DefaultQuery("mode", "merge")))
 	if mode != "merge" && mode != "replace" {
