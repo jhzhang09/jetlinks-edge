@@ -122,7 +122,7 @@ jobs:
       - name: Smoke-test nfpm .deb and .rpm packaging
         run: |
           set -euo pipefail
-          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.48.0
           STAGE=$(mktemp -d)
           trap 'rm -rf "$STAGE"' EXIT
           mkdir -p "${STAGE}/bundle/bin" "${STAGE}/bundle/plugins"

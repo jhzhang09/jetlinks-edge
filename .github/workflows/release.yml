@@ -78,7 +78,7 @@ jobs:
         run: bash scripts/build-bundle.sh --all
 
       - name: Install nfpm
-        run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
+        run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.48.0
 
       - name: Build .deb and .rpm packages
         env:
