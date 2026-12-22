@@ -129,4 +129,14 @@ func TestValidateTLSLogAndAlarmOptions(t *testing.T) {
 	if err := c.Validate(); err == nil {
 		t.Fatal("expected negative collector.alarm_retention to be rejected")
 	}
+
+	c = base()
+	c.Storage.EncryptionKey = "too-short"
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected short storage.encryption_key to be rejected")
+	}
+	c.Storage.EncryptionKey = "valid-encryption-key-16"
+	if err := c.Validate(); err != nil {
+		t.Fatalf("expected valid storage.encryption_key to pass, got %v", err)
+	}
 }

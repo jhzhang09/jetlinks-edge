@@ -33,17 +33,17 @@ func (s *Store) ApplyConfigSnapshot(ctx context.Context, snap ConfigSnapshot, re
 			}
 		}
 		for i := range snap.Connections {
-			if err := saveConnectionInTx(tx, &snap.Connections[i]); err != nil {
+			if err := s.saveConnectionInTx(tx, &snap.Connections[i]); err != nil {
 				return err
 			}
 		}
 		for i := range snap.NorthApps {
-			if err := saveNorthAppInTx(tx, &snap.NorthApps[i]); err != nil {
+			if err := s.saveNorthAppInTx(tx, &snap.NorthApps[i]); err != nil {
 				return err
 			}
 		}
 		for i := range snap.Groups {
-			if err := saveImportedGroupTx(tx, &snap.Groups[i]); err != nil {
+			if err := s.saveImportedGroupTx(tx, &snap.Groups[i]); err != nil {
 				return err
 			}
 		}
@@ -106,7 +106,7 @@ func deleteConfigTablesTx(tx *gorm.DB) error {
 	return nil
 }
 
-func saveConnectionInTx(tx *gorm.DB, conn *core.Connection) error {
+func (s *Store) saveConnectionInTx(tx *gorm.DB, conn *core.Connection) error {
 	if conn.CreatedAt.IsZero() {
 		conn.CreatedAt = time.Now()
 	}
@@ -114,6 +114,14 @@ func saveConnectionInTx(tx *gorm.DB, conn *core.Connection) error {
 	if err := conn.MarshalConfig(); err != nil {
 		return err
 	}
+	origCfg := conn.ConfigJSON
+	encCfg, err := s.encryptConfig(conn.ConfigJSON)
+	if err != nil {
+		return err
+	}
+	conn.ConfigJSON = encCfg
+	defer func() { conn.ConfigJSON = origCfg }()
+
 	requested := conn.Enabled
 	if err := tx.Save(conn).Error; err != nil {
 		return err
@@ -125,7 +133,7 @@ func saveConnectionInTx(tx *gorm.DB, conn *core.Connection) error {
 	return nil
 }
 
-func saveNorthAppInTx(tx *gorm.DB, app *core.NorthApp) error {
+func (s *Store) saveNorthAppInTx(tx *gorm.DB, app *core.NorthApp) error {
 	if app.CreatedAt.IsZero() {
 		app.CreatedAt = time.Now()
 	}
@@ -133,6 +141,14 @@ func saveNorthAppInTx(tx *gorm.DB, app *core.NorthApp) error {
 	if err := app.MarshalConfig(); err != nil {
 		return err
 	}
+	origCfg := app.ConfigJSON
+	encCfg, err := s.encryptConfig(app.ConfigJSON)
+	if err != nil {
+		return err
+	}
+	app.ConfigJSON = encCfg
+	defer func() { app.ConfigJSON = origCfg }()
+
 	requested := app.Enabled
 	if err := tx.Save(app).Error; err != nil {
 		return err
@@ -144,10 +160,15 @@ func saveNorthAppInTx(tx *gorm.DB, app *core.NorthApp) error {
 	return nil
 }
 
-func saveImportedGroupTx(tx *gorm.DB, g *core.Group) error {
+func (s *Store) saveImportedGroupTx(tx *gorm.DB, g *core.Group) error {
 	if err := g.MarshalConfig(); err != nil {
 		return err
 	}
+	restore, err := s.encryptGroupFields(g)
+	if err != nil {
+		return err
+	}
+	defer restore()
 	if g.IntervalMs == 0 {
 		g.IntervalMs = 1000
 	}

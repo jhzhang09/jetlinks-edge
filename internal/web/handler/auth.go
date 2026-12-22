@@ -77,6 +77,20 @@ func (h *AuthHandler) ChangePassword(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"message": "password updated successfully"})
 }
 
+// Logout 在服务端吊销当前用户的历史 JWT 与待消费 SSE 票据。
+func (h *AuthHandler) Logout(c *gin.Context) {
+	userID := c.GetString("userId")
+	if userID == "" {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	if err := h.auth.Logout(c.Request.Context(), userID); err != nil {
+		errResp(c, http.StatusInternalServerError, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "logged out"})
+}
+
 // errResp 统一错误响应。
 func errResp(c *gin.Context, code int, err error) {
 	if err == nil {

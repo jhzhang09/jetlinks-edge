@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/jhzhang09/jetlinks-edge/internal/auth"
 	"github.com/jhzhang09/jetlinks-edge/internal/core"
 )
 
@@ -24,6 +26,7 @@ const (
 // StreamHandler 提供基于一次性短期 Ticket 鉴权的 SSE 实时数据与告警推流。
 type StreamHandler struct {
 	runner        *core.Runner
+	auth          *auth.Service
 	mu            sync.Mutex
 	tickets       map[string]time.Time
 	keepalive     time.Duration
@@ -32,10 +35,16 @@ type StreamHandler struct {
 	activeClients int
 }
 
-// NewStreamHandler 构造 SSE 流处理器。
+// NewStreamHandler 构造 SSE 流处理器（未注入 auth.Service 时使用内存 ticket 兜底，仅用于兼容旧调用/独立测试）。
 func NewStreamHandler(r *core.Runner) *StreamHandler {
+	return NewStreamHandlerWithAuth(r, nil)
+}
+
+// NewStreamHandlerWithAuth 构造绑定 auth.Service 的 SSE 流处理器，确保票据校验用户与 TokenVersion。
+func NewStreamHandlerWithAuth(r *core.Runner, authSvc *auth.Service) *StreamHandler {
 	return &StreamHandler{
 		runner:     r,
+		auth:       authSvc,
 		tickets:    make(map[string]time.Time),
 		keepalive:  15 * time.Second,
 		maxTickets: defaultMaxStreamTickets,
@@ -59,6 +68,29 @@ func (h *StreamHandler) maxClientsLimit() int {
 
 // IssueTicket 在 JWT 鉴权下签发一次性 SSE 订阅凭据，避免将长效 JWT 放入 QueryString。
 func (h *StreamHandler) IssueTicket(c *gin.Context) {
+	if h.auth != nil {
+		rawClaims, exists := c.Get("claims")
+		claims, ok := rawClaims.(*auth.Claims)
+		if !exists || !ok || claims == nil {
+			errResp(c, http.StatusUnauthorized, &simpleErr{msg: "unauthorized"})
+			return
+		}
+		ticket, err := h.auth.IssueSSETicketWithLimit(claims, h.maxTicketsLimit())
+		if err != nil {
+			if errors.Is(err, auth.ErrTooManySSETickets) {
+				errResp(c, http.StatusTooManyRequests, err)
+				return
+			}
+			errResp(c, http.StatusInternalServerError, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"ticket":    ticket,
+			"expiresIn": int(streamTicketTTL.Seconds()),
+		})
+		return
+	}
+
 	buf := make([]byte, 32)
 	if _, err := rand.Read(buf); err != nil {
 		errResp(c, http.StatusInternalServerError, err)
@@ -123,7 +155,13 @@ func (h *StreamHandler) releaseClientSlot() {
 // StreamValues 校验并消费一次性 ticket 后持续通过 SSE 推送点位实时样本与告警变更。
 func (h *StreamHandler) StreamValues(c *gin.Context) {
 	ticket := strings.TrimSpace(c.Query("ticket"))
-	if !h.consumeTicket(ticket) {
+	valid := false
+	if h.auth != nil {
+		_, valid = h.auth.ConsumeSSETicket(c.Request.Context(), ticket)
+	} else {
+		valid = h.consumeTicket(ticket)
+	}
+	if !valid {
 		errResp(c, http.StatusUnauthorized, &simpleErr{msg: "invalid or expired stream ticket"})
 		return
 	}

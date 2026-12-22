@@ -27,6 +27,7 @@ storage:
   max_queue_bytes: 67108864
   backup_interval: 24h
   backup_max_keep: 10
+  encryption_key: ""
 
 collector:
   max_concurrency: 100
@@ -38,3 +39,4 @@ collector:
 plugins:
   enabled: true
   directory: "/opt/jetlinks-edge/plugins"
+  allow_upload: true

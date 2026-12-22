@@ -47,7 +47,10 @@ const menuGroups = computed(() => [
     items: [
       { label: t('nav.gateway'), code: 'NB', path: '/northbound' },
       { label: t('nav.plugins'), code: 'PX', path: '/plugins' },
-      ...(!auth.user || auth.isAdmin ? [{ label: t('nav.audit'), code: 'AU', path: '/audit' }] : [])
+      ...(!auth.user || auth.isAdmin ? [
+        { label: t('nav.users'), code: 'US', path: '/users' },
+        { label: t('nav.audit'), code: 'AU', path: '/audit' }
+      ] : [])
     ]
   }
 ])
@@ -62,7 +65,7 @@ const memoryText = computed(() => {
   return `${(alloc / 1024 / 1024).toFixed(1)}MB`
 })
 function active(path: string) { return path === '/groups' || path === '/connections' ? route.path.startsWith(path) : route.path === path }
-function logout() { auth.logout(); router.push('/login') }
+async function logout() { await auth.logout(); router.push('/login') }
 
 // --- 用户管理：修改密码功能 ---
 const showPasswordModal = ref(false)

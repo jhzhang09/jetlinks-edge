@@ -27,8 +27,9 @@ type Config struct {
 
 // PluginConfig 外部进程插件配置。
 type PluginConfig struct {
-	Enabled   bool   `mapstructure:"enabled"`
-	Directory string `mapstructure:"directory"`
+	Enabled     bool   `mapstructure:"enabled"`
+	Directory   string `mapstructure:"directory"`
+	AllowUpload bool   `mapstructure:"allow_upload"` // 是否允许通过 Web API 上传/卸载外部插件包
 }
 
 // WebConfig 管理界面相关配置。
@@ -67,6 +68,7 @@ type StorageConfig struct {
 	MaxQueueBytes  int64         `mapstructure:"max_queue_bytes"` // 单个北向应用离线队列磁盘上限
 	BackupInterval time.Duration `mapstructure:"backup_interval"` // SQLite 自动快照备份间隔（0 表示关闭）
 	BackupMaxKeep  int           `mapstructure:"backup_max_keep"` // 快照最多保留份数
+	EncryptionKey  string        `mapstructure:"encryption_key"`  // 可选：静态密钥加密主口令（至少 16 位）
 }
 
 // CollectorConfig 采集器通用配置。
@@ -117,6 +119,7 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("storage.max_queue_bytes", int64(64*1024*1024))
 	v.SetDefault("storage.backup_interval", "0s")
 	v.SetDefault("storage.backup_max_keep", 10)
+	v.SetDefault("storage.encryption_key", "")
 
 	v.SetDefault("collector.max_concurrency", 100)
 	v.SetDefault("collector.read_timeout", "3s")
@@ -129,6 +132,7 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("collector.alarm_retention", "720h")
 	v.SetDefault("plugins.enabled", true)
 	v.SetDefault("plugins.directory", "plugins")
+	v.SetDefault("plugins.allow_upload", true)
 
 	// 环境变量覆盖
 	v.SetEnvPrefix("JETLINKS_EDGE")
@@ -239,6 +243,8 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("storage.backup_interval must be non-negative")
 	case c.Storage.BackupMaxKeep < 0:
 		return fmt.Errorf("storage.backup_max_keep must be non-negative")
+	case strings.TrimSpace(c.Storage.EncryptionKey) != "" && len(c.Storage.EncryptionKey) < 16:
+		return fmt.Errorf("storage.encryption_key must be at least 16 characters when set")
 	case c.Collector.MaxConcurrency <= 0:
 		return fmt.Errorf("collector.max_concurrency must be greater than zero")
 	case c.Collector.ReadTimeout <= 0:

@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { STORAGE_TOKEN_KEY } from '@/constants/keys'
-import { login, me, type LoginResp } from '@/api'
+import { login, logout as apiLogout, me, type LoginResp } from '@/api'
 import { resetOperationsState } from '@/composables/useOperations'
 
 // 简单的登录态：localStorage 中持久化 token。
@@ -26,10 +26,18 @@ export const useAuthStore = defineStore('auth', {
       try {
         this.user = await me()
       } catch {
-        this.logout()
+        await this.logout(false)
       }
     },
-    logout() {
+    async logout(revokeServer = true) {
+      const currentToken = this.token
+      if (revokeServer && currentToken) {
+        try {
+          await apiLogout()
+        } catch {
+          // 即使服务端吊销请求失败也继续清理本地登录态
+        }
+      }
       this.token = ''
       this.user = null
       localStorage.removeItem(STORAGE_TOKEN_KEY)

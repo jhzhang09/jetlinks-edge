@@ -879,6 +879,33 @@ const zh: Record<string, string> = {
   'plugins.uninstall': '卸载',
   'plugins.uninstall_confirm': '确认卸载外部插件「{name}」（{manifest}）并删除其清单与可执行文件吗？',
   'plugins.uninstalled': '插件「{name}」已卸载',
+  'plugins.upload_disabled': '当前服务配置已禁用通过 Web 上传或卸载外部插件包（plugins.allow_upload = false）。',
+  'nav.users': '用户管理',
+  'users.title': '用户与权限',
+  'users.subtitle': '管理控制台账号与管理员/只读角色分配；角色变更、重置密码或登出将立即吊销旧令牌。',
+  'users.total': '用户总数',
+  'users.create': '新建用户',
+  'users.edit': '编辑',
+  'users.edit_title': '编辑用户',
+  'users.delete': '删除',
+  'users.delete_title': '删除用户',
+  'users.delete_confirm': '确认删除用户「{name}」？删除后该账号无法再登录控制台。',
+  'users.col_username': '用户名',
+  'users.col_role': '角色',
+  'users.col_created': '创建时间',
+  'users.col_updated': '更新时间',
+  'users.role_admin': '管理员',
+  'users.role_viewer': '只读观察者',
+  'users.self_badge': '当前登录',
+  'users.password': '初始密码',
+  'users.password_placeholder': '至少 8 位字符',
+  'users.username_placeholder': '2-64 位字母、数字或 . _ -',
+  'users.reset_password': '重置密码（可选）',
+  'users.reset_password_placeholder': '留空保持原密码不变',
+  'users.form_required': '请填写用户名和密码',
+  'users.created': '用户已创建',
+  'users.updated': '用户信息已更新',
+  'users.deleted': '用户已删除',
 }
 
 const en: Record<string, string> = {
@@ -1746,12 +1773,43 @@ const en: Record<string, string> = {
   'plugins.uninstall': 'Uninstall',
   'plugins.uninstall_confirm': 'Uninstall external plugin "{name}" ({manifest}) and remove its manifest and binary?',
   'plugins.uninstalled': 'Plugin "{name}" uninstalled',
+  'plugins.upload_disabled': 'Web plugin upload and uninstall are disabled by server configuration (plugins.allow_upload = false).',
+  'nav.users': 'Users',
+  'users.title': 'Users & Access',
+  'users.subtitle': 'Manage console accounts and admin/viewer roles. Role changes, password resets, or logout immediately revoke old tokens.',
+  'users.total': 'Total Users',
+  'users.create': 'New User',
+  'users.edit': 'Edit',
+  'users.edit_title': 'Edit User',
+  'users.delete': 'Delete',
+  'users.delete_title': 'Delete User',
+  'users.delete_confirm': 'Delete user "{name}"? They will no longer be able to sign in.',
+  'users.col_username': 'Username',
+  'users.col_role': 'Role',
+  'users.col_created': 'Created At',
+  'users.col_updated': 'Updated At',
+  'users.role_admin': 'Admin',
+  'users.role_viewer': 'Viewer',
+  'users.self_badge': 'Current',
+  'users.password': 'Initial Password',
+  'users.password_placeholder': 'At least 8 characters',
+  'users.username_placeholder': '2-64 chars: letters, digits, . _ -',
+  'users.reset_password': 'Reset Password (optional)',
+  'users.reset_password_placeholder': 'Leave blank to keep current password',
+  'users.form_required': 'Username and password are required',
+  'users.created': 'User created',
+  'users.updated': 'User updated',
+  'users.deleted': 'User deleted',
 }
 
-const messages: Record<Lang, Record<string, string>> = { zh, en }
+export const messages: Record<Lang, Record<string, string>> = { zh, en }
+
+const initialLang: Lang = typeof localStorage !== 'undefined'
+  ? ((localStorage.getItem(STORAGE_KEY) || 'zh') as Lang)
+  : 'zh'
 
 const state = reactive({
-  lang: ((localStorage.getItem(STORAGE_KEY) || 'zh') as Lang),
+  lang: initialLang,
 })
 
 export function useI18n() {
@@ -1760,7 +1818,9 @@ export function useI18n() {
   }
   function setLang(lang: Lang) {
     state.lang = lang
-    localStorage.setItem(STORAGE_KEY, lang)
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(STORAGE_KEY, lang)
+    }
   }
   function toggleLang() {
     setLang(state.lang === 'zh' ? 'en' : 'zh')

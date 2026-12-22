@@ -16,6 +16,36 @@ export function changePassword(req: { oldPassword: string; newPassword: string }
   return http.post('/auth/password', req).then((r: any) => r.data)
 }
 
+export function logout() {
+  return http.post('/auth/logout').then((r: any) => r.data)
+}
+
+// ===== Users (RBAC) =====
+export type UserRole = 'admin' | 'viewer'
+export interface UserRecord {
+  id: string
+  username: string
+  role: UserRole
+  createdAt?: string
+  updatedAt?: string
+}
+
+export function listUsers() {
+  return http.get('/users').then((r: any) => r.data as { items: UserRecord[] })
+}
+
+export function createUser(req: { username: string; password: string; role: UserRole }) {
+  return http.post('/users', req).then((r: any) => r.data as UserRecord)
+}
+
+export function updateUser(id: string, req: { role?: UserRole; password?: string }) {
+  return http.put(`/users/${encodeURIComponent(id)}`, req).then((r: any) => r.data as UserRecord)
+}
+
+export function deleteUser(id: string) {
+  return http.delete(`/users/${encodeURIComponent(id)}`).then((r: any) => r.data as { deleted: string })
+}
+
 // ===== Drivers / North =====
 export function listDrivers() {
   return http.get('/drivers').then((r: any) => r.data as { items: string[] })
@@ -65,7 +95,7 @@ export interface PluginChangeSet {
 }
 
 export function listExternalPlugins() {
-  return http.get('/plugins').then((r: any) => r.data as { directory: string; items: ExternalPlugin[]; errors?: Record<string, string> })
+  return http.get('/plugins').then((r: any) => r.data as { directory: string; items: ExternalPlugin[]; errors?: Record<string, string>; allowUpload?: boolean })
 }
 
 export function reloadExternalPlugins() {

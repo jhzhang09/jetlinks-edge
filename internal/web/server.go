@@ -116,6 +116,7 @@ func NewWithOptions(cfg *config.Config, st *store.Store, runner *core.Runner, pl
 
 	// 创建 handler
 	authH := handler.NewAuthHandler(authService, cfg)
+	userH := handler.NewUserHandler(st, cfg.Web.Production)
 	driverH := handler.NewDriverHandler(runner)
 	northAppH := handler.NewNorthAppHandler(runner)
 	groupH := handler.NewGroupHandler(runner, st)
@@ -125,7 +126,7 @@ func NewWithOptions(cfg *config.Config, st *store.Store, runner *core.Runner, pl
 	configIOH := handler.NewConfigIOHandler(runner, st, opts.Rules)
 	alarmH := handler.NewAlarmHandler(opts.Alarms, st)
 	ruleH := handler.NewRuleHandler(opts.Rules, runner, st)
-	streamH := handler.NewStreamHandler(runner)
+	streamH := handler.NewStreamHandlerWithAuth(runner, authService)
 	metricsH := handler.NewMetricsHandler(runner, st, opts.Alarms, opts.Rules)
 	auditH := handler.NewAuditHandler(st)
 	historyH := handler.NewHistoryHandler(st)
@@ -136,6 +137,7 @@ func NewWithOptions(cfg *config.Config, st *store.Store, runner *core.Runner, pl
 	var pluginH *handler.PluginHandler
 	if plugins != nil {
 		pluginH = handler.NewPluginHandler(plugins, runner)
+		pluginH.SetAllowUpload(cfg.Plugins.AllowUpload)
 	}
 
 	// 路由
@@ -157,6 +159,13 @@ func NewWithOptions(cfg *config.Config, st *store.Store, runner *core.Runner, pl
 		{
 			authGroup.GET("/auth/me", authH.Me)
 			authGroup.POST("/auth/password", authH.ChangePassword)
+			authGroup.POST("/auth/logout", authH.Logout)
+
+			// 用户管理（仅管理员）
+			authGroup.GET("/users", middleware.RequireRole("admin"), userH.List)
+			authGroup.POST("/users", middleware.RequireRole("admin"), userH.Create)
+			authGroup.PUT("/users/:id", middleware.RequireRole("admin"), userH.Update)
+			authGroup.DELETE("/users/:id", middleware.RequireRole("admin"), userH.Delete)
 
 			authGroup.GET("/drivers", driverH.ListDrivers)
 			authGroup.GET("/extensions/drivers", driverH.ListDriverExtensions)

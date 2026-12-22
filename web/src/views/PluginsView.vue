@@ -9,17 +9,21 @@ import {
   type ExternalPlugin
 } from '@/api'
 import { useI18n } from '@/i18n'
+import { useAuthStore } from '@/stores/auth'
 
 const { t } = useI18n()
+const auth = useAuthStore()
 const message = useMessage()
 const dialog = useDialog()
 const plugins = ref<ExternalPlugin[]>([])
 const loadErrors = ref<Record<string, string>>({})
 const directory = ref('')
+const allowUpload = ref(true)
 const loading = ref(false)
 const uploading = ref(false)
 const fileInputRef = ref<HTMLInputElement | null>(null)
 
+const canManageBundles = computed(() => auth.isAdmin && allowUpload.value)
 const driverCount = computed(() => plugins.value.filter(item => item.kind === 'driver').length)
 const northCount = computed(() => plugins.value.filter(item => item.kind === 'north').length)
 const errorEntries = computed(() => Object.entries(loadErrors.value || {}))
@@ -31,6 +35,7 @@ async function refresh() {
     plugins.value = result.items || []
     directory.value = result.directory
     loadErrors.value = result.errors || {}
+    allowUpload.value = result.allowUpload !== false
   } catch (error: any) {
     message.error(error?.response?.data?.error || error?.message || t('plugins.load_failed'))
   } finally {
@@ -150,7 +155,13 @@ const columns = computed<DataTableColumns<ExternalPlugin>>(() => [
     key: 'actions',
     width: 110,
     render: plugin => h(NSpace, { size: 'small' }, () => [
-      h(NButton, { class: 'ops-mini-button', size: 'tiny', type: 'error', onClick: () => onUninstall(plugin) }, () => t('plugins.uninstall'))
+      h(NButton, {
+        class: 'ops-mini-button',
+        size: 'tiny',
+        type: 'error',
+        disabled: !canManageBundles.value,
+        onClick: () => onUninstall(plugin)
+      }, () => t('plugins.uninstall'))
     ])
   }
 ])
@@ -168,6 +179,7 @@ onMounted(refresh)
       </div>
       <div class="ops-actions">
         <input
+          v-if="canManageBundles"
           ref="fileInputRef"
           type="file"
           accept=".tar.gz,.tgz,.zip"
@@ -175,9 +187,13 @@ onMounted(refresh)
           @change="onPickBundle"
         />
         <n-button class="ops-mini-button" :loading="loading" @click="refresh">{{ t('plugins.refresh') }}</n-button>
-        <n-button class="ops-mini-button" :loading="uploading" @click="triggerUpload">{{ t('plugins.upload') }}</n-button>
-        <n-button type="primary" :loading="loading" @click="reload">{{ t('plugins.reload') }}</n-button>
+        <n-button v-if="canManageBundles" class="ops-mini-button" :loading="uploading" @click="triggerUpload">{{ t('plugins.upload') }}</n-button>
+        <n-button v-if="auth.isAdmin" type="primary" :loading="loading" @click="reload">{{ t('plugins.reload') }}</n-button>
       </div>
+    </div>
+
+    <div v-if="!allowUpload" class="ops-panel" style="margin-bottom: 12px; padding: 10px 14px; color: var(--muted);">
+      {{ t('plugins.upload_disabled') }}
     </div>
 
     <section class="plugin-overview">

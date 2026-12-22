@@ -52,6 +52,8 @@ storage:
   # SQLite 自动在线快照备份周期（如 24h / 6h，0 表示仅手动备份）与最多保留份数。
   backup_interval: 0s
   backup_max_keep: 10
+  # 可选：静态密钥加密主口令（至少 16 位）；开启后连接/北向配置与设备密钥以 AES-256-GCM 加密落库。
+  encryption_key: ""
 
 collector:
   max_concurrency: 100
@@ -70,3 +72,5 @@ plugins:
   enabled: true
   # 外部进程插件目录；相对路径按 config.yaml 所在目录解析。
   directory: plugins
+  # 是否允许通过 Web 控制台上传/卸载外部插件包（高安全场景建议设为 false，仅通过文件系统管理）。
+  allow_upload: true

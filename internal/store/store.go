@@ -64,10 +64,15 @@ type Store struct {
 	lastAuditPrune time.Time
 	auditRetention time.Duration
 	auditMaxRows   int
+	cipher         *secretBox
 }
 
 // New 创建存储实例。
 func New(cfg config.StorageConfig) (*Store, error) {
+	cipherBox, err := newSecretBox(cfg.EncryptionKey)
+	if err != nil {
+		return nil, err
+	}
 	gormCfg := &gorm.Config{
 		Logger: logger.New(log.New(os.Stdout, "\r\n", log.LstdFlags), logger.Config{
 			SlowThreshold:             200 * time.Millisecond,
@@ -76,10 +81,7 @@ func New(cfg config.StorageConfig) (*Store, error) {
 			Colorful:                  true,
 		}),
 	}
-	var (
-		db  *gorm.DB
-		err error
-	)
+	var db *gorm.DB
 	drv := strings.ToLower(strings.TrimSpace(cfg.Driver))
 	if drv == "" {
 		drv = "sqlite"
@@ -130,6 +132,7 @@ func New(cfg config.StorageConfig) (*Store, error) {
 		backupMaxKeep:  defaultBackupMaxKeep,
 		auditRetention: 30 * 24 * time.Hour,
 		auditMaxRows:   5000,
+		cipher:         cipherBox,
 	}, nil
 }
 
@@ -377,7 +380,7 @@ func (s *Store) ListGroups(ctx context.Context) ([]*core.Group, error) {
 	}
 	out := make([]*core.Group, 0, len(gs))
 	for i := range gs {
-		if err := gs[i].UnmarshalConfig(); err != nil {
+		if err := s.decryptGroup(&gs[i]); err != nil {
 			return nil, fmt.Errorf("decode group %s: %w", gs[i].ID, err)
 		}
 		gs[i].Interval = time.Duration(gs[i].IntervalMs) * time.Millisecond
@@ -415,7 +418,7 @@ func (s *Store) ListEnabledGroups(ctx context.Context) ([]*core.Group, error) {
 	}
 	out := make([]*core.Group, 0, len(gs))
 	for i := range gs {
-		if err := gs[i].UnmarshalConfig(); err != nil {
+		if err := s.decryptGroup(&gs[i]); err != nil {
 			return nil, fmt.Errorf("decode group %s: %w", gs[i].ID, err)
 		}
 		gs[i].Interval = time.Duration(gs[i].IntervalMs) * time.Millisecond
@@ -435,7 +438,7 @@ func (s *Store) GetGroup(ctx context.Context, id string) (*core.Group, error) {
 		}
 		return nil, err
 	}
-	if err := g.UnmarshalConfig(); err != nil {
+	if err := s.decryptGroup(&g); err != nil {
 		return nil, fmt.Errorf("decode group %s: %w", g.ID, err)
 	}
 	groups := []core.Group{g}
@@ -448,6 +451,39 @@ func (s *Store) GetGroup(ctx context.Context, id string) (*core.Group, error) {
 		return nil, err
 	}
 	return &g, nil
+}
+
+func (s *Store) decryptGroup(g *core.Group) error {
+	plainCfg, err := s.decryptConfig(g.ConfigJSON)
+	if err != nil {
+		return err
+	}
+	g.ConfigJSON = plainCfg
+	plainKey, err := s.decryptConfig(g.Device.SecureKey)
+	if err != nil {
+		return err
+	}
+	g.Device.SecureKey = plainKey
+	return g.UnmarshalConfig()
+}
+
+func (s *Store) encryptGroupFields(g *core.Group) (restore func(), err error) {
+	origCfg := g.ConfigJSON
+	origKey := g.Device.SecureKey
+	encCfg, err := s.encryptConfig(g.ConfigJSON)
+	if err != nil {
+		return nil, err
+	}
+	encKey, err := s.encryptConfig(g.Device.SecureKey)
+	if err != nil {
+		return nil, err
+	}
+	g.ConfigJSON = encCfg
+	g.Device.SecureKey = encKey
+	return func() {
+		g.ConfigJSON = origCfg
+		g.Device.SecureKey = origKey
+	}, nil
 }
 
 func (s *Store) SaveGroup(ctx context.Context, g *core.Group) error {
@@ -463,6 +499,11 @@ func (s *Store) persistGroup(ctx context.Context, g *core.Group, create bool) er
 	if err := g.MarshalConfig(); err != nil {
 		return err
 	}
+	restore, err := s.encryptGroupFields(g)
+	if err != nil {
+		return err
+	}
+	defer restore()
 	if g.IntervalMs == 0 {
 		g.IntervalMs = 1000
 	}
@@ -650,6 +691,15 @@ func (s *Store) GetTag(ctx context.Context, id string) (*core.Tag, error) {
 
 // ============ NorthApp 实现 ============
 
+func (s *Store) decryptNorthApp(n *core.NorthApp) error {
+	plain, err := s.decryptConfig(n.ConfigJSON)
+	if err != nil {
+		return err
+	}
+	n.ConfigJSON = plain
+	return n.UnmarshalConfig()
+}
+
 func (s *Store) ListNorthApps(ctx context.Context) ([]*core.NorthApp, error) {
 	var ns []core.NorthApp
 	if err := s.db.WithContext(ctx).Order("created_at desc").Find(&ns).Error; err != nil {
@@ -657,7 +707,7 @@ func (s *Store) ListNorthApps(ctx context.Context) ([]*core.NorthApp, error) {
 	}
 	out := make([]*core.NorthApp, 0, len(ns))
 	for i := range ns {
-		if err := ns[i].UnmarshalConfig(); err != nil {
+		if err := s.decryptNorthApp(&ns[i]); err != nil {
 			return nil, fmt.Errorf("decode north app %s: %w", ns[i].ID, err)
 		}
 		out = append(out, &ns[i])
@@ -672,7 +722,7 @@ func (s *Store) ListEnabledNorthApps(ctx context.Context) ([]*core.NorthApp, err
 	}
 	out := make([]*core.NorthApp, 0, len(ns))
 	for i := range ns {
-		if err := ns[i].UnmarshalConfig(); err != nil {
+		if err := s.decryptNorthApp(&ns[i]); err != nil {
 			return nil, fmt.Errorf("decode north app %s: %w", ns[i].ID, err)
 		}
 		out = append(out, &ns[i])
@@ -688,7 +738,7 @@ func (s *Store) GetNorthApp(ctx context.Context, id string) (*core.NorthApp, err
 		}
 		return nil, err
 	}
-	if err := n.UnmarshalConfig(); err != nil {
+	if err := s.decryptNorthApp(&n); err != nil {
 		return nil, fmt.Errorf("decode north app %s: %w", n.ID, err)
 	}
 	return &n, nil
@@ -711,6 +761,13 @@ func (s *Store) persistNorthApp(ctx context.Context, n *core.NorthApp, create bo
 	if err := n.MarshalConfig(); err != nil {
 		return err
 	}
+	origCfg := n.ConfigJSON
+	encCfg, err := s.encryptConfig(n.ConfigJSON)
+	if err != nil {
+		return err
+	}
+	n.ConfigJSON = encCfg
+	defer func() { n.ConfigJSON = origCfg }()
 	if create {
 		requestedEnabled := n.Enabled
 		return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -931,6 +988,27 @@ func (s *Store) UpdateUserPassword(ctx context.Context, userID, passwordHash str
 	})
 }
 
+// BumpUserTokenVersion 递增用户 TokenVersion 以在登出或权限变更后立即吊销历史令牌。
+func (s *Store) BumpUserTokenVersion(ctx context.Context, userID string) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var u User
+		if err := tx.First(&u, "id = ?", userID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrUserNotFound
+			}
+			return err
+		}
+		nextVersion := u.TokenVersion + 1
+		if nextVersion < 2 {
+			nextVersion = 2
+		}
+		return tx.Model(&User{}).Where("id = ?", userID).Updates(map[string]interface{}{
+			"token_version": nextVersion,
+			"updated_at":    time.Now(),
+		}).Error
+	})
+}
+
 // Login 登录（兼容旧调用方，内部委托 auth.Service）。
 func (s *Store) Login(username, password string) (string, *User, error) {
 	tk, u, err := s.getAuthService().Login(context.Background(), username, password)
@@ -952,6 +1030,15 @@ func (s *Store) ChangePassword(userID, oldPassword, newPassword string) error {
 
 // ============ Connection 实现 ============
 
+func (s *Store) decryptConnection(conn *core.Connection) error {
+	plain, err := s.decryptConfig(conn.ConfigJSON)
+	if err != nil {
+		return err
+	}
+	conn.ConfigJSON = plain
+	return conn.UnmarshalConfig()
+}
+
 func (s *Store) ListConnections(ctx context.Context) ([]*core.Connection, error) {
 	var conns []core.Connection
 	if err := s.db.WithContext(ctx).Order("created_at desc").Find(&conns).Error; err != nil {
@@ -959,7 +1046,7 @@ func (s *Store) ListConnections(ctx context.Context) ([]*core.Connection, error)
 	}
 	out := make([]*core.Connection, 0, len(conns))
 	for i := range conns {
-		if err := conns[i].UnmarshalConfig(); err != nil {
+		if err := s.decryptConnection(&conns[i]); err != nil {
 			return nil, fmt.Errorf("decode connection %s: %w", conns[i].ID, err)
 		}
 		out = append(out, &conns[i])
@@ -974,7 +1061,7 @@ func (s *Store) ListEnabledConnections(ctx context.Context) ([]*core.Connection,
 	}
 	out := make([]*core.Connection, 0, len(conns))
 	for i := range conns {
-		if err := conns[i].UnmarshalConfig(); err != nil {
+		if err := s.decryptConnection(&conns[i]); err != nil {
 			return nil, fmt.Errorf("decode connection %s: %w", conns[i].ID, err)
 		}
 		out = append(out, &conns[i])
@@ -990,7 +1077,7 @@ func (s *Store) GetConnection(ctx context.Context, id string) (*core.Connection,
 		}
 		return nil, err
 	}
-	if err := conn.UnmarshalConfig(); err != nil {
+	if err := s.decryptConnection(&conn); err != nil {
 		return nil, fmt.Errorf("decode connection %s: %w", conn.ID, err)
 	}
 	return &conn, nil
@@ -1013,6 +1100,13 @@ func (s *Store) persistConnection(ctx context.Context, conn *core.Connection, cr
 	if err := conn.MarshalConfig(); err != nil {
 		return err
 	}
+	origCfg := conn.ConfigJSON
+	encCfg, err := s.encryptConfig(conn.ConfigJSON)
+	if err != nil {
+		return err
+	}
+	conn.ConfigJSON = encCfg
+	defer func() { conn.ConfigJSON = origCfg }()
 	if create {
 		requestedEnabled := conn.Enabled
 		return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {

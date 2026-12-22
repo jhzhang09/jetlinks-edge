@@ -9,7 +9,8 @@
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc -b && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "vitest run"
   },
   "dependencies": {
     "axios": "1.22.0",
@@ -23,6 +24,7 @@
     "@vitejs/plugin-vue": "6.1.2",
     "typescript": "5.9.3",
     "vite": "8.4.5",
+    "vitest": "^5.1.2",
     "vue-tsc": "3.4.4"
   },
   "allowScripts": {

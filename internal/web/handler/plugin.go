@@ -18,21 +18,28 @@ const maxPluginUploadBytes int64 = 64 << 20 // 64 MiB
 // @author jhzhang
 // @date 2026-09-22
 type PluginHandler struct {
-	manager *externalplugin.Manager
-	runner  *core.Runner
+	manager     *externalplugin.Manager
+	runner      *core.Runner
+	allowUpload bool
 }
 
-// NewPluginHandler 创建插件管理处理器。
+// NewPluginHandler 创建插件管理处理器（默认允许上传/卸载，可通过 SetAllowUpload 收紧）。
 func NewPluginHandler(manager *externalplugin.Manager, runner *core.Runner) *PluginHandler {
-	return &PluginHandler{manager: manager, runner: runner}
+	return &PluginHandler{manager: manager, runner: runner, allowUpload: true}
+}
+
+// SetAllowUpload 控制是否允许通过 Web API 上传或卸载外部插件包。
+func (h *PluginHandler) SetAllowUpload(allow bool) {
+	h.allowUpload = allow
 }
 
 // List 返回当前已加载的外部插件。
 func (h *PluginHandler) List(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
-		"directory": h.manager.Directory(),
-		"items":     h.manager.List(),
-		"errors":    h.manager.Errors(),
+		"directory":   h.manager.Directory(),
+		"items":       h.manager.List(),
+		"errors":      h.manager.Errors(),
+		"allowUpload": h.allowUpload,
 	})
 }
 
@@ -62,6 +69,10 @@ func (h *PluginHandler) Reload(c *gin.Context) {
 
 // Upload 上传并安装 .tar.gz / .tgz / .zip 外部插件包，随后热重载运行时。
 func (h *PluginHandler) Upload(c *gin.Context) {
+	if !h.allowUpload {
+		errResp(c, http.StatusForbidden, &simpleErr{msg: "plugin upload and uninstall are disabled by configuration"})
+		return
+	}
 	extendRequestReadDeadline(c, largeTransferTimeout)
 	extendRequestWriteDeadline(c, largeTransferTimeout)
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxPluginUploadBytes+(1<<20))
@@ -111,6 +122,10 @@ func (h *PluginHandler) Upload(c *gin.Context) {
 
 // Delete 卸载指定的外部插件清单及其可执行文件，并热重载运行时。
 func (h *PluginHandler) Delete(c *gin.Context) {
+	if !h.allowUpload {
+		errResp(c, http.StatusForbidden, &simpleErr{msg: "plugin upload and uninstall are disabled by configuration"})
+		return
+	}
 	manifest := c.Param("manifest")
 	changes, err := h.manager.RemovePlugin(manifest)
 	if err != nil {

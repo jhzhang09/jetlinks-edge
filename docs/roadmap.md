@@ -46,6 +46,12 @@
 - **通用点位写入与 Modbus 写兼容 (`b3856f7`)**：新增 `WriteMin`/`WriteMax` 写入边界校验、脉冲写入（取消安全复位）、写后立即回读与 `EventBus`/SSE 广播、`TagWriteModal.vue`、Modbus RTU/TCP FC15 线圈合并写与 `forceSingleWriteFC16`。
 - **SQLite 数据可靠性闭环**：新增 `storage.backup_interval` / `storage.backup_max_keep` 定时自动快照任务、`jetlinks_edge_backups_total` / `jetlinks_edge_last_backup_timestamp_seconds` Prometheus 指标、快照上传校验（魔数 + `quick_check` + 核心表校验）、带 `pre-restore` 保护点的在线原子恢复（`POST /api/v1/storage/backups/:name/restore`）及离线 CLI 恢复子命令（`jetlinks-edge restore`）。
 - **开箱即用交付与插件热装卸载**：`scripts/build-bundle.sh` 与 `Dockerfile` 默认随包/随镜像构建并内置全部 6 个官方 v2 插件；插件中心支持 Web 上传 `.tar.gz`/`.tgz`/`.zip` 插件包（防路径穿越、防符号链接、防覆盖内置插件）与确认卸载。
+- **安全纵深、性能与前端测试闭环**：
+  - 统一 SSE 一次性 Ticket 至 `auth.Service`（绑定 `UserID` 与 `TokenVersion`），新增 `POST /api/v1/auth/logout` 服务端即时吊销。
+  - 新增最小可用多用户 RBAC 管理（`admin` / `viewer` 只读角色、`/api/v1/users`、控制台 `UsersView.vue` 与最后一个管理员/防自删保护）。
+  - 新增可选 `storage.encryption_key`（AES-256-GCM 透明加密连接/北向配置与设备密钥，兼容旧明文）及 `plugins.allow_upload` 高安全开关。
+  - 优化 `DiskQueue` 为 O(1) 内存计数、`WHERE id <= ?` 索引前缀淘汰与分批 `Ack`，补充核心链路 Go Benchmarks。
+  - 前端接入 Vitest 单元测试（含 100% 中英文 i18n 键对齐校验）并集成至 CI / Release 流水线。
 
 ---
 
@@ -56,4 +62,4 @@
 | Phase 6 进阶 | 更多工业协议 | 基于 `pkg/pluginsdk` 扩展 IEC-104、BACnet/IP 等常用工业协议 |
 | Phase 7 进阶 | 节点高可用 | 边缘节点主备切换与外部 PostgreSQL 高可用部署指南 |
 | Phase 8 | 边缘集群与远程运维 | 多节点统一纳管、配置模板下发、插件与主程序远程灰度升级（OTA） |
-| 可选 | 多用户 RBAC | 按需开启精细化角色权限体系（只读/运维/管理员与资源级隔离） |
+| 可选 | 精细化 RBAC / 插件签名 | 按资源级隔离权限、外部插件包数字签名验签与子进程资源配额 |

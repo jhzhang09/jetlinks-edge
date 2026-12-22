@@ -22,13 +22,17 @@ type DiskQueueRecord struct {
 	CreatedAt time.Time
 }
 
+const diskQueueDeleteChunkSize = 500
+
 // DiskQueue 基于 SQLite WAL 模式为北向投递提供持久化的 Store-and-Forward 磁盘缓存队列。
 // 当容量超过 maxBytes 时按 FIFO 淘汰最旧记录。
 type DiskQueue struct {
-	db       *sql.DB
-	maxBytes int64
-	mu       sync.Mutex
-	closed   bool
+	db         *sql.DB
+	maxBytes   int64
+	mu         sync.Mutex
+	depth      int64
+	totalBytes int64
+	closed     bool
 }
 
 // OpenDiskQueue 打开或创建 SQLite 磁盘队列文件。maxBytes <= 0 表示使用默认 128MB 上限。
@@ -70,9 +74,17 @@ func OpenDiskQueue(dbPath string, maxBytes int64) (*DiskQueue, error) {
 		}
 	}
 
+	var depth, totalBytes int64
+	if err := db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM queued_messages`).Scan(&depth, &totalBytes); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("load disk queue stats: %w", err)
+	}
+
 	return &DiskQueue{
-		db:       db,
-		maxBytes: maxBytes,
+		db:         db,
+		maxBytes:   maxBytes,
+		depth:      depth,
+		totalBytes: totalBytes,
 	}, nil
 }
 
@@ -99,16 +111,12 @@ func (q *DiskQueue) Enqueue(msg NorthMessage) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if q.maxBytes > 0 {
-		var totalBytes int64
-		if err := tx.QueryRow(`SELECT COALESCE(SUM(size_bytes), 0) FROM queued_messages`).Scan(&totalBytes); err != nil {
+	var evictedCount, evictedBytes int64
+	if q.maxBytes > 0 && q.totalBytes+size > q.maxBytes {
+		excess := (q.totalBytes + size) - q.maxBytes
+		evictedCount, evictedBytes, err = evictOldestLocked(tx, excess)
+		if err != nil {
 			return err
-		}
-		if totalBytes+size > q.maxBytes {
-			excess := (totalBytes + size) - q.maxBytes
-			if err := evictOldestLocked(tx, excess); err != nil {
-				return err
-			}
 		}
 	}
 
@@ -118,54 +126,115 @@ func (q *DiskQueue) Enqueue(msg NorthMessage) error {
 	); err != nil {
 		return err
 	}
-	return tx.Commit()
-}
-
-func evictOldestLocked(tx *sql.Tx, needFree int64) error {
-	rows, err := tx.Query(`SELECT id, size_bytes FROM queued_messages ORDER BY id ASC`)
-	if err != nil {
+	if err := tx.Commit(); err != nil {
 		return err
 	}
-	var ids []int64
-	var freed int64
+	q.depth = q.depth - evictedCount + 1
+	q.totalBytes = q.totalBytes - evictedBytes + size
+	if q.depth < 0 {
+		q.depth = 0
+	}
+	if q.totalBytes < 0 {
+		q.totalBytes = 0
+	}
+	return nil
+}
+
+func evictOldestLocked(tx *sql.Tx, needFree int64) (evictedCount, evictedBytes int64, err error) {
+	rows, err := tx.Query(`SELECT id, size_bytes FROM queued_messages ORDER BY id ASC`)
+	if err != nil {
+		return 0, 0, err
+	}
+	var maxID int64
 	for rows.Next() {
 		var id, sz int64
-		if err := rows.Scan(&id, &sz); err != nil {
+		if scanErr := rows.Scan(&id, &sz); scanErr != nil {
 			_ = rows.Close()
-			return err
+			return 0, 0, scanErr
 		}
-		ids = append(ids, id)
-		freed += sz
-		if freed >= needFree {
+		maxID = id
+		evictedCount++
+		evictedBytes += sz
+		if evictedBytes >= needFree {
 			break
 		}
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
-		return err
+		return 0, 0, err
 	}
 	_ = rows.Close()
-	if len(ids) == 0 {
-		return nil
+	if evictedCount == 0 {
+		return 0, 0, nil
 	}
-	return deleteIDsLocked(tx, ids)
+	if _, err := tx.Exec(`DELETE FROM queued_messages WHERE id <= ?`, maxID); err != nil {
+		return 0, 0, err
+	}
+	return evictedCount, evictedBytes, nil
 }
 
-func deleteIDsLocked(execer interface {
-	Exec(query string, args ...interface{}) (sql.Result, error)
-}, ids []int64) error {
+func (q *DiskQueue) deleteIDsLocked(ids []int64) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	placeholders := make([]string, len(ids))
-	args := make([]interface{}, len(ids))
-	for i, id := range ids {
-		placeholders[i] = "?"
-		args[i] = id
+	tx, err := q.db.Begin()
+	if err != nil {
+		return err
 	}
-	query := fmt.Sprintf(`DELETE FROM queued_messages WHERE id IN (%s)`, strings.Join(placeholders, ","))
-	_, err := execer.Exec(query, args...)
-	return err
+	defer func() { _ = tx.Rollback() }()
+
+	var deletedCount, deletedBytes int64
+	for start := 0; start < len(ids); start += diskQueueDeleteChunkSize {
+		end := start + diskQueueDeleteChunkSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]interface{}, len(chunk))
+		for i, id := range chunk {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		inClause := strings.Join(placeholders, ",")
+		var cnt, sz int64
+		if err := tx.QueryRow(
+			fmt.Sprintf(`SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM queued_messages WHERE id IN (%s)`, inClause),
+			args...,
+		).Scan(&cnt, &sz); err != nil {
+			return err
+		}
+		if cnt == 0 {
+			continue
+		}
+		if _, err := tx.Exec(
+			fmt.Sprintf(`DELETE FROM queued_messages WHERE id IN (%s)`, inClause),
+			args...,
+		); err != nil {
+			return err
+		}
+		deletedCount += cnt
+		deletedBytes += sz
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if deletedCount > q.depth || deletedBytes > q.totalBytes {
+		return q.resyncStatsLocked()
+	}
+	q.depth -= deletedCount
+	q.totalBytes -= deletedBytes
+	return nil
+}
+
+func (q *DiskQueue) resyncStatsLocked() error {
+	var depth, totalBytes int64
+	if err := q.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM queued_messages`).Scan(&depth, &totalBytes); err != nil {
+		return err
+	}
+	q.depth = depth
+	q.totalBytes = totalBytes
+	return nil
 }
 
 // PeekBatch 按写入顺序读取最多 limit 条待发送消息（读取不删除，需调用 Ack 确认删除）。
@@ -194,7 +263,10 @@ func (q *DiskQueue) PeekBatch(limit int) ([]DiskQueueRecord, error) {
 			return nil, scanErr
 		}
 		if len(corrupt) > 0 {
-			if err := deleteIDsLocked(q.db, corrupt); err != nil {
+			if err := q.deleteIDsLocked(corrupt); err != nil {
+				return nil, err
+			}
+			if err := q.resyncStatsLocked(); err != nil {
 				return nil, err
 			}
 		}
@@ -241,7 +313,7 @@ func (q *DiskQueue) Ack(ids []int64) error {
 	if q.closed {
 		return errors.New("disk queue is closed")
 	}
-	return deleteIDsLocked(q.db, ids)
+	return q.deleteIDsLocked(ids)
 }
 
 // DiskQueueSummary 描述持久化磁盘队列的概要统计与时间范围。
@@ -259,14 +331,20 @@ func (q *DiskQueue) Summary() DiskQueueSummary {
 	if q.closed || q.db == nil {
 		return DiskQueueSummary{}
 	}
+	sum := DiskQueueSummary{
+		Depth: q.depth,
+		Bytes: q.totalBytes,
+	}
+	if sum.Depth == 0 {
+		return sum
+	}
 	var (
-		sum      DiskQueueSummary
 		oldestMs sql.NullInt64
 		newestMs sql.NullInt64
 	)
 	_ = q.db.QueryRow(
-		`SELECT COUNT(*), COALESCE(SUM(size_bytes), 0), MIN(created_at), MAX(created_at) FROM queued_messages`,
-	).Scan(&sum.Depth, &sum.Bytes, &oldestMs, &newestMs)
+		`SELECT MIN(created_at), MAX(created_at) FROM queued_messages`,
+	).Scan(&oldestMs, &newestMs)
 	if oldestMs.Valid && oldestMs.Int64 > 0 {
 		t := time.UnixMilli(oldestMs.Int64)
 		sum.OldestAt = &t
@@ -290,18 +368,19 @@ func (q *DiskQueue) Clear() (int64, error) {
 		return 0, err
 	}
 	n, _ := res.RowsAffected()
+	q.depth = 0
+	q.totalBytes = 0
 	return n, nil
 }
 
-// Stats 返回当前积压消息数和占用字节数。
+// Stats 返回当前积压消息数和占用字节数（O(1) 内存计数）。
 func (q *DiskQueue) Stats() (depth int64, totalBytes int64) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed || q.db == nil {
 		return 0, 0
 	}
-	_ = q.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM queued_messages`).Scan(&depth, &totalBytes)
-	return depth, totalBytes
+	return q.depth, q.totalBytes
 }
 
 // Depth 返回当前磁盘队列中的消息条数。

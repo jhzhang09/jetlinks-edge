@@ -244,6 +244,7 @@ make bundle-all
 | `JETLINKS_EDGE_STORAGE_DSN` | `data/jetlinks-edge.db` | 数据库路径（相对路径自动以可执行程序所在目录为基准） |
 | `JETLINKS_EDGE_STORAGE_BACKUP_INTERVAL` | `0s`（生产模板默认 `24h`） | SQLite 自动在线快照备份周期（`0s` 为仅手动备份） |
 | `JETLINKS_EDGE_STORAGE_BACKUP_MAX_KEEP` | `10` | SQLite 快照最多保留份数 |
+| `JETLINKS_EDGE_STORAGE_ENCRYPTION_KEY` | `""` | 可选：静态密钥加密主口令（≥16 字符），开启后以 AES-256-GCM 透明加密连接/北向配置与设备密钥 |
 | `JETLINKS_EDGE_COLLECTOR_MAX_CONCURRENCY` | `100` | 采集调度器最大并发任务数 |
 | `JETLINKS_EDGE_COLLECTOR_READ_TIMEOUT` | `3s` | 南向单次点位读取超时时间 |
 | `JETLINKS_EDGE_COLLECTOR_WRITE_TIMEOUT` | `3s` | 南向单次点位写入超时时间 |
@@ -251,6 +252,7 @@ make bundle-all
 | `JETLINKS_EDGE_COLLECTOR_ALARM_RETENTION` | `720h` | 已解决历史告警自动清理保留时长（`0s` 表示不自动清理） |
 | `JETLINKS_EDGE_PLUGINS_ENABLED` | `true` | 是否启用外部独立进程扩展插件 |
 | `JETLINKS_EDGE_PLUGINS_DIRECTORY` | `plugins` | 外部插件配置文件与可执行程序所在目录 |
+| `JETLINKS_EDGE_PLUGINS_ALLOW_UPLOAD` | `true` | 是否允许通过 Web 控制台上传/卸载外部插件包（高安全场景建议设为 `false`） |
 
 ---
 

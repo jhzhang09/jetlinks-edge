@@ -15,10 +15,41 @@ import (
 )
 
 const (
+	RoleAdmin  = "admin"
+	RoleViewer = "viewer"
+
 	minPasswordLength = 8
 	sseTicketTTL      = 30 * time.Second
 	maxSSETickets     = 1024
 )
+
+// ErrTooManySSETickets 表示待消费的 SSE 一次性票据数量已达上限。
+var ErrTooManySSETickets = errors.New("too many pending stream tickets")
+
+// ValidRole 校验用户角色是否为受支持的值（admin / viewer）。
+func ValidRole(role string) bool {
+	return role == RoleAdmin || role == RoleViewer
+}
+
+// ValidatePassword 校验密码长度及生产环境弱口令限制。
+func ValidatePassword(password string, production bool) error {
+	if len(password) < minPasswordLength {
+		return fmt.Errorf("password must be at least %d characters", minPasswordLength)
+	}
+	if production && password == "admin123" {
+		return errors.New("default password is not allowed in production mode")
+	}
+	return nil
+}
+
+// HashPassword 使用 bcrypt 对明文密码进行哈希。
+func HashPassword(password string) (string, error) {
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return "", err
+	}
+	return string(hash), nil
+}
 
 // User 认证领域用户模型。
 type User struct {
@@ -31,7 +62,7 @@ type User struct {
 	UpdatedAt    time.Time `json:"updatedAt"`
 }
 
-// Claims JWT 负载，包含 TokenVersion 以支持修改密码后立即吊销历史令牌。
+// Claims JWT 负载，包含 TokenVersion 以支持修改密码/登出后立即吊销历史令牌。
 type Claims struct {
 	UserID       string `json:"uid"`
 	Username     string `json:"username"`
@@ -45,6 +76,7 @@ type UserStore interface {
 	GetUserByUsername(ctx context.Context, username string) (*User, error)
 	GetUserByID(ctx context.Context, id string) (*User, error)
 	UpdateUserPassword(ctx context.Context, userID, passwordHash string) error
+	BumpUserTokenVersion(ctx context.Context, userID string) error
 }
 
 type sseTicket struct {
@@ -52,7 +84,7 @@ type sseTicket struct {
 	expiresAt time.Time
 }
 
-// Service 管理登录签发、令牌校验与修改密码。
+// Service 管理登录签发、令牌校验、登出吊销与修改密码。
 type Service struct {
 	users      UserStore
 	jwtSecret  string
@@ -128,7 +160,7 @@ func (s *Service) ParseToken(tokenStr string) (*Claims, error) {
 	return nil, errors.New("invalid token")
 }
 
-// Authenticate 解析 JWT 并校验服务端 TokenVersion，确保密码修改后旧令牌立即失效。
+// Authenticate 解析 JWT 并校验服务端 TokenVersion，确保密码修改/登出后旧令牌立即失效。
 func (s *Service) Authenticate(ctx context.Context, tokenStr string) (*Claims, error) {
 	claims, err := s.ParseToken(tokenStr)
 	if err != nil {
@@ -155,16 +187,42 @@ func (s *Service) Authenticate(ctx context.Context, tokenStr string) (*Claims, e
 	return claims, nil
 }
 
+// Logout 在服务端递增用户的 TokenVersion 并清理其尚未消费的 SSE 票据，实现立即吊销。
+func (s *Service) Logout(ctx context.Context, userID string) error {
+	if s.users == nil {
+		return errors.New("user store unavailable")
+	}
+	if userID == "" {
+		return errors.New("user id required")
+	}
+	if err := s.users.BumpUserTokenVersion(ctx, userID); err != nil {
+		return err
+	}
+	s.RevokeUserSSETickets(userID)
+	return nil
+}
+
+// RevokeUserSSETickets 清除指定用户所有未消费的 SSE 一次性票据。
+func (s *Service) RevokeUserSSETickets(userID string) {
+	if userID == "" {
+		return
+	}
+	s.ticketMu.Lock()
+	for id, entry := range s.tickets {
+		if entry.claims != nil && entry.claims.UserID == userID {
+			delete(s.tickets, id)
+		}
+	}
+	s.ticketMu.Unlock()
+}
+
 // ChangePassword 校验密码强度与旧密码，更新哈希并递增 TokenVersion 使旧令牌失效。
 func (s *Service) ChangePassword(ctx context.Context, userID, oldPassword, newPassword string) error {
 	if s.users == nil {
 		return errors.New("user store unavailable")
 	}
-	if len(newPassword) < minPasswordLength {
-		return fmt.Errorf("new password must be at least %d characters", minPasswordLength)
-	}
-	if s.production && newPassword == "admin123" {
-		return errors.New("default password is not allowed in production mode")
+	if err := ValidatePassword(newPassword, s.production); err != nil {
+		return fmt.Errorf("new %w", err)
 	}
 	if oldPassword == newPassword {
 		return errors.New("new password must differ from old password")
@@ -176,15 +234,31 @@ func (s *Service) ChangePassword(ctx context.Context, userID, oldPassword, newPa
 	if err := bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(oldPassword)); err != nil {
 		return errors.New("invalid old password")
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
+	hash, err := HashPassword(newPassword)
 	if err != nil {
 		return err
 	}
-	return s.users.UpdateUserPassword(ctx, userID, string(hash))
+	if err := s.users.UpdateUserPassword(ctx, userID, hash); err != nil {
+		return err
+	}
+	s.RevokeUserSSETickets(userID)
+	return nil
 }
 
 // IssueSSETicket 生成短时效一次性 SSE 票据，避免把长效 JWT 暴露在 URL 查询参数中。
 func (s *Service) IssueSSETicket(claims *Claims) (string, error) {
+	return s.issueSSETicket(claims, maxSSETickets, true)
+}
+
+// IssueSSETicketWithLimit 生成短时效一次性 SSE 票据，达到 maxPending 上限时直接返回 ErrTooManySSETickets。
+func (s *Service) IssueSSETicketWithLimit(claims *Claims, maxPending int) (string, error) {
+	if maxPending <= 0 {
+		maxPending = maxSSETickets
+	}
+	return s.issueSSETicket(claims, maxPending, false)
+}
+
+func (s *Service) issueSSETicket(claims *Claims, limit int, evictOldest bool) (string, error) {
 	if claims == nil {
 		return "", errors.New("claims required")
 	}
@@ -202,7 +276,10 @@ func (s *Service) IssueSSETicket(claims *Claims) (string, error) {
 			delete(s.tickets, id)
 		}
 	}
-	if len(s.tickets) >= maxSSETickets {
+	if len(s.tickets) >= limit {
+		if !evictOldest {
+			return "", ErrTooManySSETickets
+		}
 		var oldestID string
 		var oldestExp time.Time
 		for id, entry := range s.tickets {

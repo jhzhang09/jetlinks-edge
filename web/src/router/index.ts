@@ -27,7 +27,8 @@ const router = createRouter({
         { path: 'monitor', name: 'monitor', component: () => import('@/views/MonitorView.vue') },
         { path: 'templates', name: 'templates', component: () => import('@/views/TemplatesView.vue') },
         { path: 'rules', name: 'rules', component: () => import('@/views/RulesView.vue') },
-        { path: 'audit', name: 'audit', component: () => import('@/views/AuditView.vue') }
+        { path: 'users', name: 'users', component: () => import('@/views/UsersView.vue'), meta: { requiresAdmin: true } },
+        { path: 'audit', name: 'audit', component: () => import('@/views/AuditView.vue'), meta: { requiresAdmin: true } }
       ]
     }
   ]
@@ -39,6 +40,9 @@ router.beforeEach((to) => {
     return { name: 'login', query: { redirect: to.fullPath } }
   }
   if (to.name === 'login' && auth.isLoggedIn) {
+    return { name: 'dashboard' }
+  }
+  if (to.meta.requiresAdmin && auth.user && !auth.isAdmin) {
     return { name: 'dashboard' }
   }
 })

@@ -365,3 +365,76 @@ func TestDiskQueueSummaryClearAndQueuedNorthFlush(t *testing.T) {
 		t.Fatalf("ClearQueue got (%d, %v), depth=%d", cleared, err, dq.Depth())
 	}
 }
+
+func TestDiskQueueLargePrefixEvictionAndStatsParity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "large-evict.db")
+	// Use a cap large enough for 1200 tiny rows, then force evicting >1000 rows in one enqueue.
+	const tinyCount = 1200
+	tiny := NorthMessage{GroupID: "g", Type: "p"}
+	qProbe, err := OpenDiskQueue(filepath.Join(t.TempDir(), "probe.db"), 1024*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = qProbe.Enqueue(tiny)
+	tinySize := qProbe.Bytes()
+	_ = qProbe.Close()
+
+	capBytes := tinySize*tinyCount + 10
+	q, err := OpenDiskQueue(path, capBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = q.Close() }()
+
+	for i := 0; i < tinyCount; i++ {
+		if err := q.Enqueue(tiny); err != nil {
+			t.Fatalf("enqueue %d failed: %v", i, err)
+		}
+	}
+
+	assertParity := func(step string) {
+		t.Helper()
+		gotDepth, gotBytes := q.Stats()
+		var sqlDepth, sqlBytes int64
+		if err := q.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM queued_messages`).Scan(&sqlDepth, &sqlBytes); err != nil {
+			t.Fatal(err)
+		}
+		if gotDepth != sqlDepth || gotBytes != sqlBytes {
+			t.Fatalf("%s: stats mismatch mem=(%d,%d) sql=(%d,%d)", step, gotDepth, gotBytes, sqlDepth, sqlBytes)
+		}
+	}
+	assertParity("after fill")
+
+	// Enqueue a big payload that forces evicting >1000 tiny messages at once.
+	bigPayload := make([]byte, int(tinySize*1100))
+	for i := range bigPayload {
+		bigPayload[i] = 'a'
+	}
+	big := NorthMessage{GroupID: "big", Type: "p", Payload: map[string]interface{}{"blob": string(bigPayload)}}
+	if err := q.Enqueue(big); err != nil {
+		t.Fatalf("big enqueue failed: %v", err)
+	}
+	assertParity("after big eviction")
+
+	batch, err := q.PeekBatch(200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := make([]int64, 0, len(batch)*2)
+	for _, r := range batch {
+		ids = append(ids, r.ID, r.ID) // duplicate IDs should not double-subtract
+	}
+	if err := q.Ack(ids); err != nil {
+		t.Fatal(err)
+	}
+	assertParity("after duplicate ack")
+	if err := q.Ack([]int64{999999, 999998}); err != nil {
+		t.Fatal(err)
+	}
+	assertParity("after nonexistent ack")
+
+	if _, err := q.Clear(); err != nil {
+		t.Fatal(err)
+	}
+	assertParity("after clear")
+}
