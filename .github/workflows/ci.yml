@@ -17,21 +17,21 @@ jobs:
     # 构建产物，typecheck 阶段要求 web/dist 必须存在。
     needs: build-frontend
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: web-dist
           path: web/dist
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
 
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v9.2.1
+        uses: golangci/golangci-lint-action@v10.0.0
         with:
-          version: v2.12.2
+          version: v2.16.0
 
   test:
     name: Test
@@ -40,14 +40,14 @@ jobs:
     # 包，它们 import web.DistFS，go test 阶段也要 typecheck web/embed.go。
     needs: [build-frontend, lint]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: web-dist
           path: web/dist
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
 
@@ -67,9 +67,9 @@ jobs:
       run:
         working-directory: web
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version-file: web/package.json
           cache: npm
@@ -82,7 +82,7 @@ jobs:
         run: npm run build
 
       # 把 web/dist 上传为 artifact，让 lint 与 test 下载复用。
-      # 关键：lint/test 各自独立的 runner 上 actions/checkout@v6 默认
+      # 关键：lint/test 各自独立的 runner 上 actions/checkout@v7 默认
       # clean: true，会删除整个 workspace，所以单纯 needs: build-frontend
       # 是不够的——必须用 artifact 跨 job 传递文件。
       - name: Upload dist
@@ -96,7 +96,7 @@ jobs:
     name: Packaging & Scripts
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Validate shell scripts
         run: |
@@ -115,14 +115,14 @@ jobs:
             packaging/config.yaml
           docker compose config -q
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
 
       - name: Smoke-test nfpm .deb and .rpm packaging
         run: |
           set -euo pipefail
-          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.1
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
           STAGE=$(mktemp -d)
           trap 'rm -rf "$STAGE"' EXIT
           mkdir -p "${STAGE}/bundle/bin" "${STAGE}/bundle/plugins"

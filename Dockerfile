@@ -37,7 +37,7 @@ RUN ARCH="${TARGETARCH:-$(go env GOARCH)}" && \
     done
 
 # ---- 阶段 3：运行时镜像 ----
-FROM alpine:3.20
+FROM alpine:3.25
 RUN apk add --no-cache ca-certificates tzdata
 WORKDIR /app
 RUN addgroup -g 10001 -S jetlinks && adduser -u 10001 -S -G jetlinks -h /app jetlinks
