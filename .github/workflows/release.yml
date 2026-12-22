@@ -91,10 +91,10 @@ jobs:
             tar -xzf "deployments/edge-bundle-linux-${ARCH}.tar.gz" -C "$STAGE"
             BUNDLE_DIR="${STAGE}/edge-bundle-linux-${ARCH}"
             chmod 0644 "${BUNDLE_DIR}/plugins/"*.json "${BUNDLE_DIR}/plugins/"*.md 2>/dev/null || true
-            NFPM_VERSION="${VER}" NFPM_ARCH="${ARCH}" BUNDLE_DIR="${BUNDLE_DIR}" \
-              nfpm package -f packaging/nfpm.yaml -p deb -t "deployments/jetlinks-edge_${VER}_${ARCH}.deb"
-            NFPM_VERSION="${VER}" NFPM_ARCH="${ARCH}" BUNDLE_DIR="${BUNDLE_DIR}" \
-              nfpm package -f packaging/nfpm.yaml -p rpm -t "deployments/jetlinks-edge_${VER}_${ARCH}.rpm"
+            sed -e "s|\${NFPM_VERSION}|${VER}|g" -e "s|\${NFPM_ARCH}|${ARCH}|g" -e "s|\${BUNDLE_DIR}|${BUNDLE_DIR}|g" \
+              packaging/nfpm.yaml > "${STAGE}/nfpm-${ARCH}.yaml"
+            nfpm package -f "${STAGE}/nfpm-${ARCH}.yaml" -p deb -t "deployments/jetlinks-edge_${VER}_${ARCH}.deb"
+            nfpm package -f "${STAGE}/nfpm-${ARCH}.yaml" -p rpm -t "deployments/jetlinks-edge_${VER}_${ARCH}.rpm"
           done
 
       - name: Generate checksums

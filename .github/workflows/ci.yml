@@ -128,10 +128,13 @@ jobs:
           mkdir -p "${STAGE}/bundle/bin" "${STAGE}/bundle/plugins"
           printf '#!/bin/sh\necho smoke\n' > "${STAGE}/bundle/bin/jetlinks-edge"
           chmod 0755 "${STAGE}/bundle/bin/jetlinks-edge"
+          printf '#!/bin/sh\necho plugin\n' > "${STAGE}/bundle/plugins/south-smoke"
+          chmod 0755 "${STAGE}/bundle/plugins/south-smoke"
           printf '{}\n' > "${STAGE}/bundle/plugins/smoke.json"
           chmod 0644 "${STAGE}/bundle/plugins/smoke.json"
-          NFPM_VERSION=0.0.1 NFPM_ARCH=amd64 BUNDLE_DIR="${STAGE}/bundle" \
-            nfpm package -f packaging/nfpm.yaml -p deb -t "${STAGE}/jetlinks-edge.deb"
-          NFPM_VERSION=0.0.1 NFPM_ARCH=amd64 BUNDLE_DIR="${STAGE}/bundle" \
-            nfpm package -f packaging/nfpm.yaml -p rpm -t "${STAGE}/jetlinks-edge.rpm"
+          sed -e "s|\${NFPM_VERSION}|0.0.1|g" -e "s|\${NFPM_ARCH}|amd64|g" -e "s|\${BUNDLE_DIR}|${STAGE}/bundle|g" \
+            packaging/nfpm.yaml > "${STAGE}/nfpm.yaml"
+          nfpm package -f "${STAGE}/nfpm.yaml" -p deb -t "${STAGE}/jetlinks-edge.deb"
+          nfpm package -f "${STAGE}/nfpm.yaml" -p rpm -t "${STAGE}/jetlinks-edge.rpm"
+          dpkg-deb -c "${STAGE}/jetlinks-edge.deb"
           ls -lh "${STAGE}/jetlinks-edge.deb" "${STAGE}/jetlinks-edge.rpm"

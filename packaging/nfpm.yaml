@@ -21,8 +21,6 @@ contents:
 
   - src: ${BUNDLE_DIR}/plugins/
     dst: /opt/jetlinks-edge/plugins/
-    file_info:
-      mode: 0755
 
   - src: packaging/jetlinks-edge.service
     dst: /lib/systemd/system/jetlinks-edge.service
