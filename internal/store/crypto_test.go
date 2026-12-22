@@ -195,3 +195,120 @@ func TestAtRestEncryptionReadsLegacyPlaintext(t *testing.T) {
 		t.Fatalf("expected re-saved legacy row to be encrypted, got %q", raw)
 	}
 }
+
+func TestRekeyPlaintextRotateAndDecrypt(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "rekey.db")
+	ctx := context.Background()
+	const (
+		keyA = "first-master-encryption-key-1"
+		keyB = "second-master-encryption-key-2"
+	)
+
+	// Start with plaintext database.
+	stPlain, err := New(config.StorageConfig{Driver: "sqlite", DSN: dbPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stPlain.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := stPlain.CreateConnection(ctx, &core.Connection{
+		ID: "c1", Name: "C1", Driver: "opcua", Config: map[string]interface{}{"password": "conn-password"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := stPlain.CreateNorthApp(ctx, &core.NorthApp{
+		ID: "n1", Name: "N1", Type: "mqtt", Config: map[string]interface{}{"password": "north-password"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := stPlain.CreateGroup(ctx, &core.Group{
+		ID: "g1", Name: "G1", ConnectionID: "c1", IntervalMs: 1000,
+		Config: map[string]interface{}{"token": "group-token"},
+		Device: core.DeviceConfig{ProductID: "p", DeviceID: "d", SecureKey: "dev-secret"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Short key rejected without mutating DB.
+	if _, err := stPlain.Rekey(ctx, "short"); err == nil {
+		t.Fatal("expected short key error")
+	}
+
+	// Plaintext -> keyA.
+	res, err := stPlain.Rekey(ctx, keyA)
+	if err != nil {
+		t.Fatalf("rekey plaintext -> keyA failed: %v", err)
+	}
+	if res.Connections != 1 || res.NorthApps != 1 || res.Groups != 1 {
+		t.Fatalf("unexpected rekey counts: %+v", res)
+	}
+	var rawConn, rawApp, rawGrp, rawKey string
+	_ = stPlain.DB().Raw("SELECT config FROM connections WHERE id = 'c1'").Scan(&rawConn).Error
+	_ = stPlain.DB().Raw("SELECT config FROM north_apps WHERE id = 'n1'").Scan(&rawApp).Error
+	_ = stPlain.DB().Raw("SELECT config FROM groups WHERE id = 'g1'").Scan(&rawGrp).Error
+	_ = stPlain.DB().Raw("SELECT device_secure_key FROM groups WHERE id = 'g1'").Scan(&rawKey).Error
+	for label, val := range map[string]string{"conn": rawConn, "app": rawApp, "grp": rawGrp, "key": rawKey} {
+		if !strings.HasPrefix(val, encryptedPrefix) {
+			t.Fatalf("expected %s to be encrypted after rekey to keyA, got %q", label, val)
+		}
+	}
+	_ = stPlain.Close()
+
+	// keyA -> keyB.
+	stA, err := New(config.StorageConfig{Driver: "sqlite", DSN: dbPath, EncryptionKey: keyA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stA.Rekey(ctx, keyB); err != nil {
+		t.Fatalf("rekey keyA -> keyB failed: %v", err)
+	}
+	_ = stA.Close()
+
+	// Old keyA must fail to decrypt.
+	stOld, err := New(config.StorageConfig{Driver: "sqlite", DSN: dbPath, EncryptionKey: keyA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stOld.GetConnection(ctx, "c1"); err == nil {
+		t.Fatal("expected old keyA to fail decryption after rotation")
+	}
+	_ = stOld.Close()
+
+	// New keyB succeeds and decrypts back to plaintext.
+	stB, err := New(config.StorageConfig{Driver: "sqlite", DSN: dbPath, EncryptionKey: keyB})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := stB.GetConnection(ctx, "c1")
+	if err != nil || c.Config["password"] != "conn-password" {
+		t.Fatalf("keyB read connection failed: %+v err=%v", c, err)
+	}
+	a, err := stB.GetNorthApp(ctx, "n1")
+	if err != nil || a.Config["password"] != "north-password" {
+		t.Fatalf("keyB read north app failed: %+v err=%v", a, err)
+	}
+	g, err := stB.GetGroup(ctx, "g1")
+	if err != nil || g.Config["token"] != "group-token" || g.Device.SecureKey != "dev-secret" {
+		t.Fatalf("keyB read group failed: %+v err=%v", g, err)
+	}
+	if _, err := stB.Rekey(ctx, ""); err != nil {
+		t.Fatalf("rekey keyB -> plaintext failed: %v", err)
+	}
+	_ = stB.DB().Raw("SELECT config FROM connections WHERE id = 'c1'").Scan(&rawConn).Error
+	_ = stB.DB().Raw("SELECT device_secure_key FROM groups WHERE id = 'g1'").Scan(&rawKey).Error
+	if strings.HasPrefix(rawConn, encryptedPrefix) || strings.HasPrefix(rawKey, encryptedPrefix) {
+		t.Fatalf("expected plaintext after decrypt rekey, got conn=%q key=%q", rawConn, rawKey)
+	}
+	_ = stB.Close()
+
+	stDecrypted, err := New(config.StorageConfig{Driver: "sqlite", DSN: dbPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stDecrypted.Close() }()
+	g2, err := stDecrypted.GetGroup(ctx, "g1")
+	if err != nil || g2.Device.SecureKey != "dev-secret" {
+		t.Fatalf("failed reading decrypted group without key: %+v err=%v", g2, err)
+	}
+}

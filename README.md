@@ -194,6 +194,7 @@ sudo systemctl status  jetlinks-edge              # 检查服务状态
 sudo systemctl restart jetlinks-edge              # 重启服务
 journalctl -u jetlinks-edge -f                    # 实时查看日志
 jetlinks-edge restore -c /opt/jetlinks-edge/config.yaml <backup.db>  # 离线恢复 SQLite 快照
+JETLINKS_EDGE_NEW_ENCRYPTION_KEY=<new-key> jetlinks-edge rekey -c /opt/jetlinks-edge/config.yaml  # 离线轮换/启用配置加密密钥
 sudo /opt/jetlinks-edge/scripts/uninstall.sh --keep-data             # 卸载并保留数据与配置
 ```
 

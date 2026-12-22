@@ -4,12 +4,14 @@ import { useRouter } from 'vue-router'
 import { NButton, NSelect, NSpace, useMessage } from 'naive-ui'
 import { useOperations } from '@/composables/useOperations'
 import { useI18n } from '@/i18n'
+import { useAuthStore } from '@/stores/auth'
 import OpsTrendChart from '@/components/OpsTrendChart.vue'
 import { formatGoDateTime } from '@/utils/time'
 import { apiErrorMessage } from '@/utils/error'
 import { listAlarms, ackAlarm, resolveAlarm, openValueStream, type AlarmRecord } from '@/api'
 
 const { t } = useI18n()
+const auth = useAuthStore()
 const router = useRouter()
 const message = useMessage()
 const { data, error, recover, refresh, history } = useOperations()
@@ -122,7 +124,7 @@ watch([statusFilter, severity, sourceFilter], () => {
 
 const alarms = computed(() => persistentAlarms.value)
 const selected = computed(() => persistentAlarms.value.find(item => item.id === selectedId.value) || persistentAlarms.value[0])
-const canRecover = computed(() => !!selected.value && ['group', 'tag', 'north', 'connection'].includes(selected.value.sourceType))
+const canRecover = computed(() => auth.isAdmin && !!selected.value && ['group', 'tag', 'north', 'connection'].includes(selected.value.sourceType))
 
 function targetRoute(rec?: AlarmRecord) {
   if (!rec) return '/topology'
@@ -297,7 +299,7 @@ function statusLabel(st: string) {
                 <h2>{{ selected.sourceName }} — {{ selected.message }}</h2>
                 <p>{{ selected.sourceType }} / {{ selected.sourceId }}<span v-if="selected.ruleId"> · {{ t('alarms.col_rule_id') }}: {{ selected.ruleId }}</span></p>
               </div>
-              <n-space size="small">
+              <n-space v-if="auth.isAdmin" size="small">
                 <n-button size="small" type="warning" :loading="acting" :disabled="selected.status !== 'active'" @click="onAck">{{ t('alarms.ack') }}</n-button>
                 <n-button size="small" type="primary" :loading="acting" :disabled="selected.status === 'resolved'" @click="onResolve">{{ t('alarms.resolve') }}</n-button>
               </n-space>
@@ -344,7 +346,7 @@ function statusLabel(st: string) {
         <h1>{{ t('alarms.details_diagnosis') }}</h1>
         <section><h2>{{ t('alarms.rca') }}</h2><p v-if="selected">{{ t('alarms.evidence_desc').replace('{msg}', selected.message) }}</p><ul><li v-for="item in suggestions" :key="item">{{ item }}</li></ul></section>
         <section><h2>{{ t('alarms.recommend') }}</h2><ol><li v-for="(item, index) in suggestions" :key="item"><b>{{ index + 1 }}</b>{{ item }}</li></ol></section>
-        <section class="quick-actions"><h2>{{ t('alarms.quick_ops') }}</h2><button :disabled="!canRecover || recovering" @click="retry">{{ recovering ? t('alarms.rechecking') : t('alarms.recheck') }}</button><button :disabled="!selected" @click="selected && router.push(targetRoute(selected))">{{ t('alarms.open_detail') }}</button><button @click="router.push('/topology')">{{ t('alarms.view_topo') }}</button></section>
+        <section class="quick-actions"><h2>{{ t('alarms.quick_ops') }}</h2><button v-if="auth.isAdmin" :disabled="!canRecover || recovering" @click="retry">{{ recovering ? t('alarms.rechecking') : t('alarms.recheck') }}</button><button :disabled="!selected" @click="selected && router.push(targetRoute(selected))">{{ t('alarms.open_detail') }}</button><button @click="router.push('/topology')">{{ t('alarms.view_topo') }}</button></section>
         <section>
           <h2>{{ t('alarms.records') }}</h2>
           <textarea v-model="noteText" :disabled="!selected" :placeholder="t('alarms.record_placeholder')"></textarea>

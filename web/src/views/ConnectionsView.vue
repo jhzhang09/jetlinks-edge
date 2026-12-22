@@ -21,11 +21,13 @@ import {
   type BrowseNode
 } from '@/api'
 import { useI18n } from '@/i18n'
+import { useAuthStore } from '@/stores/auth'
 import { useOperations } from '@/composables/useOperations'
 import { apiErrorMessage } from '@/utils/error'
 import DynamicConfigForm from '@/components/DynamicConfigForm.vue'
 
 const { t } = useI18n()
+const auth = useAuthStore()
 const route = useRoute()
 const router = useRouter()
 const msg = useMessage()
@@ -360,19 +362,23 @@ const cols = computed<DataTableColumns<Connection>>(() => [
     width: 390,
     render: (c: Connection) => {
       const canBrowse = hasCapability(c.driver, 'browse')
-      return h(NSpace, { size: 6, wrap: false }, () => [
-        h(NButton, { class: 'ops-mini-button', size: 'small', type: 'primary', onClick: () => onTestRow(c) }, () => t('conn.test')),
-        h(NButton, { class: 'ops-mini-button', size: 'small', onClick: () => openEdit(c.id) }, () => t('devices.action_edit')),
-        h(NButton, { class: 'ops-mini-button', size: 'small', type: 'info', onClick: () => openTrace(c) }, () => t('conn.trace')),
-        h(NButton, {
-          class: 'ops-mini-button',
-          size: 'small',
-          disabled: !canBrowse,
-          title: canBrowse ? t('conn.browse') : t('conn.browse_unsupported'),
-          onClick: () => openBrowseConn(c)
-        }, () => t('conn.browse')),
-        h(NButton, { class: 'ops-mini-button', size: 'small', type: 'error', onClick: () => onDelete(c) }, () => t('devices.action_del'))
-      ])
+      const buttons = []
+      if (auth.isAdmin) {
+        buttons.push(h(NButton, { class: 'ops-mini-button', size: 'small', type: 'primary', onClick: () => onTestRow(c) }, () => t('conn.test')))
+        buttons.push(h(NButton, { class: 'ops-mini-button', size: 'small', onClick: () => openEdit(c.id) }, () => t('devices.action_edit')))
+      }
+      buttons.push(h(NButton, { class: 'ops-mini-button', size: 'small', type: 'info', onClick: () => openTrace(c) }, () => t('conn.trace')))
+      buttons.push(h(NButton, {
+        class: 'ops-mini-button',
+        size: 'small',
+        disabled: !canBrowse,
+        title: canBrowse ? t('conn.browse') : t('conn.browse_unsupported'),
+        onClick: () => openBrowseConn(c)
+      }, () => t('conn.browse')))
+      if (auth.isAdmin) {
+        buttons.push(h(NButton, { class: 'ops-mini-button', size: 'small', type: 'error', onClick: () => onDelete(c) }, () => t('devices.action_del')))
+      }
+      return h(NSpace, { size: 6, wrap: false }, () => buttons)
     }
   }
 ])
@@ -386,7 +392,7 @@ const cols = computed<DataTableColumns<Connection>>(() => [
         <p class="ops-subtitle">{{ t('conn.subtitle') }}</p>
       </div>
       <div class="ops-actions">
-        <button class="ops-button primary" @click="openCreate">{{ t('conn.register') }}</button>
+        <button v-if="auth.isAdmin" class="ops-button primary" @click="openCreate">{{ t('conn.register') }}</button>
         <button class="ops-button" @click="refresh">{{ t('devices.refresh') }}</button>
       </div>
     </div>
@@ -443,11 +449,11 @@ const cols = computed<DataTableColumns<Connection>>(() => [
     <n-modal :show="showTrace" class="ops-dialog ops-dialog-wide" preset="dialog" :title="`${t('conn.trace_title')}: ${traceConn?.name || ''}`" @update:show="(v: boolean) => { if (!v) closeTrace() }">
       <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; flex-wrap: wrap;">
         <n-space size="small">
-          <n-button size="small" :type="traceState?.enabled ? 'warning' : 'primary'" :loading="traceLoading" @click="onToggleTrace">
+          <n-button v-if="auth.isAdmin" size="small" :type="traceState?.enabled ? 'warning' : 'primary'" :loading="traceLoading" @click="onToggleTrace">
             {{ t(traceState?.enabled ? 'conn.trace_disable' : 'conn.trace_enable') }}
           </n-button>
           <n-button size="small" @click="fetchTrace">{{ t('conn.trace_refresh') }}</n-button>
-          <n-button size="small" type="error" @click="onClearTrace">{{ t('conn.trace_clear') }}</n-button>
+          <n-button v-if="auth.isAdmin" size="small" type="error" @click="onClearTrace">{{ t('conn.trace_clear') }}</n-button>
         </n-space>
         <span class="ops-mono" style="font-size: 12px; color: var(--muted);">
           {{ traceState?.frames?.length || 0 }} / {{ traceState?.capacity || 200 }}

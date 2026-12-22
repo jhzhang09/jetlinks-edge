@@ -24,10 +24,12 @@ import {
   type DeviceTemplate
 } from '@/api'
 import { useI18n } from '@/i18n'
+import { useAuthStore } from '@/stores/auth'
 import { apiErrorMessage } from '@/utils/error'
 import DynamicConfigForm from '@/components/DynamicConfigForm.vue'
 
 const { t } = useI18n()
+const auth = useAuthStore()
 const router = useRouter()
 const msg = useMessage()
 const dialog = useDialog()
@@ -514,12 +516,17 @@ const cols = computed<DataTableColumns<Group>>(() => [
     title: t('devices.col_actions'),
     key: 'action',
     width: 260,
-    render: (g: Group) => h(NSpace, { size: 5, wrap: false }, () => [
-      h(NButton, { class: 'ops-mini-button', size: 'small', type: 'info', onClick: () => router.push(`/groups/${g.id}`) }, () => t('devices.action_tags')),
-      h(NButton, { class: 'ops-mini-button', size: 'small', onClick: () => openEdit(g.id) }, () => t('devices.action_edit')),
-      h(NButton, { class: 'ops-mini-button', size: 'small', type: 'warning', onClick: () => onReload(g.id) }, () => t('devices.action_reload')),
-      h(NButton, { class: 'ops-mini-button', size: 'small', type: 'error', onClick: () => onDelete(g) }, () => t('devices.action_del'))
-    ])
+    render: (g: Group) => {
+      const buttons = [
+        h(NButton, { class: 'ops-mini-button', size: 'small', type: 'info', onClick: () => router.push(`/groups/${g.id}`) }, () => t('devices.action_tags'))
+      ]
+      if (auth.isAdmin) {
+        buttons.push(h(NButton, { class: 'ops-mini-button', size: 'small', onClick: () => openEdit(g.id) }, () => t('devices.action_edit')))
+        buttons.push(h(NButton, { class: 'ops-mini-button', size: 'small', type: 'warning', onClick: () => onReload(g.id) }, () => t('devices.action_reload')))
+        buttons.push(h(NButton, { class: 'ops-mini-button', size: 'small', type: 'error', onClick: () => onDelete(g) }, () => t('devices.action_del')))
+      }
+      return h(NSpace, { size: 5, wrap: false }, () => buttons)
+    }
   }
 ])
 </script>
@@ -532,8 +539,8 @@ const cols = computed<DataTableColumns<Group>>(() => [
         <p class="ops-subtitle">{{ t('devices.subtitle') }}</p>
       </div>
       <div class="ops-actions">
-        <button class="ops-button primary" @click="openCreate">{{ t('devices.register') }}</button>
-        <button class="ops-button" @click="openFromTemplate">{{ t('groups.from_template') }}</button>
+        <button v-if="auth.isAdmin" class="ops-button primary" @click="openCreate">{{ t('devices.register') }}</button>
+        <button v-if="auth.isAdmin" class="ops-button" @click="openFromTemplate">{{ t('groups.from_template') }}</button>
         <button class="ops-button" @click="refresh">{{ t('devices.refresh') }}</button>
         <button class="ops-button" @click="router.push('/northbound')">{{ t('devices.gw_config') }}</button>
       </div>

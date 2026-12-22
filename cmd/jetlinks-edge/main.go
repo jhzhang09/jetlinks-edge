@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -46,6 +47,13 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "restore" {
 		if err := runRestoreCLI(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "restore failed: %v\n", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	if len(os.Args) > 1 && os.Args[1] == "rekey" {
+		if err := runRekeyCLI(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "rekey failed: %v\n", err)
 			os.Exit(1)
 		}
 		os.Exit(0)
@@ -253,6 +261,52 @@ func runRestoreCLI(args []string) error {
 	fmt.Printf("Restored %s -> %s\n", backupPath, cfg.Storage.DSN)
 	if preCopy != "" {
 		fmt.Printf("Pre-restore safety copy saved to %s\n", preCopy)
+	}
+	return nil
+}
+
+func runRekeyCLI(args []string) error {
+	fs := flag.NewFlagSet("rekey", flag.ContinueOnError)
+	cfgFile := fs.String("c", "config.yaml", "配置文件路径")
+	newKey := fs.String("new-key", os.Getenv("JETLINKS_EDGE_NEW_ENCRYPTION_KEY"), "新加密主密钥（至少 16 字符；也可通过 JETLINKS_EDGE_NEW_ENCRYPTION_KEY 传入）")
+	decrypt := fs.Bool("decrypt", false, "将密文配置字段解密回明文（与 -new-key 互斥）")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("usage: jetlinks-edge rekey [-c config.yaml] (-new-key <key> | JETLINKS_EDGE_NEW_ENCRYPTION_KEY=<key> | -decrypt)")
+	}
+	trimmedNew := strings.TrimSpace(*newKey)
+	if *decrypt && trimmedNew != "" {
+		return errors.New("-decrypt and -new-key cannot be used together")
+	}
+	if !*decrypt && trimmedNew == "" {
+		return errors.New("usage: jetlinks-edge rekey [-c config.yaml] (-new-key <key> | JETLINKS_EDGE_NEW_ENCRYPTION_KEY=<key> | -decrypt)")
+	}
+	targetKey := *newKey
+	if *decrypt {
+		targetKey = ""
+	}
+
+	cfg, err := config.Load(*cfgFile)
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+	st, err := store.New(cfg.Storage)
+	if err != nil {
+		return fmt.Errorf("open store: %w", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	res, err := st.Rekey(context.Background(), targetKey)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Rekey complete: connections=%d northApps=%d groups=%d\n", res.Connections, res.NorthApps, res.Groups)
+	if *decrypt {
+		fmt.Println("Reminder: clear storage.encryption_key (or JETLINKS_EDGE_STORAGE_ENCRYPTION_KEY) before starting the service.")
+	} else {
+		fmt.Println("Reminder: update storage.encryption_key (or JETLINKS_EDGE_STORAGE_ENCRYPTION_KEY) to the new key before starting the service.")
 	}
 	return nil
 }

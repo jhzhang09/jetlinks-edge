@@ -14,6 +14,7 @@ import {
   type SampleBatchValue
 } from '@/api'
 import { useI18n } from '@/i18n'
+import { useAuthStore } from '@/stores/auth'
 import { formatGoTime } from '@/utils/time'
 import { apiErrorMessage } from '@/utils/error'
 import TagWriteModal, { type WritableTagTarget } from '@/components/TagWriteModal.vue'
@@ -40,6 +41,7 @@ interface MonitorRow {
 }
 
 const { t } = useI18n()
+const auth = useAuthStore()
 const router = useRouter()
 const msg = useMessage()
 
@@ -329,15 +331,15 @@ const columns = computed<DataTableColumns<MonitorRow>>(() => [
     width: 110,
     render: r => h('code', { class: 'ops-mono', style: 'font-size: 11px; color: var(--muted);' }, formatGoTime(r.time))
   },
-  {
+  ...(auth.isAdmin ? [{
     title: t('dash.col_actions'),
     key: 'action',
     width: 120,
-    render: r => {
+    render: (r: MonitorRow) => {
       if (r.access !== 'rw' && r.access !== 'wo') return h('span', { style: 'color: var(--dim); font-size: 12px;' }, t('write.readonly'))
       return h(NButton, { class: 'ops-mini-button', size: 'small', type: 'warning', onClick: () => openWriteModal(r) }, () => t('monitor.write'))
     }
-  }
+  }] : [])
 ])
 </script>
 

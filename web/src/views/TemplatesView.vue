@@ -28,9 +28,11 @@ import {
   type Connection
 } from '@/api'
 import { useI18n } from '@/i18n'
+import { useAuthStore } from '@/stores/auth'
 import { apiErrorMessage } from '@/utils/error'
 
 const { t } = useI18n()
+const auth = useAuthStore()
 const msg = useMessage()
 const dialog = useDialog()
 
@@ -316,16 +318,16 @@ const columns = computed<DataTableColumns<DeviceTemplate>>(() => [
   { title: t('tpl.driver'), key: 'driver', width: 130, render: r => h('span', { class: 'ops-tag cyan' }, r.driver) },
   { title: t('tpl.tags_count'), key: 'tags', width: 100, render: r => h('code', { class: 'ops-mono' }, String(r.tags?.length || 0)) },
   { title: t('tpl.desc'), key: 'description', minWidth: 180, ellipsis: { tooltip: true } },
-  {
+  ...(auth.isAdmin ? [{
     title: t('dash.col_actions'),
     key: 'action',
     width: 260,
-    render: r => h(NSpace, { size: 6, wrap: false }, () => [
+    render: (r: DeviceTemplate) => h(NSpace, { size: 6, wrap: false }, () => [
       h(NButton, { class: 'ops-mini-button', size: 'small', type: 'primary', onClick: () => openApply(r) }, () => t('tpl.apply')),
       h(NButton, { class: 'ops-mini-button', size: 'small', onClick: () => openEdit(r) }, () => t('devices.action_edit')),
       h(NButton, { class: 'ops-mini-button', size: 'small', type: 'error', onClick: () => onDeleteTemplate(r) }, () => t('tpl.delete'))
     ])
-  }
+  }] : [])
 ])
 </script>
 
@@ -337,7 +339,7 @@ const columns = computed<DataTableColumns<DeviceTemplate>>(() => [
         <p class="ops-subtitle">{{ t('tpl.subtitle') }}</p>
       </div>
       <div class="ops-actions">
-        <button class="ops-button primary" @click="openCreate">{{ t('tpl.create') }}</button>
+        <button v-if="auth.isAdmin" class="ops-button primary" @click="openCreate">{{ t('tpl.create') }}</button>
         <button class="ops-button" @click="refresh">{{ t('devices.refresh') }}</button>
       </div>
     </div>

@@ -32,6 +32,7 @@ import {
   type HistoryQuery
 } from '@/api'
 import { useI18n } from '@/i18n'
+import { useAuthStore } from '@/stores/auth'
 import { formatGoDateTime, formatGoTime } from '@/utils/time'
 import { apiErrorMessage } from '@/utils/error'
 import DynamicConfigForm from '@/components/DynamicConfigForm.vue'
@@ -39,6 +40,7 @@ import HistoryTrendChart from '@/components/HistoryTrendChart.vue'
 import TagWriteModal from '@/components/TagWriteModal.vue'
 
 const { t } = useI18n()
+const auth = useAuthStore()
 const route = useRoute(); const router = useRouter(); const msg = useMessage(); const dialog = useDialog()
 const groupId = computed(() => route.params.id as string)
 const group = ref<Group | null>(null)
@@ -834,14 +836,20 @@ const cols = computed(() => {
       title: t('devices.col_actions'),
       key: 'action',
       width: 260,
-      render: (tg: Tag) => h(NSpace, { size: 6, wrap: false, align: 'center' }, () => [
-        h(NButton, { class: 'ops-mini-button', size: 'small', onClick: () => startEdit(tg) }, () => t('tags.edit')),
-        h(NButton, { class: 'ops-mini-button', size: 'small', type: 'info', disabled: tg.access === 'wo', onClick: () => onRead(tg.id) }, () => t('tags.read')),
-        ...(tg.access === 'rw' || tg.access === 'wo'
-          ? [h(NButton, { class: 'ops-mini-button', size: 'small', type: 'warning', onClick: () => openWriteModal(tg) }, () => t('tags.write'))]
-          : []),
-        h(NButton, { class: 'ops-mini-button', size: 'small', type: 'error', onClick: () => onDelete(tg) }, () => t('tags.del'))
-      ])
+      render: (tg: Tag) => {
+        const buttons = []
+        if (auth.isAdmin) {
+          buttons.push(h(NButton, { class: 'ops-mini-button', size: 'small', onClick: () => startEdit(tg) }, () => t('tags.edit')))
+        }
+        buttons.push(h(NButton, { class: 'ops-mini-button', size: 'small', type: 'info', disabled: tg.access === 'wo', onClick: () => onRead(tg.id) }, () => t('tags.read')))
+        if (auth.isAdmin && (tg.access === 'rw' || tg.access === 'wo')) {
+          buttons.push(h(NButton, { class: 'ops-mini-button', size: 'small', type: 'warning', onClick: () => openWriteModal(tg) }, () => t('tags.write')))
+        }
+        if (auth.isAdmin) {
+          buttons.push(h(NButton, { class: 'ops-mini-button', size: 'small', type: 'error', onClick: () => onDelete(tg) }, () => t('tags.del')))
+        }
+        return h(NSpace, { size: 6, wrap: false, align: 'center' }, () => buttons)
+      }
     }
   )
 
@@ -866,12 +874,12 @@ const cols = computed(() => {
       </div>
       <div class="ops-actions">
         <button v-if="group?.connectionId" class="ops-button" @click="openTrace">{{ t('tags.open_trace') }}</button>
-        <button v-if="extensions.find(e => e.type === group?.driver)?.capabilities?.includes('browse')" class="ops-button primary" @click="openBrowse">{{ t('tags.opcua_browse') }}</button>
-        <button class="ops-button primary" @click="openCreate">{{ t('tags.add') }}</button>
-        <button class="ops-button" @click="openImportModal">{{ t('group.import_tags') }}</button>
+        <button v-if="auth.isAdmin && extensions.find(e => e.type === group?.driver)?.capabilities?.includes('browse')" class="ops-button primary" @click="openBrowse">{{ t('tags.opcua_browse') }}</button>
+        <button v-if="auth.isAdmin" class="ops-button primary" @click="openCreate">{{ t('tags.add') }}</button>
+        <button v-if="auth.isAdmin" class="ops-button" @click="openImportModal">{{ t('group.import_tags') }}</button>
         <button class="ops-button" @click="onExportTags('csv')">{{ t('group.export_csv') }}</button>
         <button class="ops-button" @click="onExportTags('json')">{{ t('group.export_json') }}</button>
-        <button class="ops-button" @click="openSaveTplModal">{{ t('group.save_template') }}</button>
+        <button v-if="auth.isAdmin" class="ops-button" @click="openSaveTplModal">{{ t('group.save_template') }}</button>
         <button class="ops-button" @click="refresh">{{ t('tags.refresh') }}</button>
       </div>
     </div>
@@ -888,7 +896,7 @@ const cols = computed(() => {
         <h2 class="ops-panel-title">{{ t('commission.title') }}</h2>
       </header>
       <div class="ops-panel-body commission-steps">
-        <div>
+        <div v-if="auth.isAdmin">
           <button class="ops-button" @click="stepTestConnection">{{ t('commission.step_conn') }}</button>
           <span>{{ commission.conn || '—' }}</span>
         </div>

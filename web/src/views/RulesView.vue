@@ -34,10 +34,12 @@ import {
   type Tag
 } from '@/api'
 import { useI18n } from '@/i18n'
+import { useAuthStore } from '@/stores/auth'
 import { apiErrorMessage } from '@/utils/error'
 import { formatGoDateTime } from '@/utils/time'
 
 const { t } = useI18n()
+const auth = useAuthStore()
 const msg = useMessage()
 const dialog = useDialog()
 
@@ -447,16 +449,16 @@ const columns = computed<DataTableColumns<EdgeRule>>(() => [
     width: 84,
     render: r => h('span', { class: `ops-state ${r.enabled ? 'live' : 'dead'}` }, t(r.enabled ? 'gw.enabled_yes' : 'state.disabled'))
   },
-  {
+  ...(auth.isAdmin ? [{
     title: t('dash.col_actions'),
     key: 'action',
     width: 240,
-    render: r => h(NSpace, { size: 6, wrap: false }, () => [
+    render: (r: EdgeRule) => h(NSpace, { size: 6, wrap: false }, () => [
       h(NButton, { class: 'ops-mini-button', size: 'small', type: 'info', onClick: () => openTestModal(r) }, () => t('rules.test')),
       h(NButton, { class: 'ops-mini-button', size: 'small', onClick: () => openEdit(r) }, () => t('devices.action_edit')),
       h(NButton, { class: 'ops-mini-button', size: 'small', type: 'error', onClick: () => onDeleteRule(r) }, () => t('gw.action_del'))
     ])
-  }
+  }] : [])
 ])
 </script>
 
@@ -468,7 +470,7 @@ const columns = computed<DataTableColumns<EdgeRule>>(() => [
         <p class="ops-subtitle">{{ t('rules.subtitle') }}</p>
       </div>
       <div class="ops-actions">
-        <button class="ops-button primary" @click="openCreate">{{ t('rules.create') }}</button>
+        <button v-if="auth.isAdmin" class="ops-button primary" @click="openCreate">{{ t('rules.create') }}</button>
         <button class="ops-button" @click="refresh">{{ t('devices.refresh') }}</button>
       </div>
     </div>

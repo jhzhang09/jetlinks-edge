@@ -2,6 +2,29 @@
 
 All notable engineering milestones and architectural upgrades on top of baseline tag `v0.5.1-baseline` (`10b97f0`).
 
+## v0.7.0 (2026-12-22) — Multi-User RBAC, At-Rest Encryption, Queue Scaling & Frontend Tests
+
+### Auth, Session Revocation & Multi-User RBAC
+- **Unified SSE ticket auth**: Connected `StreamHandler` to `auth.Service` (`NewStreamHandlerWithAuth`, `IssueSSETicketWithLimit`) so pending SSE tickets bind to `UserID` and `TokenVersion` and are revoked immediately on password change or logout.
+- **Server-side logout**: Added `POST /api/v1/auth/logout` bumping `TokenVersion` and clearing pending SSE tickets; wired async `useAuthStore.logout()` in the web console (still clearing local state if offline).
+- **Multi-user RBAC (`admin` / `viewer`)**: Added `internal/store/user.go`, admin-only `/api/v1/users` REST API (`internal/web/handler/user.go`) with self-delete, self-demote, and last-admin protections, plus `UsersView.vue`.
+- **Full frontend viewer role收口**: Made `router.beforeEach` async to enforce `requiresAdmin` on `/users` and `/audit` even on direct reload, and restricted admin-only mutation buttons/columns across `DashboardView`, `ConnectionsView`, `GroupsView`, `GroupDetailView`, `NorthboundView`, `AlarmCenterView`, `TemplatesView`, `RulesView`, `MonitorView`, `TopologyView`, and `PluginsView`.
+
+### At-Rest Encryption & Plugin Hardening
+- **Optional AES-256-GCM encryption**: Added `storage.encryption_key` (≥16 chars when set) and `internal/store/crypto.go` transparently encrypting `Connection.ConfigJSON`, `NorthApp.ConfigJSON`, `Group.ConfigJSON`, and `Group.Device.SecureKey` (with `enc:v1:` prefix, legacy plaintext read compatibility, and non-mutating saves including `ApplyConfigSnapshot`).
+- **Offline key rotation CLI**: Added `Store.Rekey` and `jetlinks-edge rekey [-c config.yaml] (-new-key <key> | JETLINKS_EDGE_NEW_ENCRYPTION_KEY=<key> | -decrypt)` for transactional plaintext-to-encrypted migration, key rotation, and decryption rollback.
+- **Plugin upload guard**: Added `plugins.allow_upload` (default `true`); when disabled, `/api/v1/plugins/upload` and `DELETE /api/v1/plugins/:manifest` return `403`, `/api/v1/plugins` reports `allowUpload: false`, and `PluginsView.vue` hides/disables upload and uninstall controls with a notice banner.
+
+### DiskQueue Scaling & Benchmarks
+- **`internal/core/disk_queue.go`**: Maintained O(1) in-memory `depth`/`totalBytes`, replaced `WHERE IN (...)` eviction with indexed prefix `DELETE FROM queued_messages WHERE id <= ?`, chunked `Ack` deletions at 500 IDs with automatic `resyncStatsLocked` recovery on corrupt rows/underflow, and added `TestDiskQueueLargePrefixEvictionAndStatsParity`.
+- **Go benchmarks**: Added `internal/core/benchmark_test.go` (`DiskQueue`, `Pipeline`, `ValueCache`, `EventBus`) and `pkg/modbuslib/codec_benchmark_test.go` (`DecodeBytes`, `EncodeBytes`).
+
+### Frontend Tests, CI & Dependency Upgrades
+- **Vitest suite**: Added `vitest` (`web/vitest.config.ts`, `npm test`) with unit tests for utils, `configDefaults`, Pinia auth store, and 100% `zh`/`en` i18n key parity; integrated `npm test` into `.github/workflows/ci.yml` and `.github/workflows/release.yml`.
+- **Toolchain & dependency maintenance (`9b73f1e`, `8729b08`)**: Upgraded GitHub Actions to Node 24 majors, Go/npm dependencies, Alpine 3.25 runtime, release build parallelism, and pinned `nfpm` to `v2.48.0`.
+
+---
+
 ## v0.6.0 (2026-12-21) — Production Stability Hardening
 
 ### Optional Native TLS/mTLS & HTTPS

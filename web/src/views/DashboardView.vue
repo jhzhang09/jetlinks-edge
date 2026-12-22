@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { NButton, NForm, NFormItem, NInput, NModal, NSelect, NSpace, NSpin, useDialog, useMessage } from 'naive-ui'
 import { useOperations } from '@/composables/useOperations'
 import { useI18n } from '@/i18n'
+import { useAuthStore } from '@/stores/auth'
 import OpsTrendChart from '@/components/OpsTrendChart.vue'
 import { formatGoDateTime } from '@/utils/time'
 import {
@@ -23,6 +24,7 @@ import {
 } from '@/api'
 
 const router = useRouter()
+const auth = useAuthStore()
 const { t } = useI18n()
 const msg = useMessage()
 const dialog = useDialog()
@@ -308,10 +310,10 @@ function getPluginStyle(type: string) {
         <button class="ops-button" @click="refresh">{{ t('devices.refresh') }}</button>
         <button class="ops-button" @click="router.push('/monitor')">{{ t('nav.monitor') }}</button>
         <button class="ops-button" @click="router.push('/templates')">{{ t('nav.templates') }}</button>
-        <button class="ops-button" :disabled="exporting" @click="onExportConfig">{{ t('dash.export_config') }}</button>
-        <button class="ops-button" @click="openImportModal">{{ t('dash.import_config') }}</button>
-        <button class="ops-button" :disabled="exportingDiag" @click="onExportDiagnostics">{{ t('dash.export_diagnostics') }}</button>
-        <button class="ops-button" @click="openBackupsModal">{{ t('dash.backups') }}</button>
+        <button v-if="auth.isAdmin" class="ops-button" :disabled="exporting" @click="onExportConfig">{{ t('dash.export_config') }}</button>
+        <button v-if="auth.isAdmin" class="ops-button" @click="openImportModal">{{ t('dash.import_config') }}</button>
+        <button v-if="auth.isAdmin" class="ops-button" :disabled="exportingDiag" @click="onExportDiagnostics">{{ t('dash.export_diagnostics') }}</button>
+        <button v-if="auth.isAdmin" class="ops-button" @click="openBackupsModal">{{ t('dash.backups') }}</button>
         <button class="ops-button primary" @click="router.push('/topology')">{{ t('dash.quick_ops') }}</button>
       </div>
     </div>

@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { NButton, NForm, NFormItem, NModal, NSelect, NSpace, useMessage } from 'naive-ui'
 import { useOperations } from '@/composables/useOperations'
 import { useI18n } from '@/i18n'
+import { useAuthStore } from '@/stores/auth'
 import TopologyFlowCanvas from '@/components/TopologyFlowCanvas.vue'
 import DynamicConfigForm from '@/components/DynamicConfigForm.vue'
 import { formatGoTime } from '@/utils/time'
@@ -20,6 +21,7 @@ import {
 } from '@/api'
 
 const { t } = useI18n()
+const auth = useAuthStore()
 const router = useRouter()
 const msg = useMessage()
 const { data, error, refresh } = useOperations(3000)
@@ -445,7 +447,7 @@ const time = formatGoTime
         <div v-for="b in activeBindings" :key="b.northAppId" class="ops-form-section" style="padding: 12px; border: 1px solid var(--line);">
           <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px;">
             <strong>{{ data.northApps.find(a => a.id === b.northAppId)?.name || b.northAppId }} <code class="ops-tag cyan">{{ northAppType(b.northAppId) }}</code></strong>
-            <n-space size="small">
+            <n-space v-if="auth.isAdmin" size="small">
               <n-button size="small" type="primary" class="ops-mini-button" :loading="bindingSaving" :disabled="bindingSaving" @click="onSaveBinding(b)">{{ t('groups.save_binding') }}</n-button>
               <n-button size="small" type="error" class="ops-mini-button" :loading="bindingSaving" :disabled="bindingSaving" @click="onDeleteBinding(b)">{{ t('groups.remove_binding') }}</n-button>
             </n-space>
@@ -457,7 +459,7 @@ const time = formatGoTime
         </div>
         <div v-if="!activeBindings.length" class="ops-empty" style="min-height: 80px;">{{ t('devices.gateway_none') }}</div>
 
-        <div v-if="unboundNorthOptions.length" class="ops-form-section" style="padding: 12px; border: 1px dashed var(--line);">
+        <div v-if="auth.isAdmin && unboundNorthOptions.length" class="ops-form-section" style="padding: 12px; border: 1px dashed var(--line);">
           <div style="font-weight: 600; margin-bottom: 8px;">{{ t('groups.add_binding') }}</div>
           <n-form label-placement="left" label-width="140" size="small">
             <n-form-item :label="t('devices.gateway')">

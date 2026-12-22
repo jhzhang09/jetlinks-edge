@@ -19,11 +19,13 @@ import {
   type NorthQueueSnapshot
 } from '@/api'
 import { useI18n } from '@/i18n'
+import { useAuthStore } from '@/stores/auth'
 import { apiErrorMessage } from '@/utils/error'
 import { formatGoDateTime } from '@/utils/time'
 import DynamicConfigForm from '@/components/DynamicConfigForm.vue'
 
 const { t } = useI18n()
+const auth = useAuthStore()
 const msg = useMessage()
 const dialog = useDialog()
 const apps = ref<NorthAppStatus[]>([])
@@ -272,12 +274,17 @@ const cols = computed<DataTableColumns<NorthAppStatus>>(() => [
     }
   },
   { title: t('gw.col_actions'), key: 'action', width: 260,
-    render: (a: NorthAppStatus) => h(NSpace, { size: 6, wrap: false }, () => [
-      h(NButton, { class:'ops-mini-button', size: 'small', onClick: () => void openQueue(a) }, () => t('gw.action_queue')),
-      h(NButton, { class:'ops-mini-button', size: 'small', onClick: () => openEdit(a.id) }, () => t('gw.action_edit')),
-      h(NButton, { class:'ops-mini-button', size: 'small', type: 'warning', onClick: () => onReload(a.id) }, () => t('gw.action_reload')),
-      h(NButton, { class:'ops-mini-button', size: 'small', type: 'error', onClick: () => onDelete(a) }, () => t('gw.action_del'))
-    ])
+    render: (a: NorthAppStatus) => {
+      const buttons = [
+        h(NButton, { class:'ops-mini-button', size: 'small', onClick: () => void openQueue(a) }, () => t('gw.action_queue'))
+      ]
+      if (auth.isAdmin) {
+        buttons.push(h(NButton, { class:'ops-mini-button', size: 'small', onClick: () => openEdit(a.id) }, () => t('gw.action_edit')))
+        buttons.push(h(NButton, { class:'ops-mini-button', size: 'small', type: 'warning', onClick: () => onReload(a.id) }, () => t('gw.action_reload')))
+        buttons.push(h(NButton, { class:'ops-mini-button', size: 'small', type: 'error', onClick: () => onDelete(a) }, () => t('gw.action_del')))
+      }
+      return h(NSpace, { size: 6, wrap: false }, () => buttons)
+    }
   }
 ])
 </script>
@@ -290,7 +297,7 @@ const cols = computed<DataTableColumns<NorthAppStatus>>(() => [
         <p class="ops-subtitle">{{ t('gw.subtitle') }}</p>
       </div>
       <div class="ops-actions">
-        <button class="ops-button primary" @click="openCreate">{{ t('gw.register') }}</button>
+        <button v-if="auth.isAdmin" class="ops-button primary" @click="openCreate">{{ t('gw.register') }}</button>
         <button class="ops-button" @click="refresh">{{ t('gw.refresh') }}</button>
       </div>
     </div>
@@ -367,6 +374,7 @@ const cols = computed<DataTableColumns<NorthAppStatus>>(() => [
             <n-space size="small">
               <n-button size="small" :loading="queueLoading" @click="queueTarget && loadQueueSnapshot(queueTarget.id)">{{ t('queue.refresh') }}</n-button>
               <n-button
+                v-if="auth.isAdmin"
                 size="small"
                 type="primary"
                 :disabled="!queueSnap.running || !queueSnap.connected || !queueSnap.diskEnabled"
@@ -376,6 +384,7 @@ const cols = computed<DataTableColumns<NorthAppStatus>>(() => [
                 {{ t('queue.flush') }}
               </n-button>
               <n-button
+                v-if="auth.isAdmin"
                 size="small"
                 type="error"
                 :disabled="!queueSnap.diskEnabled || queueSnap.diskDepth === 0"

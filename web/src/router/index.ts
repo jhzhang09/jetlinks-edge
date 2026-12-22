@@ -34,13 +34,16 @@ const router = createRouter({
   ]
 })
 
-router.beforeEach((to) => {
+router.beforeEach(async (to) => {
   const auth = useAuthStore()
   if (!to.meta.public && !auth.isLoggedIn) {
     return { name: 'login', query: { redirect: to.fullPath } }
   }
   if (to.name === 'login' && auth.isLoggedIn) {
     return { name: 'dashboard' }
+  }
+  if (to.meta.requiresAdmin && auth.isLoggedIn && !auth.user) {
+    await auth.loadProfile()
   }
   if (to.meta.requiresAdmin && auth.user && !auth.isAdmin) {
     return { name: 'dashboard' }
