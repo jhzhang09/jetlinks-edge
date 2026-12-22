@@ -5,6 +5,7 @@ import (
 	"os"
 	"runtime"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -15,18 +16,29 @@ import (
 
 // StatusHandler 运行状态。
 type StatusHandler struct {
-	runner *core.Runner
-	store  *store.Store
+	runner  *core.Runner
+	store   *store.Store
+	version string
 }
 
-// NewStatusHandler 构造器。
+// NewStatusHandler 构造器（默认版本为 "dev"）。
 func NewStatusHandler(r *core.Runner, s *store.Store) *StatusHandler {
-	return &StatusHandler{runner: r, store: s}
+	return NewStatusHandlerWithVersion(r, s, "dev")
+}
+
+// NewStatusHandlerWithVersion 构造携带服务版本号的状态处理器。
+func NewStatusHandlerWithVersion(r *core.Runner, s *store.Store, version string) *StatusHandler {
+	v := strings.TrimSpace(version)
+	if v == "" {
+		v = "dev"
+	}
+	return &StatusHandler{runner: r, store: s, version: v}
 }
 
 // Status 系统总览。
 func (h *StatusHandler) Status(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
+		"version":      h.version,
 		"groups":       h.runner.GroupNames(),
 		"groupsDetail": h.runner.GroupInfoList(),
 		"drivers":      h.runner.Status(),
@@ -180,7 +192,7 @@ func (h *StatusHandler) Operations(c *gin.Context) {
 	c.JSON(http.StatusOK, operationView{
 		GeneratedAt:   time.Now(),
 		StartTime:     h.runner.StartTime(),
-		Runtime:       currentOperationRuntime(h.runner.StartTime(), h.runner.EventBusDropped()),
+		Runtime:       currentOperationRuntime(h.version, h.runner.StartTime(), h.runner.EventBusDropped()),
 		Connections:   operationConns,
 		Groups:        operationGroups,
 		NorthApps:     northApps,
@@ -216,6 +228,7 @@ type operationConnection struct {
 }
 
 type operationRuntime struct {
+	Version           string  `json:"version"`
 	NodeID            string  `json:"nodeId"`
 	Goroutines        int     `json:"goroutines"`
 	MemoryAllocBytes  uint64  `json:"memoryAllocBytes"`
@@ -265,7 +278,10 @@ type operationValue struct {
 	Error     string       `json:"error,omitempty"`
 }
 
-func currentOperationRuntime(startTime time.Time, eventBusDropped uint64) operationRuntime {
+func currentOperationRuntime(version string, startTime time.Time, eventBusDropped uint64) operationRuntime {
+	if strings.TrimSpace(version) == "" {
+		version = "dev"
+	}
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
 	nodeID, err := os.Hostname()
@@ -277,6 +293,7 @@ func currentOperationRuntime(startTime time.Time, eventBusDropped uint64) operat
 		usedPercent = float64(mem.Alloc) / float64(mem.Sys) * 100
 	}
 	return operationRuntime{
+		Version:           version,
 		NodeID:            nodeID,
 		Goroutines:        runtime.NumGoroutine(),
 		MemoryAllocBytes:  mem.Alloc,

@@ -31,7 +31,7 @@ func buildManifest() pluginsdk.Manifest {
 		Descriptor: pluginsdk.ExtensionDescriptor{
 			Type:         "influxdb-line",
 			Name:         "InfluxDB / Line Protocol",
-			Description:  "Push telemetry and rule events to InfluxDB v2 or VictoriaMetrics using InfluxDB Line Protocol.",
+			Description:  "使用行协议将遥测数据与规则事件写入 InfluxDB v2 或 VictoriaMetrics",
 			Version:      "1.0.0",
 			Capabilities: []string{"report", "shared-connection"},
 			ConfigSchema: []pluginsdk.ConfigField{

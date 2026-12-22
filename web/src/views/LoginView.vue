@@ -1,14 +1,31 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
+import { useThemeStore, type ThemeMode } from '@/stores/theme'
 import { useI18n } from '@/i18n'
 import { apiErrorMessage } from '@/utils/error'
 
 const { t, lang, setLang } = useI18n()
 const auth = useAuthStore()
+const themeStore = useThemeStore()
 const router = useRouter()
 const route = useRoute()
+
+const themeIcon = computed(() => {
+  if (themeStore.mode === 'system') return '💻'
+  return themeStore.mode === 'light' ? '☀️' : '🌙'
+})
+const themeOptions = computed(() => [
+  { label: `${themeStore.mode === 'system' ? '✓ ' : ''}💻 ${t('top.theme_system')}`, key: 'system' },
+  { label: `${themeStore.mode === 'light' ? '✓ ' : ''}☀️ ${t('top.theme_light_label')}`, key: 'light' },
+  { label: `${themeStore.mode === 'dark' ? '✓ ' : ''}🌙 ${t('top.theme_dark_label')}`, key: 'dark' }
+])
+function handleThemeSelect(key: string) {
+  if (key === 'system' || key === 'light' || key === 'dark') {
+    themeStore.setMode(key as ThemeMode)
+  }
+}
 
 const username = ref('')
 const password = ref('')
@@ -43,9 +60,13 @@ async function onSubmit() {
     <div class="scanline"></div>
     <div class="login-panel">
       <div class="lang-switch">
-		<button :class="{ active: lang === 'zh' }" @click="setLang('zh')">中</button>
+        <n-dropdown trigger="click" :options="themeOptions" @select="handleThemeSelect">
+          <button type="button" class="theme-btn" :title="t('top.theme_mode')" :aria-label="t('top.theme_mode')">{{ themeIcon }}</button>
+        </n-dropdown>
+        <span class="sep">|</span>
+		<button type="button" :class="{ active: lang === 'zh' }" @click="setLang('zh')">中</button>
         <span>/</span>
-        <button :class="{ active: lang === 'en' }" @click="setLang('en')">EN</button>
+        <button type="button" :class="{ active: lang === 'en' }" @click="setLang('en')">EN</button>
       </div>
       <div class="brand">
         <div class="brand-sigil">
@@ -97,9 +118,11 @@ async function onSubmit() {
 }
 .brand { text-align: center; margin-bottom: 40px; }
 .lang-switch { display: flex; justify-content: flex-end; align-items: center; gap: 4px; margin-bottom: 12px; font-size: 12px; }
-.lang-switch button { padding: 2px 8px; font: 12px var(--mono); color: #4a5b68; background: transparent; border: 1px solid #1c2733; border-radius: 2px; cursor: pointer; }
+.lang-switch button { width: auto; margin-top: 0; padding: 2px 8px; font: 12px var(--mono); color: #4a5b68; background: transparent; border: 1px solid #1c2733; border-radius: 2px; cursor: pointer; }
+.lang-switch button.theme-btn { padding: 2px 6px; font-size: 13px; line-height: 1.2; }
 .lang-switch button.active { color: #e8a838; border-color: #e8a838; }
 .lang-switch span { color: #2a3542; }
+.lang-switch span.sep { margin: 0 4px; }
 .brand-sigil { width: 48px; height: 48px; margin: 0 auto 16px; color: #38b2e8; }
 .brand-sigil svg { width: 100%; height: 100%; }
 h1 { margin: 0; color: #e4e8eb; font-size: 24px; font-weight: 650; white-space: pre; }

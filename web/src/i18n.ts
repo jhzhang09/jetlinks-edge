@@ -273,6 +273,11 @@ const zh: Record<string, string> = {
   'top.alarms': '告警',
   'top.theme_light': '切换为白天模式',
   'top.theme_dark': '切换为夜间模式',
+  'top.theme_mode': '主题模式',
+  'top.theme_system': '跟随系统',
+  'top.theme_light_label': '白天模式',
+  'top.theme_dark_label': '夜间模式',
+  'top.version': '服务版本',
   'top.collapse': '‹  收起',
   'top.change_password': '修改密码',
   'top.logout': '退出登录',
@@ -294,6 +299,17 @@ const zh: Record<string, string> = {
   '通过官方 MQTT 协议接入 JetLinks 平台': '通过官方 MQTT 协议将网关数据和子设备上报到 JetLinks 物联网平台',
   'Generic MQTT': '通用 MQTT Broker',
 	  '将采集数据上送到通用 MQTT Broker（支持按采集组和北向应用自定义主题及下行控制）': '将采集数据上送到通用 MQTT Broker（支持按采集组和北向应用自定义主题及下行控制）',
+  'plugin.desc.modbus-tcp': '通过 Modbus TCP 周期采集和写入设备点位',
+  'plugin.desc.modbus-rtu': '通过串口 Modbus RTU 周期采集和写入设备点位',
+  'plugin.desc.opc-ua': '通过 OPC UA 协议从工业 PLC 周期采集或订阅写入点位',
+  'plugin.desc.http-poller': '通过 HTTP/REST 轮询 JSON 接口，支持 JSONPath 提取、认证及写回',
+  'plugin.desc.mqtt-sub': '订阅 MQTT 主题采集数据，支持通配符、JSONPath 提取与下发写回',
+  'plugin.desc.siemens-s7': '通过西门子 S7 协议采集和写入 PLC 点位，支持 DB/M/I/Q 区域与批量写入',
+  'plugin.desc.simulator': '零硬件工业信号仿真器，支持波形采集、订阅推送、写入覆盖与故障注入',
+  'plugin.desc.generic-mqtt': '将采集数据上送到通用 MQTT Broker，支持自定义主题与下行控制',
+  'plugin.desc.jetlinks-mqtt': '通过官方 MQTT 协议接入 JetLinks 平台',
+  'plugin.desc.http-webhook': '将遥测数据推送到 HTTP/HTTPS Webhook 接口，支持 HMAC 签名与重试',
+  'plugin.desc.influxdb-line': '使用行协议将遥测数据与规则事件写入 InfluxDB v2 或 VictoriaMetrics',
 
 
 
@@ -1168,6 +1184,11 @@ const en: Record<string, string> = {
   'top.alarms': 'Alarms',
   'top.theme_light': 'Switch to Light Theme',
   'top.theme_dark': 'Switch to Dark Theme',
+  'top.theme_mode': 'Theme Mode',
+  'top.theme_system': 'Follow System',
+  'top.theme_light_label': 'Light',
+  'top.theme_dark_label': 'Dark',
+  'top.version': 'Server Version',
   'top.collapse': '‹  Collapse',
   'top.change_password': 'Change Password',
   'top.logout': 'Log Out',
@@ -1189,6 +1210,17 @@ const en: Record<string, string> = {
   '通过官方 MQTT 协议接入 JetLinks 平台': 'Access JetLinks platform using official MQTT protocol integration',
   'Generic MQTT': 'Generic MQTT Broker',
 	  '将采集数据上送到通用 MQTT Broker（支持按采集组和北向应用自定义主题及下行控制）': 'Upload collection data to a generic MQTT broker with per-group topics and downstream control',
+  'plugin.desc.modbus-tcp': 'Poll and write device tags over Modbus TCP',
+  'plugin.desc.modbus-rtu': 'Poll and write device tags over serial Modbus RTU',
+  'plugin.desc.opc-ua': 'Poll, subscribe, and write industrial PLC tags via OPC UA',
+  'plugin.desc.http-poller': 'Poll HTTP/REST JSON endpoints with JSONPath extraction, auth, and write-back',
+  'plugin.desc.mqtt-sub': 'Subscribe to MQTT topics with wildcards, JSONPath extraction, and write-back',
+  'plugin.desc.siemens-s7': 'Read and write Siemens S7 PLC tags across DB/M/I/Q areas with batch writes',
+  'plugin.desc.simulator': 'Zero-hardware waveform simulator with polling, subscribe push, writes, and fault injection',
+  'plugin.desc.generic-mqtt': 'Publish telemetry to a generic MQTT broker with custom topics and downstream control',
+  'plugin.desc.jetlinks-mqtt': 'Connect to the JetLinks IoT platform via the official MQTT protocol',
+  'plugin.desc.http-webhook': 'Push telemetry to HTTP/HTTPS webhooks with optional HMAC-SHA256 signing and retries',
+  'plugin.desc.influxdb-line': 'Push telemetry and rule events to InfluxDB v2 or VictoriaMetrics via Line Protocol',
 
 
   // 拓扑页面组件
@@ -1816,6 +1848,16 @@ export function useI18n() {
   function t(key: string): string {
     return messages[state.lang][key] || messages.en[key] || key
   }
+  function pluginDesc(plugin?: { type?: string; description?: string } | null): string {
+    if (!plugin) return ''
+    if (plugin.type) {
+      const localized = messages[state.lang][`plugin.desc.${plugin.type}`]
+      if (localized) return localized
+    }
+    const raw = (plugin.description || '').trim()
+    if (!raw) return ''
+    return messages[state.lang][raw] || raw
+  }
   function setLang(lang: Lang) {
     state.lang = lang
     if (typeof localStorage !== 'undefined') {
@@ -1825,5 +1867,5 @@ export function useI18n() {
   function toggleLang() {
     setLang(state.lang === 'zh' ? 'en' : 'zh')
   }
-  return { t, lang: state.lang, setLang, toggleLang }
+  return { t, pluginDesc, lang: state.lang, setLang, toggleLang }
 }

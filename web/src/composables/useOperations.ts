@@ -7,6 +7,7 @@ function createEmptyView(): OperationsView {
     generatedAt: '',
     startTime: '',
     runtime: {
+      version: '',
       nodeId: 'jetlinks-edge',
       goroutines: 0,
       memoryAllocBytes: 0,

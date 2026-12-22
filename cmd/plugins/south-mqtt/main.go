@@ -29,7 +29,7 @@ func buildManifest() pluginsdk.Manifest {
 		Descriptor: pluginsdk.ExtensionDescriptor{
 			Type:         "mqtt-sub",
 			Name:         "MQTT Southbound Subscriber",
-			Description:  "Subscribe to MQTT broker topics with wildcard matching, optional JSONPath extraction, push subscribe mode, and write-back publishing.",
+			Description:  "订阅 MQTT 主题采集数据，支持通配符、JSONPath 提取与下发写回",
 			Version:      "1.0.0",
 			Capabilities: []string{"polling", "subscribe", "read", "write", "validate-tag"},
 			ConnectionSchema: []pluginsdk.ConfigField{

@@ -24,7 +24,7 @@ import { apiErrorMessage } from '@/utils/error'
 import { formatGoDateTime } from '@/utils/time'
 import DynamicConfigForm from '@/components/DynamicConfigForm.vue'
 
-const { t } = useI18n()
+const { t, pluginDesc } = useI18n()
 const auth = useAuthStore()
 const msg = useMessage()
 const dialog = useDialog()
@@ -328,8 +328,8 @@ const cols = computed<DataTableColumns<NorthAppStatus>>(() => [
         <n-form-item :label="t('gw.enabled')"><n-switch v-model:value="form.enabled" /></n-form-item>
         <n-divider>{{ t('gw.plugin_config') }}</n-divider>
         <!-- 动态显示插件自身描述 -->
-        <n-p depth="3" v-if="descriptorFor(form.type)?.description" style="margin-bottom:12px; font-style:italic">
-          {{ t(descriptorFor(form.type)?.description || '') }}
+        <n-p depth="3" v-if="pluginDesc(descriptorFor(form.type))" style="margin-bottom:12px; font-style:italic">
+          {{ pluginDesc(descriptorFor(form.type)) }}
         </n-p>
 
         <!-- 选择 jetlinks-mqtt 北向插件时，动态提示其特有的网络架构与认证方式 -->

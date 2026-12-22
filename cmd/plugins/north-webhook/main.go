@@ -32,7 +32,7 @@ func buildManifest() pluginsdk.Manifest {
 		Descriptor: pluginsdk.ExtensionDescriptor{
 			Type:         "http-webhook",
 			Name:         "HTTP Webhook",
-			Description:  "Push telemetry payloads to HTTP/HTTPS webhook endpoints with optional HMAC-SHA256 signing and retries.",
+			Description:  "将遥测数据推送到 HTTP/HTTPS Webhook 接口，支持 HMAC 签名与重试",
 			Version:      "1.0.0",
 			Capabilities: []string{"report", "shared-connection"},
 			ConfigSchema: []pluginsdk.ConfigField{

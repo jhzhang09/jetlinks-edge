@@ -52,3 +52,56 @@ func TestOperationsReturnsConfiguredButNotRunningGroupAlarm(t *testing.T) {
 		t.Fatalf("alarms = %#v", response.Alarms)
 	}
 }
+
+func TestStatusAndOperationsExposeVersion(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	st, err := store.New(config.StorageConfig{Driver: "sqlite", DSN: ":memory:"})
+	if err != nil {
+		t.Fatalf("new store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	if err := st.Migrate(); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	runner := core.NewRunner(core.NewDriverRegistry(), core.NewNorthRegistry(), st)
+
+	check := func(h *StatusHandler, want string) {
+		t.Helper()
+
+		recStatus := httptest.NewRecorder()
+		ctxStatus, _ := gin.CreateTestContext(recStatus)
+		ctxStatus.Request = httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+		h.Status(ctxStatus)
+		if recStatus.Code != http.StatusOK {
+			t.Fatalf("status code = %d, body = %s", recStatus.Code, recStatus.Body.String())
+		}
+		var statusBody struct {
+			Version string `json:"version"`
+		}
+		if err := json.Unmarshal(recStatus.Body.Bytes(), &statusBody); err != nil {
+			t.Fatalf("decode status: %v", err)
+		}
+		if statusBody.Version != want {
+			t.Fatalf("status version = %q, want %q", statusBody.Version, want)
+		}
+
+		recOps := httptest.NewRecorder()
+		ctxOps, _ := gin.CreateTestContext(recOps)
+		ctxOps.Request = httptest.NewRequest(http.MethodGet, "/api/v1/operations", nil)
+		h.Operations(ctxOps)
+		if recOps.Code != http.StatusOK {
+			t.Fatalf("operations code = %d, body = %s", recOps.Code, recOps.Body.String())
+		}
+		var opsBody operationView
+		if err := json.Unmarshal(recOps.Body.Bytes(), &opsBody); err != nil {
+			t.Fatalf("decode operations: %v", err)
+		}
+		if opsBody.Runtime.Version != want {
+			t.Fatalf("operations runtime.version = %q, want %q", opsBody.Runtime.Version, want)
+		}
+	}
+
+	check(NewStatusHandler(runner, st), "dev")
+	check(NewStatusHandlerWithVersion(runner, st, "  "), "dev")
+	check(NewStatusHandlerWithVersion(runner, st, "v0.7.0"), "v0.7.0")
+}

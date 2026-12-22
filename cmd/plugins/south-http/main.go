@@ -31,7 +31,7 @@ func buildManifest() pluginsdk.Manifest {
 		Descriptor: pluginsdk.ExtensionDescriptor{
 			Type:         "http-poller",
 			Name:         "HTTP/REST Poller",
-			Description:  "Poll HTTP/REST JSON endpoints with request coalescing, JSONPath extraction, Bearer/Basic/Header auth, and HTTP write-back.",
+			Description:  "通过 HTTP/REST 轮询 JSON 接口，支持 JSONPath 提取、认证及写回",
 			Version:      "1.0.0",
 			Capabilities: []string{"polling", "read", "write", "validate-tag"},
 			ConnectionSchema: []pluginsdk.ConfigField{

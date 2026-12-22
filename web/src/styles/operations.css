@@ -267,6 +267,11 @@ html[data-theme='light'] .gateway strong {
   border-color: var(--line-strong);
   color: var(--text);
 }
+html[data-theme='light'] .gateway-version {
+  background: #f8fafc;
+  border-color: var(--line-strong);
+  color: var(--muted);
+}
 html[data-theme='light'] .runtime {
   border-right-color: var(--line);
 }

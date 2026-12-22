@@ -130,7 +130,7 @@ func NewWithOptions(cfg *config.Config, st *store.Store, runner *core.Runner, pl
 	metricsH := handler.NewMetricsHandler(runner, st, opts.Alarms, opts.Rules)
 	auditH := handler.NewAuditHandler(st)
 	historyH := handler.NewHistoryHandler(st)
-	statusH := handler.NewStatusHandler(runner, st)
+	statusH := handler.NewStatusHandlerWithVersion(runner, st, opts.Version)
 	connectionH := handler.NewConnectionHandler(runner, st)
 	diagnosticsH := handler.NewDiagnosticsHandler(opts.Version, runner, st, plugins, opts.Alarms, opts.Rules)
 	backupH := handler.NewBackupHandler(st, runner, opts.Rules)

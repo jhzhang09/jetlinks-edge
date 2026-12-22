@@ -511,6 +511,7 @@ export interface OperationValue {
 }
 
 export interface OperationRuntime {
+  version?: string
   nodeId: string
   goroutines: number
   memoryAllocBytes: number

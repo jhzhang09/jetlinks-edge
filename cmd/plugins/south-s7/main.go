@@ -25,7 +25,7 @@ func buildManifest() pluginsdk.Manifest {
 		Descriptor: pluginsdk.ExtensionDescriptor{
 			Type:         "siemens-s7",
 			Name:         "Siemens S7 (ISO-on-TCP)",
-			Description:  "Pure-Go Siemens S7 PLC driver supporting DB/M/I/Q areas, PDU chunking, batch writes, and TSAP overrides.",
+			Description:  "通过西门子 S7 协议采集和写入 PLC 点位，支持 DB/M/I/Q 区域与批量写入",
 			Version:      "1.0.0",
 			Capabilities: []string{"polling", "read", "write", "batch-write", "validate-tag"},
 			ConnectionSchema: []pluginsdk.ConfigField{

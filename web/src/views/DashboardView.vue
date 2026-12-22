@@ -25,7 +25,7 @@ import {
 
 const router = useRouter()
 const auth = useAuthStore()
-const { t } = useI18n()
+const { t, pluginDesc } = useI18n()
 const msg = useMessage()
 const dialog = useDialog()
 const { data, error, connectedConnections, enabledConnections, connectedGroups, enabledGroups, connectedNorth, enabledNorth, criticalAlarms, overallHealth, history, refresh } = useOperations()
@@ -320,7 +320,10 @@ function getPluginStyle(type: string) {
     <div v-if="error" class="ops-error">{{ error }}</div>
 
     <section class="ops-panel health-panel">
-      <header class="ops-panel-header"><h2 class="ops-panel-title">{{ t('dash.health_overview') }}</h2></header>
+      <header class="ops-panel-header">
+        <h2 class="ops-panel-title">{{ t('dash.health_overview') }}</h2>
+        <span v-if="data.runtime.version" class="ops-panel-meta">{{ t('dash.sys_version') }}: {{ data.runtime.version }}</span>
+      </header>
       <div class="health-strip">
         <div><span>{{ t('col.channels') }}</span><strong>{{ data.connections?.length || 0 }}</strong><small><b>{{ connectedConnections }}</b> {{ t('common.online') }}&nbsp;&nbsp;{{ (data.connections?.length || 0) - connectedConnections }} {{ t('common.offline') }}</small></div>
         <div><span>{{ t('dash.groups') }}</span><strong>{{ data.groups.length }}</strong><small><b>{{ connectedGroups }}</b> {{ t('common.online') }}&nbsp;&nbsp;{{ data.groups.length - connectedGroups }} {{ t('common.offline') }}</small></div>
@@ -363,7 +366,7 @@ function getPluginStyle(type: string) {
                   <span class="plugin-name" :title="plugin.name">{{ plugin.name }}</span>
                   <span class="plugin-version">v{{ plugin.version }}</span>
                 </div>
-                <p class="plugin-desc" :title="plugin.description">{{ plugin.description || t('dash.no_desc') }}</p>
+                <p class="plugin-desc" :title="pluginDesc(plugin) || t('dash.no_desc')">{{ pluginDesc(plugin) || t('dash.no_desc') }}</p>
 			  <div class="plugin-tags">
 				<span class="plugin-type-tag">{{ plugin.type }}</span>
 				<span class="plugin-cap-tag">{{ t(plugin.runtime === 'external-process' ? 'plugins.runtime_external' : 'plugins.runtime_builtin') }}</span>
@@ -389,7 +392,7 @@ function getPluginStyle(type: string) {
                   <span class="plugin-name" :title="plugin.name">{{ plugin.name }}</span>
                   <span class="plugin-version">v{{ plugin.version }}</span>
                 </div>
-                <p class="plugin-desc" :title="plugin.description">{{ plugin.description || t('dash.no_desc') }}</p>
+                <p class="plugin-desc" :title="pluginDesc(plugin) || t('dash.no_desc')">{{ pluginDesc(plugin) || t('dash.no_desc') }}</p>
 			  <div class="plugin-tags">
 				<span class="plugin-type-tag">{{ plugin.type }}</span>
 				<span class="plugin-cap-tag">{{ t(plugin.runtime === 'external-process' ? 'plugins.runtime_external' : 'plugins.runtime_builtin') }}</span>

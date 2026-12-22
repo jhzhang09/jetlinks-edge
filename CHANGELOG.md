@@ -2,6 +2,18 @@
 
 All notable engineering milestones and architectural upgrades on top of baseline tag `v0.5.1-baseline` (`10b97f0`).
 
+## v0.7.1 (2026-12-22) — Follow-System Theme, Server Version Display & Unified Bilingual Plugin Descriptions
+
+### Web UI & Theme
+- **Follow-system theme mode**: Extended `useThemeStore` (`web/src/stores/theme.ts`) with `'system' | 'light' | 'dark'` modes (defaulting to `'system'`), live `prefers-color-scheme` tracking via `matchMedia`, and `localStorage` persistence; added theme selector dropdowns to `LayoutView.vue` and `LoginView.vue` plus Vitest coverage (`web/src/stores/__tests__/theme.test.ts`).
+- **Service version display**: Exposed real runtime version from `StatusHandler` (`NewStatusHandlerWithVersion`) on `/api/v1/status` and `/api/v1/operations` (keeping `/healthz` unchanged and updating `DiagnosticsHandler`), and displayed the version badge in the top bar and dashboard health overview.
+
+### Plugin Descriptions & Localization
+- **Unified plugin descriptions**: Standardized all 6 official external plugin manifests (`south-http`, `south-mqtt`, `south-s7`, `south-simulator`, `north-webhook`, `north-influxdb`) to concise Chinese descriptions matching the built-in plugins.
+- **Full `zh`/`en` plugin localization**: Added `plugin.desc.*` translations for all 11 official plugins and exported `pluginDesc()` in `web/src/i18n.ts`, wired into `DashboardView.vue` and `NorthboundView.vue` with unit tests in `web/src/__tests__/i18n.test.ts`.
+
+---
+
 ## v0.7.0 (2026-12-22) — Multi-User RBAC, At-Rest Encryption, Queue Scaling & Frontend Tests
 
 ### Auth, Session Revocation & Multi-User RBAC

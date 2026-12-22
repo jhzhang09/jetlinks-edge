@@ -26,7 +26,7 @@ func buildManifest() pluginsdk.Manifest {
 		Descriptor: pluginsdk.ExtensionDescriptor{
 			Type:         "simulator",
 			Name:         "Signal Simulator",
-			Description:  "Zero-hardware industrial waveform generator supporting polling, subscribe push, write overrides, fault injection, and virtual node browsing.",
+			Description:  "零硬件工业信号仿真器，支持波形采集、订阅推送、写入覆盖与故障注入",
 			Version:      "1.0.0",
 			Capabilities: []string{"polling", "subscribe", "read", "write", "batch-write", "validate-tag", "browse"},
 			ConnectionSchema: []pluginsdk.ConfigField{

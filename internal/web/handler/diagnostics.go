@@ -123,7 +123,7 @@ func (h *DiagnosticsHandler) Bundle(c *gin.Context) {
 		"goVersion":       runtime.Version(),
 		"os":              runtime.GOOS,
 		"arch":            runtime.GOARCH,
-		"runtime":         currentOperationRuntime(startTime, eventBusDropped),
+		"runtime":         currentOperationRuntime(h.version, startTime, eventBusDropped),
 		"config":          cfgBundle,
 		"connections":     connStatus,
 		"groups":          groupStatus,

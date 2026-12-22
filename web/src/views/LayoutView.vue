@@ -4,7 +4,7 @@ import { RouterView, useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { useI18n } from '@/i18n'
 import { useOperations } from '@/composables/useOperations'
-import { useThemeStore } from '@/stores/theme'
+import { useThemeStore, type ThemeMode } from '@/stores/theme'
 import ChangePasswordModal from '@/components/ChangePasswordModal.vue'
 
 const themeStore = useThemeStore()
@@ -64,6 +64,21 @@ const memoryText = computed(() => {
   if (!alloc) return '--'
   return `${(alloc / 1024 / 1024).toFixed(1)}MB`
 })
+const serverVersion = computed(() => data.value.runtime.version || '')
+const themeIcon = computed(() => {
+  if (themeStore.mode === 'system') return '💻'
+  return themeStore.mode === 'light' ? '☀️' : '🌙'
+})
+const themeOptions = computed(() => [
+  { label: `${themeStore.mode === 'system' ? '✓ ' : ''}💻 ${t('top.theme_system')}`, key: 'system' },
+  { label: `${themeStore.mode === 'light' ? '✓ ' : ''}☀️ ${t('top.theme_light_label')}`, key: 'light' },
+  { label: `${themeStore.mode === 'dark' ? '✓ ' : ''}🌙 ${t('top.theme_dark_label')}`, key: 'dark' }
+])
+function handleThemeSelect(key: string) {
+  if (key === 'system' || key === 'light' || key === 'dark') {
+    themeStore.setMode(key as ThemeMode)
+  }
+}
 function active(path: string) { return path === '/groups' || path === '/connections' ? route.path.startsWith(path) : route.path === path }
 async function logout() { await auth.logout(); router.push('/login') }
 
@@ -114,6 +129,7 @@ function handleUserAction(key: string) {
           <span>{{ t('top.gateway') }}</span>
           <strong :title="data.runtime.nodeId">{{ data.runtime.nodeId }}</strong>
           <span class="gateway-status"><i></i><em>{{ t('top.running') }}</em></span>
+          <span v-if="serverVersion" class="gateway-version" :title="`${t('top.version')}: ${serverVersion}`">{{ serverVersion }}</span>
         </div>
         <div class="runtime">
           <span>{{ t('top.uptime') }}<strong>{{ uptime }}</strong></span>
@@ -126,9 +142,11 @@ function handleUserAction(key: string) {
         </div>
         <div class="account">
           <button type="button" class="alarm-btn" :title="t('top.alarms')" @click="router.push('/alarms')"><span class="alarm-btn-text">{{ t('top.alarms') }}</span> <b>{{ data.alarms.length }}</b></button>
-          <button type="button" @click="themeStore.toggleTheme" class="theme-toggle-btn" :title="themeStore.theme === 'dark' ? t('top.theme_light') : t('top.theme_dark')">
-            {{ themeStore.theme === 'dark' ? '☀️' : '🌙' }}
-          </button>
+          <n-dropdown trigger="click" :options="themeOptions" @select="handleThemeSelect">
+            <button type="button" class="theme-toggle-btn" :title="t('top.theme_mode')" :aria-label="t('top.theme_mode')">
+              {{ themeIcon }}
+            </button>
+          </n-dropdown>
           <button type="button" @click="toggleLang">{{ lang === 'zh' ? 'EN' : '中文' }}</button>
           <n-dropdown trigger="click" :options="dropdownOptions" @select="handleUserAction">
             <button type="button">{{ auth.user?.username || 'admin' }} <span style="font-size: 8px; opacity: 0.7; margin-left: 2px;">▼</span></button>
@@ -160,6 +178,7 @@ function handleUserAction(key: string) {
 .gateway-status { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 10px; background: rgba(74, 215, 162, 0.08); border: 1px solid rgba(74, 215, 162, 0.22); white-space: nowrap; flex-shrink: 0; }
 .gateway-status i { width: 6px; height: 6px; border-radius: 50%; background: var(--green); }
 .gateway-status em { color: var(--green); font-size: 12px; font-style: normal; font-weight: 500; white-space: nowrap; }
+.gateway-version { padding: 2px 7px; border-radius: 3px; border: 1px solid var(--line-strong); font: 11px var(--mono); color: var(--muted); white-space: nowrap; flex-shrink: 0; }
 .runtime { padding: 0 16px; gap: 16px; flex-shrink: 0; }
 .runtime span { color: var(--muted); font-size: 11px; white-space: nowrap; display: flex; flex-direction: column; gap: 3px; }
 .runtime strong { display: block; margin-top: 0; color: #d2dde1; font: 12px var(--mono); white-space: nowrap; }
